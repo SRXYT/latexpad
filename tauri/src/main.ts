@@ -24,7 +24,6 @@ import {
   createFolder,
   duplicateDocument,
   engineStatus,
-  importFile,
   lintDocument,
   listHistory,
   personalWords,
@@ -622,21 +621,6 @@ async function newFolder(): Promise<void> {
   }
 }
 
-/** File ▸ Upload file: copy an external file into the project. */
-async function uploadFile(): Promise<void> {
-  if (!state.root) return void openFolderFlow();
-  const picked = await open({ multiple: false, title: "Add a file to the project" });
-  if (typeof picked !== "string") return;
-  try {
-    const target = await importFile(state.root, picked);
-    await refreshTree();
-    setStatus(`Added ${baseName(target)}`);
-    if (target.endsWith(".tex")) await openDocument(target);
-  } catch (error) {
-    setStatus(String(error));
-  }
-}
-
 /** File ▸ Make a copy: write `name-copy.tex` next to the active document. */
 async function duplicateActive(): Promise<void> {
   const doc = activeDoc();
@@ -893,14 +877,12 @@ function buildMenus(): Menu[] {
       items: () => [
         { label: "New file…", run: () => void newFile() },
         { label: "New folder…", run: () => void newFolder() },
-        { label: "Upload file…", run: () => void uploadFile() },
+        { label: "Open folder…", hint: "Ctrl+O", run: () => void openFolderFlow() },
         { label: "Make a copy", run: () => void duplicateActive() },
         { separator: true },
         { label: "Show version history…", run: () => void showHistory() },
         { label: "Word count…", run: showWordCount },
         { label: "Settings…", run: showSettings },
-        { separator: true },
-        { label: "Open folder…", hint: "Ctrl+O", run: () => void openFolderFlow() },
       ],
     },
     {

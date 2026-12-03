@@ -117,14 +117,14 @@ account or an AI service (and no Download — files are already local).
 
 | Menu | Items |
 | --- | --- |
-| **File** | New file · New folder · Upload file · Make a copy · Version history · Word count · Settings · Open folder |
+| **File** | New file · New folder · Open folder · Make a copy · Version history · Word count · Settings |
 | **Edit** | Undo · Redo · Cut · Copy · Paste · Find · Select all |
 | **Insert** | Math · Symbol picker · Figure · Table · Citation · Abstract · Keywords · Title |
 | **View** | Split view · Editor only · PDF only · Show editor tabs · Equation preview on hover · Show file sidebar |
 | **Format** | Bold · Italics · Bullet list · Numbered list · Increase/Decrease indentation · Normal · Section · Subsection · Subsubsection · Paragraph · Subparagraph |
 
-File operations are real: New file/folder create on disk, Upload copies a file
-into the project, Make a copy writes `name-copy.tex`, and **Version history**
+File operations are real: New file/folder create on disk, Make a copy writes
+`name-copy.tex`, and **Version history**
 lists timestamped snapshots taken on every save (kept per document under
 `.latexpad/history/`, newest 40) with one-click restore.
 
