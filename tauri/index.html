@@ -46,8 +46,6 @@
 
         <span class="spacer"></span>
 
-        <button id="theme-btn" class="btn ghost" title="Toggle light/dark">Light</button>
-        <button id="compile-btn" class="btn primary" title="Compile (Ctrl+Enter)">Compile</button>
       </header>
 
       <div class="body">
@@ -155,21 +153,15 @@
         </div>
       </section>
 
-      <!-- Compile log -->
-      <section id="log-panel" class="log-panel" hidden>
-        <div class="panel-head">
-          <span>Compile log</span>
-          <span class="spacer"></span>
-          <button id="log-close" class="btn tiny ghost">Close</button>
-        </div>
-        <pre id="log-text"></pre>
-      </section>
-
       <footer class="statusbar">
         <span id="status" class="status-text">Ready</span>
         <span class="spacer"></span>
-        <button id="grammar-status" class="status-grammar" title="Show spelling & grammar suggestions">
-          <span id="grammar-icon" class="grammar-icon" aria-hidden="true"></span>
+        <span id="compile-status" class="status-chip static" title="Compile result">
+          <span id="compile-icon" class="status-icon" aria-hidden="true"></span>
+          <span id="compile-label">No errors</span>
+        </span>
+        <button id="grammar-status" class="status-chip" title="Show spelling &amp; grammar suggestions">
+          <span id="grammar-icon" class="status-icon" aria-hidden="true"></span>
           <span id="grammar-label">Grammar</span>
         </button>
         <span id="engine-status" class="status-text muted"></span>

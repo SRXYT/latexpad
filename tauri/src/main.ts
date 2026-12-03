@@ -36,8 +36,9 @@ import {
   syncForward,
   syncReverse,
 } from "./api";
-import { createEditor, type Editor } from "./editor";
+import { createEditor, type Editor, type EditorTheme } from "./editor";
 import { MATH_SYMBOLS, latexCompletionSource } from "./completions";
+import { THEMES, paintTokens, resolveTokens, themeById, type Theme } from "./themes";
 import { EditorView } from "@codemirror/view";
 import { CompletionContext } from "@codemirror/autocomplete";
 import { PdfPane } from "./pdf";
@@ -47,6 +48,7 @@ import { mountMenubar, type Menu } from "./ui/menubar";
 import { mountSidebar } from "./ui/sidebar";
 import { renderTabs } from "./ui/tabs";
 import { loadSettings, saveSettings } from "./settings";
+import { describeCompile, parseCompileLog, type CompileIssue } from "./compilelog";
 
 const el = <T extends HTMLElement>(id: string): T => {
   const node = document.getElementById(id);
@@ -57,8 +59,6 @@ const el = <T extends HTMLElement>(id: string): T => {
 const ui = {
   sidebarToggle: el<HTMLButtonElement>("sidebar-toggle"),
   menubar: el<HTMLElement>("menubar"),
-  themeBtn: el<HTMLButtonElement>("theme-btn"),
-  compileBtn: el<HTMLButtonElement>("compile-btn"),
   sidebar: el<HTMLElement>("sidebar"),
   sidebarTitle: el<HTMLElement>("sidebar-title"),
   sidebarRefresh: el<HTMLButtonElement>("sidebar-refresh"),
@@ -77,15 +77,15 @@ const ui = {
   grammarStatus: el<HTMLButtonElement>("grammar-status"),
   grammarIcon: el<HTMLElement>("grammar-icon"),
   grammarLabel: el<HTMLElement>("grammar-label"),
+  compileStatus: el<HTMLElement>("compile-status"),
+  compileIcon: el<HTMLElement>("compile-icon"),
+  compileLabel: el<HTMLElement>("compile-label"),
   dictToggle: el<HTMLButtonElement>("dict-toggle"),
   dictView: el<HTMLDivElement>("dict-view"),
   dictInput: el<HTMLInputElement>("dict-input"),
   dictAddBtn: el<HTMLButtonElement>("dict-add-btn"),
   dictList: el<HTMLUListElement>("dict-list"),
   dictEmpty: el<HTMLParagraphElement>("dict-empty"),
-  logPanel: el<HTMLElement>("log-panel"),
-  logText: el<HTMLPreElement>("log-text"),
-  logClose: el<HTMLButtonElement>("log-close"),
   status: el<HTMLElement>("status"),
   engineStatus: el<HTMLElement>("engine-status"),
   cursorStatus: el<HTMLElement>("cursor-status"),
@@ -244,6 +244,9 @@ async function loadProject(root: string): Promise<void> {
     state.docs = [];
     state.activePath = null;
     state.expanded.clear();
+    // A different folder has never been compiled: drop the previous result
+    // rather than showing errors from a document the user no longer has open.
+    setCompileIndicator("idle");
 
     state.tree = await projectTree(root);
     for (const row of state.tree) {
@@ -312,7 +315,7 @@ function activate(path: string): void {
   applyingText = true;
   editor.setText(doc.text);
   applyingText = false;
-  editor.setTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
+  editor.setTheme(editorTheme());
   editor.showDiagnostics([]);
   state.diagnostics = [];
   renderGrammarPanel();
@@ -384,6 +387,66 @@ async function saveActive(): Promise<boolean> {
 
 // ---------------------------------------------------------------- compile
 
+/**
+ * The compile control's two glyphs: a page with a tick, and a page with a bang.
+ * Drawn rather than borrowed from a text character, so it cannot be mistaken
+ * for the grammar tick beside it at 12 px.
+ */
+const COMPILE_ICON = {
+  clean:
+    '<svg viewBox="0 0 16 16"><path d="M4 1.7h4.9L12 4.9v9.4H4z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M8.9 1.7v3.2H12" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M6.1 10l1.6 1.6 3-3.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  error:
+    '<svg viewBox="0 0 16 16"><path d="M4 1.7h4.9L12 4.9v9.4H4z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M8.9 1.7v3.2H12" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 7.2v3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="12.4" r="0.85" fill="currentColor"/></svg>',
+};
+
+/**
+ * Paint the compile status readout in the status bar.
+ *
+ * `idle` is a fresh document ("No errors" would be a claim), `compiling` spins,
+ * `clean` is the tick with the warning count if any, and `error` is the red
+ * page-with-bang and the number of errors.
+ */
+function setCompileIndicator(
+  kind: "idle" | "compiling" | "clean" | "error",
+  label?: string,
+  issues: CompileIssue[] = [],
+): void {
+  ui.compileIcon.classList.toggle("spinning", kind === "compiling");
+  ui.compileStatus.classList.toggle("is-error", kind === "error");
+  ui.compileIcon.innerHTML =
+    kind === "clean" ? COMPILE_ICON.clean : kind === "error" ? COMPILE_ICON.error : "";
+  ui.compileLabel.textContent =
+    label ?? (kind === "idle" ? "Not compiled" : kind === "compiling" ? "Compiling…" : "No errors");
+
+  // No panel to open any more: the tooltip is where the details live, so it
+  // lists the first few errors the way the log used to.
+  ui.compileStatus.title = issues.length
+    ? issues
+        .slice(0, 5)
+        .map((issue) => (issue.line ? `Line ${issue.line}: ${issue.message}` : issue.message))
+        .join("\n")
+    : kind === "idle"
+      ? "Nothing compiled yet — Ctrl+Enter compiles"
+      : kind === "clean"
+        ? "The last compile reported no errors"
+        : "Compile failed";
+}
+
+/** Update the readout from a finished compile (also used by the dev probe). */
+function showCompileResult(result: CompileResponse): void {
+  const summary = parseCompileLog(result.log);
+  if (result.ok) {
+    const label = describeCompile(summary, true);
+    setCompileIndicator("clean", label);
+    ui.compileStatus.title = `Last compile: ${label.toLowerCase()}`;
+    return;
+  }
+  // A failure with no parseable error is still a failure: say so rather than
+  // showing a tick with "0 errors".
+  setCompileIndicator("error", describeCompile(summary, false), summary.errors);
+  if (!summary.errors.length) ui.compileLabel.textContent = "Compile failed";
+}
+
 async function compile(): Promise<void> {
   const doc = activeDoc();
   if (!doc) {
@@ -395,24 +458,18 @@ async function compile(): Promise<void> {
     if (!saved) return;
   }
 
-  ui.compileBtn.disabled = true;
   setStatus("Compiling…");
+  setCompileIndicator("compiling");
   try {
     const result: CompileResponse = await compileDocument(doc.path);
     if (result.pdf) await pdf.load(result.pdf);
-
-    if (result.ok) {
-      ui.logPanel.hidden = true;
-      setStatus(`Compiled in ${result.duration_ms} ms`);
-    } else {
-      ui.logText.textContent = result.log;
-      ui.logPanel.hidden = false;
-      setStatus("Compile failed — see log");
-    }
+    showCompileResult(result);
+    setStatus(
+      result.ok ? `Compiled in ${result.duration_ms} ms` : `Compile failed — ${describeCompile(parseCompileLog(result.log), false)}`,
+    );
   } catch (error) {
     setStatus(String(error));
-  } finally {
-    ui.compileBtn.disabled = false;
+    setCompileIndicator("error", "Compile failed");
   }
 }
 
@@ -781,6 +838,30 @@ function showSettings(): void {
     });
     sizeRow.append(sizeText, size);
     body.append(sizeRow);
+
+    // Theme: a select here, a swatch gallery in View ▸ Theme…
+    const themeRow = document.createElement("label");
+    themeRow.className = "setting-row";
+    const themeText = document.createElement("span");
+    themeText.textContent = "Theme";
+    const themeSelect = document.createElement("select");
+    // Same treatment as the document picker in the top bar: no native arrow,
+    // a theme-drawn chevron, and options that follow the palette.
+    themeSelect.className = "file-select theme-select";
+    const systemOption = document.createElement("option");
+    systemOption.value = "system";
+    systemOption.textContent = "System";
+    themeSelect.append(systemOption);
+    for (const theme of THEMES) {
+      const option = document.createElement("option");
+      option.value = theme.id;
+      option.textContent = theme.name;
+      themeSelect.append(option);
+    }
+    themeSelect.value = state.settings.theme;
+    themeSelect.addEventListener("change", () => chooseTheme(themeSelect.value));
+    themeRow.append(themeText, themeSelect);
+    body.append(themeRow);
   });
 }
 
@@ -854,6 +935,7 @@ function buildMenus(): Menu[] {
         { label: "New folder…", run: () => void newFolder() },
         { label: "Open folder…", hint: "Ctrl+O", run: () => void openFolderFlow() },
         { label: "Make a copy", run: () => void duplicateActive() },
+        { label: "Compile", hint: "Ctrl+Enter", run: () => void compile() },
         { separator: true },
         { label: "Show version history…", run: () => void showHistory() },
         { label: "Word count…", run: showWordCount },
@@ -934,6 +1016,8 @@ function buildMenus(): Menu[] {
     {
       label: "View",
       items: () => [
+        { label: "Theme…", run: showThemes },
+        { separator: true },
         {
           label: "Split view",
           checked: () => state.settings.layout === "split",
@@ -1017,35 +1101,138 @@ function buildMenus(): Menu[] {
 
 // ---------------------------------------------------------------- wiring
 
-function setTheme(mode: "light" | "dark"): void {
-  document.documentElement.dataset.theme = mode;
-  ui.themeBtn.textContent = mode === "dark" ? "Light" : "Dark";
-  editor.setTheme(mode);
-  localStorage.setItem("latexpad.theme", mode);
+// ---------------------------------------------------------------- theming
+
+/** Accent reported by the desktop session, if the shell could read it. */
+let desktopAccent: string | null = null;
+/** Whether the desktop session is dark, for the "System" theme. */
+let desktopDark = false;
+/** The theme currently painted, so the top bar and the editor can follow it. */
+let activeTheme: Theme = themeById("default-light");
+
+/**
+ * Resolve a settings id to a theme. `"system"` has no palette of its own: it
+ * follows the desktop's light/dark preference and the two default themes.
+ */
+function resolveTheme(id: string): Theme {
+  if (id === "system") return themeById(desktopDark ? "default-dark" : "default-light");
+  return themeById(id);
 }
 
-/** Flip between the light and dark palettes and remember the choice. */
-function toggleTheme(): void {
-  setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+/** Paint the palette onto `<html>`; `<html data-theme>` drives native widgets. */
+function applyTheme(id: string): void {
+  const theme = resolveTheme(id);
+  const root = document.documentElement;
+  // Inline custom properties beat the stylesheet blocks, so one pass replaces
+  // the previous theme completely — no need to clear anything first.
+  paintTokens(root.style, resolveTokens(theme, desktopAccent));
+  root.dataset.theme = theme.dark ? "dark" : "light";
+  root.dataset.themeId = theme.id;
+  activeTheme = theme;
 }
 
-/** Apply the stored theme, if there is one; otherwise keep the system's. */
+/** What the editor needs in order to paint its syntax colours. */
+function editorTheme(): EditorTheme {
+  return { dark: activeTheme.dark, syntax: activeTheme.syntax };
+}
+
+/** Apply a theme, hand it to the editor and remember it. */
+function chooseTheme(id: string): void {
+  state.settings.theme = id;
+  applyTheme(id);
+  editor?.setTheme(editorTheme());
+  saveSettings(state.settings);
+}
+
+/** Paint the saved theme before the editor exists. */
 function restoreTheme(): void {
-  const stored = localStorage.getItem("latexpad.theme");
-  // With no explicit choice, keep whatever the desktop theme pass selected.
-  const mode =
-    stored === "dark" || stored === "light"
-      ? stored
-      : (document.documentElement.dataset.theme as "light" | "dark") || "light";
-  document.documentElement.dataset.theme = mode;
-  ui.themeBtn.textContent = mode === "dark" ? "Light" : "Dark";
-  // The editor does not exist yet at this point in boot; it picks the theme up
-  // from data-theme when it is created (see createEditor call below).
+  // Migrate the old standalone key, which only ever held "light" or "dark".
+  const legacy = localStorage.getItem("latexpad.theme");
+  if (legacy === "light" || legacy === "dark") {
+    if (state.settings.theme === "system") state.settings.theme = `default-${legacy}`;
+    localStorage.removeItem("latexpad.theme");
+  }
+  applyTheme(state.settings.theme);
 }
 
-/** The theme actually in effect, for places that need to re-apply it. */
-function currentTheme(): "light" | "dark" {
-  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+/** Theme ▸ picker: every palette, applied as you click, with a live preview. */
+function showThemes(): void {
+  openModal("Theme", (body, close) => {
+    const grid = document.createElement("div");
+    grid.className = "theme-grid";
+
+    const cards: HTMLButtonElement[] = [];
+    for (const theme of THEMES) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "theme-card";
+      card.dataset.themeId = theme.id;
+      card.title = theme.dark ? `${theme.name} (dark)` : `${theme.name} (light)`;
+
+      // Preview drawn from the theme's own tokens, not the active palette.
+      const preview = document.createElement("span");
+      preview.className = "theme-preview";
+      preview.style.setProperty("--card-bg", theme.tokens.bg);
+      preview.style.setProperty("--card-panel", theme.tokens.panel);
+      preview.style.setProperty("--card-text", theme.tokens.text);
+      preview.style.setProperty("--card-accent", theme.tokens.accent);
+      const accentBar = document.createElement("span");
+      accentBar.className = "theme-accent";
+      const line = document.createElement("span");
+      line.className = "theme-line";
+      const line2 = document.createElement("span");
+      line2.className = "theme-line short";
+      preview.append(accentBar, line, line2);
+
+      const name = document.createElement("span");
+      name.className = "theme-name";
+      name.textContent = theme.name;
+
+      card.append(preview, name);
+      card.addEventListener("click", () => {
+        chooseTheme(theme.id);
+        for (const item of cards) item.classList.toggle("active", item.dataset.themeId === theme.id);
+      });
+      cards.push(card);
+      grid.append(card);
+    }
+
+    // "System" is a choice, not a palette: it follows the desktop.
+    const system = document.createElement("button");
+    system.type = "button";
+    system.className = "theme-card";
+    system.dataset.themeId = "system";
+    system.title = "Follow the desktop's light/dark preference";
+    const systemPreview = document.createElement("span");
+    systemPreview.className = "theme-preview system";
+    const systemName = document.createElement("span");
+    systemName.className = "theme-name";
+    systemName.textContent = "System";
+    system.append(systemPreview, systemName);
+    system.addEventListener("click", () => {
+      chooseTheme("system");
+      for (const item of [system, ...cards]) {
+        item.classList.toggle("active", item.dataset.themeId === "system");
+      }
+    });
+    cards.push(system);
+    grid.append(system);
+
+    for (const item of cards) {
+      item.classList.toggle(
+        "active",
+        item.dataset.themeId === (state.settings.theme === "system" ? "system" : activeTheme.id),
+      );
+    }
+
+    const note = document.createElement("p");
+    note.className = "modal-text";
+    note.textContent = "The editor's syntax colours change with the theme. Esc closes this.";
+    body.append(grid, note);
+
+    // Esc closes through the shared modal host; the button is a second way out.
+    void close;
+  });
 }
 
 interface DesktopTheme {
@@ -1078,9 +1265,9 @@ function lockDownWebview(): void {
 }
 
 /**
- * Adopt the desktop's fonts and accent colour, so the window looks like the
- * rest of the session instead of shipping its own palette. The stored theme
- * choice still wins; only the default follows the system.
+ * Adopt the desktop's fonts, and note its accent colour and light/dark
+ * preference. Fonts always come from the session — themes are about colour —
+ * while the accent is only used by the two default themes.
  */
 async function applyDesktopTheme(): Promise<void> {
   const theme = await invoke<DesktopTheme>("desktop_theme").catch(() => null);
@@ -1091,14 +1278,11 @@ async function applyDesktopTheme(): Promise<void> {
   const style = document.documentElement.style;
   style.setProperty("--font-ui", `"${family(theme.font)}", system-ui, sans-serif`);
   style.setProperty("--font-mono", `"${family(theme.mono)}", ui-monospace, monospace`);
-  style.setProperty("--accent", theme.accent);
-  // Dark text on a light accent, white on a dark one — GNOME accents vary a lot.
-  const [r, g, b] = [1, 3, 5].map((index) =>
-    parseInt(theme.accent.replace("#", "").slice(index - 1, index + 1), 16),
-  );
-  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-  style.setProperty("--accent-text", luminance > 0.6 ? "#10131a" : "#ffffff");
-  if (!localStorage.getItem("latexpad.theme")) {
+  desktopAccent = theme.accent;
+  desktopDark = theme.dark;
+  // Before the theme pass, keep a "system" choice consistent with the desktop
+  // so the first paint does not flash the other scheme.
+  if (state.settings.theme === "system") {
     document.documentElement.dataset.theme = theme.dark ? "dark" : "light";
   }
 }
@@ -1454,17 +1638,26 @@ function clampNumber(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
-/** Resize the suggestions panel, respecting the minimum and remembering it. */
-function setGrammarHeight(pixels: number): void {
+/** Resize a bottom panel, respecting its minimum and remembering the height. */
+function setPanelHeight(panel: HTMLElement, key: string, min: number, pixels: number): void {
   const max = Math.round(window.innerHeight * 0.85);
-  const height = Math.round(clampNumber(pixels, GRAMMAR_MIN_HEIGHT, max));
-  ui.grammarPanel.style.height = `${height}px`;
-  localStorage.setItem(GRAMMAR_HEIGHT_KEY, String(height));
+  const height = Math.round(clampNumber(pixels, min, max));
+  panel.style.height = `${height}px`;
+  localStorage.setItem(key, String(height));
 }
 
-/** Enable dragging (or arrow-keying) the grip above the suggestions panel. */
-function wireGrammarResize(): void {
-  const handle = ui.grammarResize;
+/** Re-apply a remembered panel height, if there is one that still fits. */
+function restorePanelHeight(panel: HTMLElement, key: string, min: number): void {
+  const saved = Number(localStorage.getItem(key));
+  if (Number.isFinite(saved) && saved >= min) panel.style.height = `${saved}px`;
+}
+
+/**
+ * Drag (or arrow-key) a panel's grip. Shared by the suggestions panel and the
+ * compiler log so both behave identically — the log used to be a fixed-height
+ * strip, and a long Tectonic transcript needed a scroller to read.
+ */
+function wirePanelResize(panel: HTMLElement, handle: HTMLElement, key: string, min: number): void {
   let dragging = false;
   let startY = 0;
   let startHeight = 0;
@@ -1472,9 +1665,9 @@ function wireGrammarResize(): void {
   handle.addEventListener("pointerdown", (event) => {
     dragging = true;
     startY = event.clientY;
-    const rect = ui.grammarPanel.getBoundingClientRect();
+    const rect = panel.getBoundingClientRect();
     startHeight = rect.height;
-    ui.grammarPanel.style.height = `${Math.round(rect.height)}px`;
+    panel.style.height = `${Math.round(rect.height)}px`;
     handle.classList.add("dragging");
     try {
       handle.setPointerCapture(event.pointerId);
@@ -1486,7 +1679,7 @@ function wireGrammarResize(): void {
 
   handle.addEventListener("pointermove", (event) => {
     if (!dragging) return;
-    setGrammarHeight(startHeight + (startY - event.clientY));
+    setPanelHeight(panel, key, min, startHeight + (startY - event.clientY));
   });
 
   const stop = (event: PointerEvent) => {
@@ -1504,10 +1697,15 @@ function wireGrammarResize(): void {
 
   handle.addEventListener("keydown", (event) => {
     if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-    const current = ui.grammarPanel.getBoundingClientRect().height;
-    setGrammarHeight(current + (event.key === "ArrowUp" ? 16 : -16));
+    const current = panel.getBoundingClientRect().height;
+    setPanelHeight(panel, key, min, current + (event.key === "ArrowUp" ? 16 : -16));
     event.preventDefault();
   });
+}
+
+/** Wire both bottom panels' grips. */
+function wirePanelResizes(): void {
+  wirePanelResize(ui.grammarPanel, ui.grammarResize, GRAMMAR_HEIGHT_KEY, GRAMMAR_MIN_HEIGHT);
 }
 
 /**
@@ -1562,7 +1760,7 @@ async function boot(): Promise<void> {
   });
 
   // The editor is created after restoreTheme(), so it takes the resolved theme here.
-  editor.setTheme(currentTheme());
+  editor.setTheme(editorTheme());
 
   pdf = new PdfPane(
     ui.pdfContainer,
@@ -1602,8 +1800,6 @@ async function boot(): Promise<void> {
 
   ui.sidebarToggle.addEventListener("click", toggleSidebar);
   ui.sidebarRefresh.addEventListener("click", () => void refreshTree());
-  ui.themeBtn.addEventListener("click", toggleTheme);
-  ui.compileBtn.addEventListener("click", () => void compile());
   ui.grammarStatus.addEventListener("click", () => {
     const show = ui.grammarPanel.hidden;
     ui.grammarPanel.hidden = !show;
@@ -1625,16 +1821,12 @@ async function boot(): Promise<void> {
       submitWord();
     }
   });
-  ui.logClose.addEventListener("click", () => {
-    ui.logPanel.hidden = true;
-  });
 
   document.addEventListener("keydown", (event) => {
     const mod = event.ctrlKey || event.metaKey;
 
     if (event.key === "Escape") {
       ui.grammarPanel.hidden = true;
-      ui.logPanel.hidden = true;
       editor.clearHighlight();
       menubar.close();
       closeModal();
@@ -1660,12 +1852,9 @@ async function boot(): Promise<void> {
   wireSplitter();
   wireTabScroll();
   wireTitlebar();
-  wireGrammarResize();
+  wirePanelResizes();
 
-  const savedHeight = Number(localStorage.getItem(GRAMMAR_HEIGHT_KEY));
-  if (Number.isFinite(savedHeight) && savedHeight >= GRAMMAR_MIN_HEIGHT) {
-    ui.grammarPanel.style.height = `${savedHeight}px`;
-  }
+  restorePanelHeight(ui.grammarPanel, GRAMMAR_HEIGHT_KEY, GRAMMAR_MIN_HEIGHT);
 
   await loadWords();
   applySettings();
@@ -2001,6 +2190,220 @@ async function runPerfProbe(outputPath: string): Promise<void> {
 }
 
 /**
+ * Headless check for theming (`themeprobe:<file>`).
+ *
+ * Every palette is applied in turn and the result is read back from computed
+ * styles — the point is to prove the paint actually changed (chrome *and*
+ * editor tokens), not that a settings value was written.
+ */
+async function runThemeProbe(outputPath: string): Promise<void> {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const originalId = state.settings.theme;
+  const originalText = editor.getText();
+
+  /** Distinct colours of the editor's token spans for a sample document. */
+  const syntaxOf = () => {
+    const seen = new Map<string, string>();
+    for (const span of editor.view.contentDOM.querySelectorAll<HTMLElement>(".cm-line span")) {
+      const text = span.textContent?.trim() ?? "";
+      const colour = getComputedStyle(span).color;
+      if (text && !seen.has(text)) seen.set(text, colour);
+    }
+    return Object.fromEntries([...seen].slice(0, 6));
+  };
+
+  const readBack = () => {
+    const app = document.getElementById("app");
+    const status = document.querySelector<HTMLElement>(".statusbar");
+    const button = document.querySelector<HTMLElement>(".btn.primary");
+    const root = document.documentElement;
+    return {
+      id: root.dataset.themeId ?? null,
+      scheme: root.dataset.theme ?? null,
+      appBackground: app ? getComputedStyle(app).backgroundColor : null,
+      panel: status ? getComputedStyle(status).backgroundColor : null,
+      text: getComputedStyle(editor.view.contentDOM).color,
+      accent: button ? getComputedStyle(button).backgroundColor : null,
+      editorBackground: getComputedStyle(editor.view.dom).backgroundColor,
+      syntax: syntaxOf(),
+    };
+  };
+
+  const report: Record<string, unknown> = { themeCount: THEMES.length, themes: {} as Record<string, unknown> };
+  applyingText = true;
+  editor.setText(
+    "\\documentclass{article} % a comment, in colour\n\\section{Intro}\nSome prose $\\alpha + \\beta$ end",
+  );
+  applyingText = false;
+  try {
+    for (const id of [...THEMES.map((theme) => theme.id), "system"]) {
+      chooseTheme(id);
+      await wait(40);
+      (report.themes as Record<string, unknown>)[id] = {
+        ...readBack(),
+        settingsId: state.settings.theme,
+        persisted: (localStorage.getItem("latexpad.settings.v3") ?? "").includes(`"theme":"${id}"`),
+      };
+    }
+  } catch (error) {
+    report.error = String(error);
+  } finally {
+    chooseTheme(originalId);
+    applyingText = true;
+    editor.setText(originalText);
+    applyingText = false;
+    const doc = activeDoc();
+    if (doc) doc.text = originalText;
+    renderTabsUI();
+  }
+
+  // The picker itself: does it render every palette, mark the active one, and
+  // does clicking a card really switch the theme?
+  showThemes();
+  await wait(150);
+  const cards = [...document.querySelectorAll<HTMLElement>(".theme-card")];
+  const first = cards[0]?.getBoundingClientRect();
+  const grid = document.querySelector<HTMLElement>(".theme-grid")?.getBoundingClientRect();
+  const before = document.documentElement.dataset.themeId;
+  cards[2]?.click();
+  await wait(60);
+  report.picker = {
+    cards: cards.length,
+    expected: THEMES.length + 1,
+    activeBefore: cards.find((card) => card.classList.contains("active"))?.dataset.themeId ?? null,
+    gridWidth: grid ? Math.round(grid.width) : null,
+    gridHeight: grid ? Math.round(grid.height) : null,
+    cardWidth: first ? Math.round(first.width) : null,
+    cardHeight: first ? Math.round(first.height) : null,
+    clicked: cards[2]?.dataset.themeId ?? null,
+    themeAfterClick: document.documentElement.dataset.themeId,
+    changed: before !== document.documentElement.dataset.themeId,
+    settingsAfterClick: state.settings.theme,
+    topbarHasThemeButton: document.getElementById("theme-btn") !== null,
+    topbarHasCompileButton: document.getElementById("compile-btn") !== null,
+  };
+  chooseTheme(originalId);
+  closeModal();
+
+  // The settings dialog is the other way in: it must offer the same list and
+  // apply on change, not only on Save.
+  showSettings();
+  await wait(120);
+  const select = document.querySelector<HTMLSelectElement>("select.theme-select");
+  const dialog: Record<string, unknown> = {
+    hasSelect: Boolean(select),
+    options: select?.options.length ?? 0,
+    valueAtOpen: select?.value ?? null,
+  };
+  if (select) {
+    select.value = "nord";
+    select.dispatchEvent(new Event("change"));
+    await wait(60);
+    dialog.valueAfterChange = document.documentElement.dataset.themeId;
+    dialog.applied = document.documentElement.dataset.themeId === "nord";
+  }
+  report.settingsDialog = dialog;
+  chooseTheme(originalId);
+  closeModal();
+
+  ui.engineStatus.textContent = `themeprobe ${THEMES.length} palettes`;
+  try {
+    await saveDocument(outputPath, JSON.stringify(report, null, 2));
+    setStatus(`themeprobe → ${outputPath}`);
+  } catch (error) {
+    setStatus(`themeprobe write failed: ${String(error)}`);
+  }
+}
+
+/**
+ * Headless check for the compile control (`compileprobe:<file>`).
+ *
+ * Compiles a deliberately broken document and a good one through the real
+ * engine, then reports what the parser made of each log and what the status-bar
+ * control shows. This is the only way to be sure the error count matches what
+ * Tectonic actually prints — a hand-written sample log proves nothing.
+ */
+async function runCompileProbe(outputPath: string): Promise<void> {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  const brokenPath = `${outputPath}.tex`;
+  const report: Record<string, unknown> = {};
+
+  const inspect = () => ({
+    label: ui.compileLabel.textContent,
+    isError: ui.compileStatus.classList.contains("is-error"),
+    spinning: ui.compileIcon.classList.contains("spinning"),
+    hasIcon: ui.compileIcon.querySelector("svg") !== null,
+    title: ui.compileStatus.title,
+  });
+
+  try {
+    await saveDocument(
+      brokenPath,
+      "\\documentclass{article}\n\\begin{document}\nHello \\undefinedmacro world\n\\end{document}\n",
+    );
+    const failed = await compileDocument(brokenPath);
+    showCompileResult(failed);
+    await wait(40);
+    const parsed = parseCompileLog(failed.log);
+    report.broken = {
+      ok: failed.ok,
+      logBytes: failed.log.length,
+      errorCount: parsed.errors.length,
+      firstError: parsed.errors[0] ?? null,
+      warnings: parsed.warnings,
+      ...inspect(),
+    };
+
+    // The readout must be a plain status, not a button: the log pane is gone.
+    report.ui = {
+      compileButton: document.getElementById("compile-btn") !== null,
+      logPanel: document.getElementById("log-panel") !== null,
+      tag: ui.compileStatus.tagName,
+      iconKind: ui.compileIcon.querySelector("svg path")?.getAttribute("d")?.slice(0, 12) ?? null,
+    };
+
+    // Clean and warning-only documents, written by the probe so the check does
+    // not depend on whatever the sample project happens to contain.
+    const goodPath = `${outputPath}.good.tex`;
+    await saveDocument(
+      goodPath,
+      "\\documentclass{article}\n\\begin{document}\nPerfectly fine text.\n\\end{document}\n",
+    );
+    const fine = await compileDocument(goodPath);
+    showCompileResult(fine);
+    await wait(40);
+    report.good = { ok: fine.ok, errorCount: parseCompileLog(fine.log).errors.length, ...inspect() };
+
+    const warnPath = `${outputPath}.warn.tex`;
+    await saveDocument(
+      warnPath,
+      "\\documentclass{article}\n\\begin{document}\nSee \\ref{sec:missing} for details.\n\\end{document}\n",
+    );
+    const warned = await compileDocument(warnPath);
+    showCompileResult(warned);
+    await wait(40);
+    const warnedSummary = parseCompileLog(warned.log);
+    report.warning = {
+      ok: warned.ok,
+      errorCount: warnedSummary.errors.length,
+      warnings: warnedSummary.warnings,
+      ...inspect(),
+    };
+  } catch (error) {
+    report.error = String(error);
+  }
+
+  setCompileIndicator("idle");
+  ui.engineStatus.textContent = `compileprobe ${JSON.stringify((report.broken as { errorCount?: number })?.errorCount)}`;
+  try {
+    await saveDocument(outputPath, JSON.stringify(report, null, 2));
+    setStatus(`compileprobe → ${outputPath}`);
+  } catch (error) {
+    setStatus(`compileprobe write failed: ${String(error)}`);
+  }
+}
+
+/**
  * The headless debug harness.
  *
  * Every `LATEXPAD_DEBUG=flag,...` behaviour lives here instead of inside
@@ -2025,8 +2428,11 @@ async function runDebugHarness(): Promise<void> {
   };
   if (has("compile")) void compile();
   if (has("grammar")) ui.grammarPanel.hidden = false;
-  if (has("light")) setTheme("light");
-  if (has("dark")) setTheme("dark");
+  // Theme checks: `light` / `dark` pick the default pair, `theme:<id>` any one.
+  if (has("light")) chooseTheme("default-light");
+  if (has("dark")) chooseTheme("default-dark");
+  const themeValue = flagValue("theme");
+  if (themeValue !== null) chooseTheme(themeValue);
   // Headless split check: `split:0.2` narrows the editor pane without dragging.
   const splitValue = flagValue("split");
   if (splitValue !== null) {
@@ -2063,6 +2469,7 @@ async function runDebugHarness(): Promise<void> {
     }, 500);
   }
   if (has("modal:symbols")) showSymbols();
+  if (has("modal:themes")) showThemes();
   if (has("modal:history")) void showHistory();
   if (has("modal:words")) showWordCount();
   if (has("format:bold")) {
@@ -2883,4 +3290,8 @@ async function runDebugHarness(): Promise<void> {
   if (tabProbePath !== null) await runTabProbe(tabProbePath);
   const perfProbePath = flagValue("perfprobe");
   if (perfProbePath !== null) await runPerfProbe(perfProbePath);
+  const themeProbePath = flagValue("themeprobe");
+  if (themeProbePath !== null) await runThemeProbe(themeProbePath);
+  const compileProbePath = flagValue("compileprobe");
+  if (compileProbePath !== null) await runCompileProbe(compileProbePath);
 }

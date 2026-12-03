@@ -5,6 +5,8 @@
  */
 export interface Settings {
   layout: "split" | "editor" | "pdf";
+  /** Palette id, or "system" to follow the desktop's light/dark preference. */
+  theme: string;
   showTabs: boolean;
   equationPreview: boolean;
   autoCompileOnSave: boolean;
@@ -25,6 +27,7 @@ const KEY = "latexpad.settings.v3";
 
 const DEFAULTS: Settings = {
   layout: "split",
+  theme: "system",
   showTabs: true,
   equationPreview: true,
   autoCompileOnSave: true,

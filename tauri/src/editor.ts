@@ -54,6 +54,8 @@ import { tags as t } from "@lezer/highlight";
 
 import type { Diagnostic } from "./api";
 import { latexCompletionSource } from "./completions";
+import type { SyntaxColors } from "./themes";
+import { FALLBACK_SYNTAX } from "./themes";
 
 /** Callbacks the shell wires to its own state. */
 export interface EditorHooks {
@@ -127,16 +129,30 @@ const lineHighlightField = StateField.define<DecorationSet>({
   provide: (field) => EditorView.decorations.from(field),
 });
 
-/** LaTeX token colours, chosen to stay readable on both backgrounds. */
-const latexHighlight = HighlightStyle.define([
-  { tag: t.keyword, color: "#a626a4" },
-  { tag: t.comment, color: "#8a8a94", fontStyle: "italic" },
-  { tag: t.string, color: "#1f7a4d" },
-  { tag: t.typeName, color: "#2f6fed" },
-  { tag: t.atom, color: "#b45309" },
-  { tag: t.number, color: "#b45309" },
-  { tag: t.meta, color: "#8a5a00" },
-]);
+/**
+ * LaTeX token colours for one theme.
+ *
+ * The chrome colours arrive as CSS variables, but CodeMirror's highlight style
+ * is built in JS, so each theme hands over its own syntax palette. `stex` only
+ * emits this handful of tags.
+ */
+function highlightFor(syntax: SyntaxColors): HighlightStyle {
+  return HighlightStyle.define([
+    { tag: t.keyword, color: syntax.keyword },
+    { tag: t.comment, color: syntax.comment, fontStyle: "italic" },
+    { tag: t.string, color: syntax.string },
+    { tag: t.typeName, color: syntax.typeName },
+    { tag: t.atom, color: syntax.atom },
+    { tag: t.number, color: syntax.number },
+    { tag: t.meta, color: syntax.meta },
+  ]);
+}
+
+/** What the shell hands over when the palette changes. */
+export interface EditorTheme {
+  dark: boolean;
+  syntax: SyntaxColors;
+}
 
 const lightTheme = EditorView.theme(
   {
@@ -223,7 +239,8 @@ export interface Editor {
   showDiagnostics: (diagnostics: Diagnostic[]) => void;
   /** Remove the yellow "jumped here" line, if any. */
   clearHighlight: () => void;
-  setTheme: (mode: "light" | "dark") => void;
+  /** Repaint for `theme`: chrome colours are CSS, syntax colours are rebuilt here. */
+  setTheme: (theme: EditorTheme) => void;
   focus: () => void;
   // --- editing primitives used by the menus ---
   undo: () => void;
@@ -348,6 +365,7 @@ const mathTooltip = hoverTooltip(
  */
 export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
   const themeCompartment = new Compartment();
+  const syntaxCompartment = new Compartment();
   const mathHoverCompartment = new Compartment();
   const completionCompartment = new Compartment();
   const mathHover = mathTooltip;
@@ -427,7 +445,7 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       bracketMatching(),
       EditorState.allowMultipleSelections.of(true),
       StreamLanguage.define(stex),
-      syntaxHighlighting(latexHighlight),
+      syntaxCompartment.of(syntaxHighlighting(highlightFor(FALLBACK_SYNTAX))),
       lineHighlightField,
       selectionDecorations,
       // Before the keymap holding `indentWithTab`: keymaps are tried in
@@ -747,9 +765,12 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
         ),
       );
     },
-    setTheme(mode) {
+    setTheme(theme) {
       view.dispatch({
-        effects: themeCompartment.reconfigure(mode === "dark" ? darkTheme : lightTheme),
+        effects: [
+          themeCompartment.reconfigure(theme.dark ? darkTheme : lightTheme),
+          syntaxCompartment.reconfigure(syntaxHighlighting(highlightFor(theme.syntax))),
+        ],
       });
     },
     clearHighlight,

@@ -10,7 +10,7 @@ is testable on its own and the frontend only deals with state and messages.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
-│ ☰   File  Edit  Insert  View  Format         ─  □  ×    Light Compile │
+│ ☰   File  Edit  Insert  View  Format               ─  □  ×    Compile │
 ├──────────────┬───────────────────────────────────────────────────────┤
 │ LATEXPAD     │  main.tex ×   intro.tex ×                             │
 │ ▾ sections   │   1 \documentclass{article}    ┌───────────────────┐  │
@@ -44,6 +44,7 @@ tauri/                  the app (self-contained Cargo project)
   src/ui/tabs.ts        open-document tabs
   src/ui/dialogs.ts     modal host (prompt, confirm, settings, history, symbols)
   src/styles.css        theme tokens and every surface recipe (island, tooltips, chrome)
+  src/themes.ts         the palettes: chrome tokens plus editor syntax colours
   index.html            static skeleton: chrome, panes, zoom menu, panels
   src-tauri/src/lib.rs  thin command surface over latexpad-core + file ops
 ```
@@ -141,6 +142,26 @@ after a 40 ms debounce (stock is 100 ms) and `Tab` is honoured 25 ms after the l
 completing a name inside `\ref{`/`\cite{` — costs about 0.3 ms for a document with a few hundred
 labels, and is cached per document revision.
 
+## Themes
+
+View ▸ Theme… (or File ▸ Settings) opens a gallery where every card paints its own palette;
+clicking one applies it immediately and remembers it.
+
+| Theme | |
+| --- | --- |
+| System | Follows the desktop's light/dark preference and borrows its accent |
+| Light · Dark | The two originals, still borrowing the desktop accent |
+| One Dark · Dracula · Nord · Gruvbox Dark · Tokyo Night · Catppuccin Mocha | The dark palettes people ask for by name |
+| Solarized Light · Solarized Dark | Schoonover's pair |
+| GitHub Light | GitHub's own light palette |
+
+A theme is 13 chrome colours **plus** 7 syntax colours, and the same palette paints the editor:
+choosing Dracula no longer leaves the light theme's magenta keywords behind (the old build did
+exactly that, because the highlight style was hard-coded). Menus, tabs, the status bar, tooltips,
+the completion list, the grammar panel and the PDF pane all read those tokens, so nothing keeps a
+stale colour. `<html data-theme="light|dark">` stays in sync regardless, because that is what tells
+WebKitGTK to draw native scrollbars and select popups in the right scheme.
+
 ## Menus
 
 The menu bar mirrors a familiar LaTeX editor, minus anything that needs a cloud
@@ -148,10 +169,10 @@ account or an AI service (and no Download — files are already local).
 
 | Menu | Items |
 | --- | --- |
-| **File** | New file · New folder · Open folder · Make a copy · Version history · Word count · Settings |
+| **File** | New file · New folder · Open folder · Make a copy · Compile · Version history · Word count · Settings |
 | **Edit** | Undo · Redo · Cut · Copy · Paste · Find · Select all |
 | **Insert** | Math · Symbol picker · Figure · Table · Citation · Abstract · Keywords · Title |
-| **View** | Split view · Editor only · PDF only · Show editor tabs · Equation preview on hover · Tab autocomplete · Show file sidebar |
+| **View** | Theme… · Split view · Editor only · PDF only · Show editor tabs · Equation preview on hover · Tab autocomplete · Show file sidebar |
 | **Format** | Bold · Italics · Bullet list · Numbered list · Increase/Decrease indentation · Normal · Section · Subsection · Subsubsection · Paragraph · Subparagraph |
 
 File operations are real: New file/folder create on disk, Make a copy writes
@@ -161,8 +182,8 @@ lists timestamped snapshots taken on every save (kept per document under
 
 The sidebar is a collapsible tree of the opened folder (folders first, hidden
 directories and `node_modules`/`target` skipped). Tabs track every open document
-with a dirty dot; the status bar keeps one cursor position, the grammar control
-and the engine path.
+with a dirty dot; the status bar keeps one cursor position, the grammar control,
+the compile result and the engine path.
 
 ## Shortcuts
 
@@ -194,6 +215,16 @@ and the engine path.
 **Compile.** `compiler.rs` runs Tectonic (`-X compile --synctex --keep-logs`) or
 `latexmk` directly — never through a shell — and reads the PDF plus
 `.synctex.gz` from `.latexpad/`. A warm compile of the demo is ~0.6 s.
+
+**Compile errors** are reported in the status bar next to the grammar control, not in a log
+pane: the readout shows `1 error` / `3 errors` with a page-and-bang icon (red, with the first
+five messages and their lines in the tooltip), `2 warnings` when TeX only grumbled, and
+`No errors` with a page-and-tick when it was clean. `parseCompileLog` reads the engines'
+`file.tex:12: message` summary lines and the classic `! …` banners, and de-duplicates the two
+views of the same problem — Tectonic prints the error, then dumps the transcript that contains
+it again, plus wrapper lines (`error: something bad happened inside XeTeX`) that are not
+document errors. Warnings live only in the `.log` transcript, which `compiler.rs` appends
+(tail, 200 kB cap): stdout never carries them.
 
 The preview is built **once when a document is opened**, then again after edits
 stop (900 ms debounce) and on save — all behind **Compile automatically**. It is
@@ -303,13 +334,15 @@ resize the window, and the rounded corners drop while maximised.
 
 **Desktop theming.** A `desktop_theme` command reads GNOME's `font-name`,
 `monospace-font-name`, `accent-color` and `color-scheme` from gsettings, so the
-app follows the session's font and accent. An explicit theme toggle still wins
-and is remembered in `localStorage`.
+app always follows the session's fonts — themes change colour, not type. The
+accent is only borrowed by the two default palettes; a named theme brings its
+own, or it would stop looking like the theme it is named after.
 
 **Settings** live under one versioned key (`latexpad.settings.v3`): layout,
-editor tabs, equation preview, auto-compile on save, font size, sidebar
-visibility, PDF zoom and PDF invert. Defaults are merged over whatever was
-stored, so an older or truncated object still yields a complete record.
+theme, editor tabs, equation preview, auto-compile on save, tab completion,
+font size, sidebar visibility, PDF zoom and PDF invert. Defaults are merged over
+whatever was stored, so an older or truncated object still yields a complete
+record.
 
 ## Checks
 
@@ -337,6 +370,10 @@ bar, because a click overwrites the status bar.
 | --- | --- |
 | `compile` | Compile and render on startup |
 | `dark` / `light` | Force a theme |
+| `theme:<id>` | Apply a palette by id (`theme:dracula`), for screenshots |
+| `modal:themes` | Open the theme gallery |
+| `themeprobe:<file>` | Apply all 12 choices, read the painted colours, click through the gallery; write the report to `<file>` |
+| `compileprobe:<file>` | Compile a broken, a clean and a warning-only document through the real engine; report the parsed counts and the status-bar readout |
 | `jump:N` | Put the caret on line `N` |
 | `menu:N` | Open the `N`-th top-level menu |
 | `modal:settings\|symbols\|history\|words` | Open that dialog |

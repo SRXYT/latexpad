@@ -190,8 +190,8 @@ pub fn compile(root: &Path) -> Result<CompileOutput, String> {
 
     let duration_ms = started.elapsed().as_millis();
 
-    // Both engines write human-readable diagnostics to stdout/stderr; some
-    // TeX builds split them, so concatenate in a stable order.
+    // Both engines write their human-readable diagnostics to stdout/stderr;
+    // some TeX builds split them, so concatenate in a stable order.
     let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
     log.push_str(&String::from_utf8_lossy(&output.stderr));
 
@@ -199,6 +199,23 @@ pub fn compile(root: &Path) -> Result<CompileOutput, String> {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "document".to_string());
+
+    // The transcript — where every `LaTeX Warning:` and each `! error` banner
+    // actually lives — is written to `<outdir>/<stem>.log`, never to stdout.
+    // Append it (tail only: a runaway document can produce megabytes) so the
+    // log pane shows what TeX really said and warnings can be counted.
+    const MAX_TRANSCRIPT: usize = 200_000;
+    if let Ok(transcript) = std::fs::read_to_string(outdir.join(format!("{stem}.log"))) {
+        if !transcript.trim().is_empty() {
+            let mut start = transcript.len().saturating_sub(MAX_TRANSCRIPT);
+            while start < transcript.len() && !transcript.is_char_boundary(start) {
+                start += 1;
+            }
+            log.push_str("\n--- TeX transcript ---\n");
+            log.push_str(&transcript[start..]);
+        }
+    }
+
     let pdf_path = outdir.join(format!("{stem}.pdf"));
     let synctex_path = outdir.join(format!("{stem}.synctex.gz"));
 
