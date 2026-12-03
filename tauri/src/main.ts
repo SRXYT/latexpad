@@ -54,6 +54,7 @@ import type { WordHit } from "./pdf";
 import { closeModal, confirmAction, openModal, promptText } from "./ui/dialogs";
 import { mountMenubar, type Menu } from "./ui/menubar";
 import { markActiveOutline, renderOutline } from "./ui/outline";
+import { mountPalette, type PaletteItem } from "./ui/palette";
 import { markActiveResult, renderSearchResults } from "./ui/search";
 import { mountSidebar } from "./ui/sidebar";
 import { renderTabs } from "./ui/tabs";
@@ -82,6 +83,10 @@ const ui = {
   outlinePanel: el<HTMLElement>("outline-panel"),
   outlineList: el<HTMLElement>("outline-list"),
   outlineStatus: el<HTMLElement>("outline-status"),
+  palette: el<HTMLElement>("palette"),
+  paletteInput: el<HTMLInputElement>("palette-input"),
+  paletteList: el<HTMLElement>("palette-list"),
+  paletteHint: el<HTMLElement>("palette-hint"),
   tabProblems: el<HTMLButtonElement>("tab-problems"),
   tabLog: el<HTMLButtonElement>("tab-log"),
   compileLog: el<HTMLElement>("compile-log"),
@@ -176,6 +181,7 @@ let editor: Editor;
 let pdf: PdfPane;
 let menubar: ReturnType<typeof mountMenubar>;
 let sidebar: ReturnType<typeof mountSidebar>;
+let palette: ReturnType<typeof mountPalette>;
 let lintTimer = 0;
 let lintSeq = 0;
 /** True while the editor is being filled programmatically, so loading a file
@@ -1195,6 +1201,8 @@ function buildMenus(): Menu[] {
     {
       label: "View",
       items: () => [
+        { label: "Command palette…", hint: "Ctrl+P", run: () => void showPalette() },
+        { separator: true },
         { label: "Theme…", run: showThemes },
         { separator: true },
         {
@@ -1538,6 +1546,144 @@ async function openOutlineEntry(entry: OutlineEntry): Promise<void> {
   editor.jumpToLine(entry.line);
   markActiveOutline(ui.outlineList, entry.path, entry.line);
   setStatus(`${baseName(entry.path)} · line ${entry.line}`);
+}
+
+/**
+ * Everything the palette can reach: menu actions, files the editor can open,
+ * headings, maths symbols and the settings the View menu toggles.
+ *
+ * Built fresh each time it opens — the menus are lazy (they read current state),
+ * and a file may have appeared since the last time.
+ */
+async function buildPaletteItems(): Promise<PaletteItem[]> {
+  const items: PaletteItem[] = [];
+
+  for (const menu of buildMenus()) {
+    for (const entry of menu.items()) {
+      if (entry.separator || !entry.label || !entry.run) continue;
+      if (entry.disabled?.()) continue;
+      const action = entry.run;
+      items.push({
+        kind: "command",
+        title: entry.label,
+        meta: menu.label,
+        hint: entry.hint,
+        run: action,
+      });
+    }
+  }
+
+  for (const row of state.tree) {
+    if (row.is_dir || !/\.(tex|bib|sty|cls)$/i.test(row.name)) continue;
+    const folder = row.path.slice(0, Math.max(0, row.path.length - row.name.length - 1));
+    const relative = state.root ? folder.replace(state.root, "").replace(/^[\\/]/, "") : "";
+    items.push({
+      kind: "file",
+      title: row.name,
+      meta: relative || "project root",
+      run: () => void openDocument(row.path),
+    });
+  }
+
+  if (state.root) {
+    if (!state.outline.length) {
+      state.outline = await projectOutline(state.root).catch(() => state.outline);
+    }
+    for (const entry of state.outline) {
+      items.push({
+        kind: "section",
+        title: entry.title,
+        meta: `${baseName(entry.path)}:${entry.line}`,
+        run: () => void openOutlineEntry(entry),
+      });
+    }
+  }
+
+  // Symbols insert at the caret; the LaTeX name is the title because that is
+  // what people type, with the glyph beside it as the description.
+  for (const symbol of MATH_SYMBOLS) {
+    items.push({
+      kind: "symbol",
+      title: symbol.latex,
+      meta: symbol.glyph,
+      run: () => insertSnippet(symbol.latex),
+    });
+  }
+
+  for (const theme of THEMES) {
+    items.push({
+      kind: "setting",
+      title: `Theme: ${theme.name}`,
+      meta: theme.id === state.settings.theme ? "current" : "",
+      run: () => chooseTheme(theme.id),
+    });
+  }
+
+  const toggles: { label: string; on: () => boolean; flip: () => void }[] = [
+    {
+      label: "Autocomplete",
+      on: () => state.settings.autoComplete,
+      flip: () => {
+        state.settings.autoComplete = !state.settings.autoComplete;
+      },
+    },
+    {
+      label: "Equation preview on hover",
+      on: () => state.settings.equationPreview,
+      flip: () => {
+        state.settings.equationPreview = !state.settings.equationPreview;
+      },
+    },
+    {
+      label: "Compile on save",
+      on: () => state.settings.autoCompileOnSave,
+      flip: () => {
+        state.settings.autoCompileOnSave = !state.settings.autoCompileOnSave;
+      },
+    },
+    {
+      label: "Editor tabs",
+      on: () => state.settings.showTabs,
+      flip: () => {
+        state.settings.showTabs = !state.settings.showTabs;
+      },
+    },
+    {
+      label: "Invert PDF",
+      on: () => state.settings.pdfInvert,
+      flip: () => {
+        state.settings.pdfInvert = !state.settings.pdfInvert;
+        pdf.setInvert(state.settings.pdfInvert);
+        ui.pdfInvert.checked = state.settings.pdfInvert;
+      },
+    },
+    {
+      label: "File sidebar",
+      on: () => state.settings.sidebarOpen,
+      flip: () => {
+        state.settings.sidebarOpen = !state.settings.sidebarOpen;
+      },
+    },
+  ];
+  for (const toggle of toggles) {
+    items.push({
+      kind: "setting",
+      title: `${toggle.label}: ${toggle.on() ? "on" : "off"}`,
+      meta: "toggle",
+      run: () => {
+        toggle.flip();
+        applySettings();
+        saveSettings(state.settings);
+      },
+    });
+  }
+
+  return items;
+}
+
+/** Open the palette with a freshly built list. */
+async function showPalette(): Promise<void> {
+  palette.open(await buildPaletteItems());
 }
 
 /** Refresh the citation keys the completion list offers. */
@@ -2222,6 +2368,12 @@ async function boot(): Promise<void> {
   });
 
   menubar = mountMenubar(ui.menubar, buildMenus());
+  palette = mountPalette({
+    backdrop: ui.palette,
+    input: ui.paletteInput,
+    list: ui.paletteList,
+    hint: ui.paletteHint,
+  });
 
   ui.sidebarToggle.addEventListener("click", toggleSidebar);
 
@@ -2369,6 +2521,13 @@ async function boot(): Promise<void> {
     if (mod && event.key.toLowerCase() === "b" && !event.shiftKey) {
       event.preventDefault();
       toggleSidebar();
+    }
+    if (mod && event.key.toLowerCase() === "p") {
+      event.preventDefault();
+      // The same shortcut closes it, as in every editor that has one.
+      if (palette.isOpen()) palette.close();
+      else void showPalette();
+      return;
     }
     if (mod && event.shiftKey && event.key.toLowerCase() === "f") {
       event.preventDefault();
@@ -4047,6 +4206,87 @@ async function runDebugHarness(): Promise<void> {
       await saveDocument(outPath, JSON.stringify({ word: wanted, results }, null, 2));
       ui.engineStatus.textContent = `wordfind ${wanted}: ${results.length}`;
     }
+  }
+
+  // Command palette: `paletteprobe:<file>`.
+  const paletteValue = flagValue("paletteprobe");
+  if (paletteValue !== null) {
+    const report: Record<string, unknown> = { error: null };
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const rowsOf = () =>
+      [...ui.paletteList.querySelectorAll<HTMLElement>(".palette-row")].map((row) => ({
+        kind: row.dataset.kind ?? "",
+        title: row.querySelector(".palette-title")?.textContent ?? "",
+        meta: row.querySelector(".palette-meta")?.textContent ?? "",
+      }));
+    try {
+      await waitForPdfPage(1);
+
+      // Through the real shortcut, the way a user opens it.
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "p", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+      await wait(400);
+      const style = getComputedStyle(ui.palette);
+      report.hotkey = {
+        open: palette.isOpen(),
+        visible: !ui.palette.hidden,
+        blur: style.backdropFilter || style.getPropertyValue("-webkit-backdrop-filter"),
+        veil: style.backgroundColor,
+        rows: rowsOf().length,
+        first: rowsOf().slice(0, 4),
+      };
+
+      // Menus: the entry that also opens it.
+      const viewMenu = buildMenus().find((menu) => menu.label === "View");
+      report.menu = {
+        present: Boolean(viewMenu?.items().some((item) => item.label === "Command palette…")),
+      };
+
+      // Commands, symbols and settings all answer to a query.
+      palette.setQuery("comp");
+      await wait(120);
+      report.commands = rowsOf().slice(0, 4);
+
+      palette.setQuery("alpha");
+      await wait(120);
+      report.symbols = rowsOf().slice(0, 3);
+
+      palette.setQuery("theme dracula");
+      await wait(120);
+      report.settings = rowsOf().slice(0, 3);
+
+      // A file row, clicked the way a pointer would.
+      palette.setQuery("body");
+      await wait(120);
+      const fileRow = [...ui.paletteList.querySelectorAll<HTMLElement>(".palette-row")].find(
+        (row) => row.querySelector(".palette-title")?.textContent === "body.tex",
+      );
+      report.files = {
+        rows: rowsOf().slice(0, 3),
+        clicked: Boolean(fileRow),
+      };
+      fileRow?.click();
+      await wait(500);
+      report.opened = {
+        doc: state.activePath?.split("/").pop() ?? null,
+        paletteClosed: !palette.isOpen(),
+      };
+
+      // And Escape, from a fresh open.
+      void showPalette();
+      await wait(300);
+      ui.paletteInput.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+      await wait(150);
+      report.escape = { open: palette.isOpen(), hidden: ui.palette.hidden };
+    } catch (error) {
+      report.error = String(error);
+    }
+
+    if (paletteValue) await saveDocument(paletteValue, JSON.stringify(report, null, 2));
+    ui.engineStatus.textContent = "paletteprobe done";
   }
 
   // Editing-parity checks: `parityprobe:<file>` (image path from `parityimg`).

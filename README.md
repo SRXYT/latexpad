@@ -42,6 +42,7 @@ tauri/                  the app (self-contained Cargo project)
   src/ui/menubar.ts     File / Edit / Insert / View / Format menus
   src/ui/sidebar.ts     project tree
   src/ui/outline.ts     document outline
+  src/ui/palette.ts     command palette (matching, keyboard, overlay)
   src/ui/search.ts      project search results
   src/ui/tabs.ts        open-document tabs
   src/ui/dialogs.ts     modal host (prompt, confirm, settings, history, symbols)
@@ -174,7 +175,7 @@ account or an AI service (and no Download — files are already local).
 | **File** | New file · New folder · Open folder · Make a copy · Compile · Version history · Word count · Settings |
 | **Edit** | Undo · Redo · Cut · Copy · Paste · Find · Select all |
 | **Insert** | Math · Symbol picker · Figure · Table · Citation · Abstract · Keywords · Title |
-| **View** | Theme… · Split view · Editor only · PDF only · Show editor tabs · Equation preview on hover · Tab autocomplete · Show file sidebar |
+| **View** | Command palette… · Theme… · Split view · Editor only · PDF only · Show editor tabs · Equation preview on hover · Tab autocomplete · Show file sidebar |
 | **Format** | Bold · Italics · Bullet list · Numbered list · Increase/Decrease indentation · Normal · Section · Subsection · Subsubsection · Paragraph · Subparagraph |
 
 File operations are real: New file/folder create on disk, Make a copy writes
@@ -211,6 +212,16 @@ re-read afterwards — an unsaved paragraph can never be silently overwritten.
 the detail line, so `ojas_enterprise_2025` is recognisable while typing. Files
 without a `.bib` still complete from their own `\bibitem`s.
 
+**The command palette** (`Ctrl+P`, or View ▸ Command palette…) is one box for
+everything: every menu action that can run right now, the files the editor can
+open, the project's headings, every maths symbol and the settings the View menu
+toggles — including each theme by name. It matches subsequences, so `cmp` finds
+"Compile" and `al` finds `\alpha`, and it ranks word starts and adjacent letters
+above scattered hits. The backdrop blurs and dims the app, the only surface that
+does, so it reads as a layer above everything rather than a dialog in the middle
+of it. ↑/↓ move, Enter runs, Esc (or `Ctrl+P` again) closes; the list leads with
+the File menu when the box is empty, because that is where people start.
+
 **Figures** go through Insert ▸ Figure… or a paste: the image is copied into
 `figures/` with a sanitised, collision-free name and the skeleton is inserted
 with that relative path, never an absolute one — a path outside the folder
@@ -227,6 +238,7 @@ the compile result and the engine path.
 | `Ctrl/Cmd+S` | Save (writes a history snapshot first) |
 | `Ctrl/Cmd+Enter` | Compile (consumes the key, no stray newline) |
 | `Ctrl/Cmd+O` | Open folder |
+| `Ctrl/Cmd+P` | Command palette: commands, files, headings, symbols, settings |
 | `Ctrl/Cmd+B` | Show/hide the sidebar panel (the rail stays) |
 | `Ctrl/Cmd+Shift+F` | Search across the project's files |
 | `Ctrl/Cmd+L` | Locate: scroll the PDF to the cursor line |
@@ -492,6 +504,7 @@ bar, because a click overwrites the status bar.
 | `tabprobe:<file>` | Open the completion list for a command, a math symbol, an environment and a reference; accept with a real Tab keydown; write the report to `<file>` |
 | `perfprobe:<file>` | Time the completion source, the open path and Tab acceptance on a small and a 492 kB document; write the numbers to `<file>` |
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
+| `paletteprobe:<file>` | Send the real `Ctrl+P`, then record the blur and veil, the first rows, and what a command, a symbol, a theme, a file and Escape each do |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |
 | `probe` / `dump` | Report window, tab-strip and sidebar geometry |
