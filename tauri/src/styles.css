@@ -576,6 +576,119 @@ body.maximized #app {
   max-width: 380px;
 }
 
+/* ---------- Tab completion list ----------
+
+   Same glass as the lint popover: the container already carries the blurred
+   surface, so the list only adds padding and its own row metrics. CodeMirror
+   injects its base theme after this sheet, so layout-critical properties are
+   repeated with `!important` (see the note above the search panel). */
+
+.cm-editor .cm-tooltip.cm-tooltip-autocomplete {
+  padding: 5px;
+  border-radius: 12px;
+}
+
+.cm-editor .cm-tooltip-autocomplete > ul {
+  /* CodeMirror's base theme paints this list in `monospace` and is injected
+     after this sheet, so the font has to be forced. */
+  font-family: var(--font-mono, "JetBrains Mono", ui-monospace, monospace) !important;
+  font-size: 12.5px;
+  min-width: 0 !important;
+  /* Deep enough to show a page of commands, not the stock 10em (four rows). */
+  max-height: 17em !important;
+  max-width: min(440px, 86vw) !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  scrollbar-width: thin;
+}
+
+/* The list is the only scroller here, and GTK's overlay thumb would float over
+   the last row: draw a thin one inside the glass instead. */
+.cm-editor .cm-tooltip-autocomplete > ul::-webkit-scrollbar {
+  width: 9px;
+}
+.cm-editor .cm-tooltip-autocomplete > ul::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text) 16%, transparent);
+  background-clip: padding-box;
+  border: 3px solid transparent;
+  border-radius: 999px;
+}
+.cm-editor .cm-tooltip-autocomplete > ul::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.cm-editor .cm-tooltip-autocomplete > ul > li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  /* Row height is pinned so a tall glyph cannot change the pitch. */
+  min-height: 25px;
+  margin: 1px 0;
+  padding: 3px 8px !important;
+  border-radius: 6px;
+  line-height: 1.3;
+  color: var(--text);
+}
+
+/* Hover is a hint, selection is the commitment: both use the accent at
+   different strengths, so the pointer never looks like a second selection. */
+.cm-editor .cm-tooltip-autocomplete > ul > li:hover {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+/* One authority for the highlight. Stock paints #17c / #347 with white text,
+   which reads as a foreign element on a blurred pane in both themes. */
+.cm-editor .cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background: color-mix(in srgb, var(--accent) 20%, transparent) !important;
+  color: var(--text) !important;
+}
+
+.cm-editor .cm-completionLabel {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Stock underlines the matched characters; weight plus the accent colour is
+   quieter and survives a monospace face. */
+.cm-editor .cm-completionMatchedText {
+  text-decoration: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.cm-editor .cm-completionDetail {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding-left: 12px;
+  font-family: var(--font-ui, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: 11.5px;
+  font-style: normal;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Symbol rows carry the glyph in the detail slot: give it its own column, at a
+   size that is legible at a glance. */
+.cm-editor .cm-symbol-option .cm-completionDetail {
+  min-width: 1.6em;
+  text-align: right;
+  font-family: var(--font-symbol, "DejaVu Serif", ui-serif, serif);
+  font-size: 15px;
+  color: var(--text);
+  opacity: 0.82;
+}
+
+/* The "more above / below" markers, matching the muted chrome around them. */
+.cm-editor .cm-completionListIncompleteTop::before,
+.cm-editor .cm-completionListIncompleteBottom::after {
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  color: var(--muted);
+  opacity: 0.7;
+}
+
 .cm-editor .cm-diagnostic {
   padding: 7px 10px;
   border-left: 3px solid var(--border);

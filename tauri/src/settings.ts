@@ -8,6 +8,8 @@ export interface Settings {
   showTabs: boolean;
   equationPreview: boolean;
   autoCompileOnSave: boolean;
+  /** Tab completion list in the editor. */
+  autoComplete: boolean;
   fontSize: number;
   sidebarOpen: boolean;
   /** PDF zoom: a percentage, or one of the fit modes. */
@@ -26,6 +28,7 @@ const DEFAULTS: Settings = {
   showTabs: true,
   equationPreview: true,
   autoCompileOnSave: true,
+  autoComplete: true,
   fontSize: 14,
   sidebarOpen: true,
   pdfZoom: "fit-width",

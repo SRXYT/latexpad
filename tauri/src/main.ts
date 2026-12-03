@@ -31,12 +31,15 @@ import {
   readDocument,
   removePersonalWord,
   restoreHistory,
+  saveDocument,
   saveDocumentVersioned,
   syncForward,
   syncReverse,
 } from "./api";
 import { createEditor, type Editor } from "./editor";
+import { MATH_SYMBOLS, latexCompletionSource } from "./completions";
 import { EditorView } from "@codemirror/view";
+import { CompletionContext } from "@codemirror/autocomplete";
 import { PdfPane } from "./pdf";
 import type { WordHit } from "./pdf";
 import { closeModal, confirmAction, openModal, promptText } from "./ui/dialogs";
@@ -223,6 +226,7 @@ function applySettings(): void {
   // Equation preview is no longer a strip at the bottom of the window: it is a
   // KaTeX tooltip shown while hovering math in the editor.
   editor.setMathHover(state.settings.equationPreview);
+  editor.setAutocomplete(state.settings.autoComplete);
   saveSettings(state.settings);
 }
 
@@ -735,7 +739,10 @@ function showWordCount(): void {
 /** File ▸ Settings: a modal of toggles bound to `state.settings`. */
 function showSettings(): void {
   openModal("Settings", (body) => {
-    const makeToggle = (label: string, key: "showTabs" | "equationPreview" | "autoCompileOnSave") => {
+    const makeToggle = (
+      label: string,
+      key: "showTabs" | "equationPreview" | "autoCompileOnSave" | "autoComplete",
+    ) => {
       const row = document.createElement("label");
       row.className = "setting-row";
       const text = document.createElement("span");
@@ -754,6 +761,7 @@ function showSettings(): void {
     body.append(
       makeToggle("Show editor tabs", "showTabs"),
       makeToggle("Equation preview on hover", "equationPreview"),
+      makeToggle("Tab autocomplete", "autoComplete"),
       // Saving and edits both rebuild, so the label says what it does.
       makeToggle("Compile automatically", "autoCompileOnSave"),
     );
@@ -812,40 +820,7 @@ function applyParagraphStyle(command: string | null): void {
   editor.wrap(`\\${command}{`, "}", "Title");
 }
 
-const SYMBOLS: { glyph: string; latex: string }[] = [
-  { glyph: "α", latex: "\\alpha" },
-  { glyph: "β", latex: "\\beta" },
-  { glyph: "γ", latex: "\\gamma" },
-  { glyph: "δ", latex: "\\delta" },
-  { glyph: "ε", latex: "\\epsilon" },
-  { glyph: "θ", latex: "\\theta" },
-  { glyph: "λ", latex: "\\lambda" },
-  { glyph: "μ", latex: "\\mu" },
-  { glyph: "π", latex: "\\pi" },
-  { glyph: "σ", latex: "\\sigma" },
-  { glyph: "φ", latex: "\\phi" },
-  { glyph: "ω", latex: "\\omega" },
-  { glyph: "Δ", latex: "\\Delta" },
-  { glyph: "Σ", latex: "\\Sigma" },
-  { glyph: "Ω", latex: "\\Omega" },
-  { glyph: "∞", latex: "\\infty" },
-  { glyph: "≤", latex: "\\leq" },
-  { glyph: "≥", latex: "\\geq" },
-  { glyph: "≠", latex: "\\neq" },
-  { glyph: "≈", latex: "\\approx" },
-  { glyph: "±", latex: "\\pm" },
-  { glyph: "×", latex: "\\times" },
-  { glyph: "·", latex: "\\cdot" },
-  { glyph: "→", latex: "\\rightarrow" },
-  { glyph: "←", latex: "\\leftarrow" },
-  { glyph: "∂", latex: "\\partial" },
-  { glyph: "∇", latex: "\\nabla" },
-  { glyph: "∑", latex: "\\sum" },
-  { glyph: "∏", latex: "\\prod" },
-  { glyph: "∫", latex: "\\int" },
-  { glyph: "√", latex: "\\sqrt{}" },
-  { glyph: "∈", latex: "\\in" },
-];
+const SYMBOLS = MATH_SYMBOLS;
 
 /** Insert ▸ Symbol picker: a grid of common LaTeX symbols. */
 function showSymbols(): void {
@@ -997,6 +972,14 @@ function buildMenus(): Menu[] {
           checked: () => state.settings.equationPreview,
           run: () => {
             state.settings.equationPreview = !state.settings.equationPreview;
+            applySettings();
+          },
+        },
+        {
+          label: "Tab autocomplete",
+          checked: () => state.settings.autoComplete,
+          run: () => {
+            state.settings.autoComplete = !state.settings.autoComplete;
             applySettings();
           },
         },
@@ -1720,6 +1703,304 @@ async function invokeInitialFolder(): Promise<string | null> {
 void boot();
 
 /**
+ * Headless check for Tab completion (`tabprobe:<file>`).
+ *
+ * `startCompletions` is the command Ctrl+Space runs, and acceptance goes
+ * through a real `keydown` on the content element, so the Tab binding itself is
+ * what gets exercised rather than a direct call to `acceptCompletion`. The
+ * report is written to a file: the status bar cannot be read back without a
+ * screenshot, and a screenshot cannot report dozens of option labels.
+ *
+ * Typing is *not* covered here — the list opens on `input.type` transactions,
+ * which a synthetic event cannot produce in a webview. That part stays manual.
+ */
+async function runTabProbe(outputPath: string): Promise<void> {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** Open the list at the end of `text` and report what it offers. */
+  const openAt = async (text: string) => {
+    editor.setText(text);
+    editor.view.dispatch({ selection: { anchor: text.length } });
+    editor.startCompletions();
+    await wait(220);
+    return editor.completionSnapshot();
+  };
+
+  /** Keep the report readable: the full list is 100+ labels. */
+  const trim = (snapshot: ReturnType<Editor["completionSnapshot"]>) => ({
+    status: snapshot.status,
+    selected: snapshot.selected,
+    count: snapshot.options.length,
+    options: snapshot.options.slice(0, 12),
+    details: snapshot.details.slice(0, 12),
+  });
+
+  /** Measure the rendered list — it only exists while the list is open. */
+  const measureList = () => {
+    const box = document.querySelector<HTMLElement>(".cm-tooltip-autocomplete");
+    if (!box) return null;
+    const rect = box.getBoundingClientRect();
+    const style = getComputedStyle(box);
+    const detail = box.querySelector<HTMLElement>(".cm-completionDetail");
+    const row = box.querySelector<HTMLElement>("li");
+    const rowStyle = row ? getComputedStyle(row) : null;
+    return {
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+      radius: style.borderRadius,
+      background: style.backgroundColor,
+      backdropFilter: style.getPropertyValue("backdrop-filter"),
+      rows: box.querySelectorAll("li").length,
+      rowFont: rowStyle?.fontFamily ?? null,
+      rowHeight: row ? Math.round(row.getBoundingClientRect().height) : null,
+      rowPadding: rowStyle?.padding ?? null,
+      rowRadius: rowStyle?.borderRadius ?? null,
+      selectedBackground: box.querySelector<HTMLElement>("li[aria-selected]")
+        ? getComputedStyle(box.querySelector<HTMLElement>("li[aria-selected]")!).backgroundColor
+        : null,
+      detailColor: detail ? getComputedStyle(detail).color : null,
+      detailSize: detail ? getComputedStyle(detail).fontSize : null,
+    };
+  };
+
+  /** Press Tab for real: the binding runs only if the keydown reaches it. */
+  const pressTab = async () => {
+    const before = editor.getText();
+    const event = new KeyboardEvent("keydown", {
+      key: "Tab",
+      code: "Tab",
+      bubbles: true,
+      cancelable: true,
+    });
+    // dispatchEvent returns false when a handler called preventDefault().
+    const handled = editor.view.contentDOM.dispatchEvent(event) === false;
+    await wait(160);
+    let text = editor.getText();
+    let commandPath = false;
+    if (text === before && editor.acceptCompletion()) {
+      // Fallback so the report still shows what the item inserts; `handled`
+      // says which path actually ran.
+      commandPath = true;
+      await wait(140);
+      text = editor.getText();
+    }
+    return { handled, commandPath, text };
+  };
+
+  const original = editor.getText();
+  const originalDoc = activeDoc();
+  const originalDirty = originalDoc?.dirty ?? false;
+
+  applyingText = true;
+  const report: Record<string, unknown> = {};
+  try {
+    // A command prefix in prose, then the same prefix inside maths.
+    const command = await openAt("\\al");
+    report.command = { list: measureList(), ...trim(command), tab: await pressTab() };
+
+    const math = await openAt("The value $\\al");
+    report.math = { ...trim(math), tab: await pressTab() };
+
+    // Environment names inside `\begin{`.
+    const environment = await openAt("\\begin{eq");
+    report.environment = { ...trim(environment), tab: await pressTab() };
+
+    // Keys defined in the same document.
+    const reference = await openAt("\\label{sec:intro}\n\\ref{");
+    report.reference = { ...trim(reference), tab: await pressTab() };
+
+    // A commented-out line offers nothing.
+    const comment = await openAt("% \\al");
+    report.comment = trim(comment);
+
+    // Tab with no list open must still indent.
+    editor.setText("abc");
+    editor.view.dispatch({ selection: { anchor: 3 } });
+    report.indent = await pressTab();
+  } finally {
+    editor.setText(original);
+    if (originalDoc) {
+      originalDoc.text = original;
+      originalDoc.dirty = originalDirty;
+    }
+    renderTabsUI();
+    applyingText = false;
+  }
+
+  ui.engineStatus.textContent =
+    `tabprobe ${JSON.stringify((report.command as { selected?: string }).selected)}` +
+    `/${JSON.stringify((report.math as { selected?: string }).selected)}`;
+  try {
+    await saveDocument(outputPath, JSON.stringify(report, null, 2));
+    setStatus(`tabprobe → ${outputPath}`);
+  } catch (error) {
+    setStatus(`tabprobe write failed: ${String(error)}`);
+  }
+}
+
+/**
+ * Headless timing for completion (`perfprobe:<file>`).
+ *
+ * Three separate questions, because they have different answers:
+ *   1. how long *our* source takes to produce a result (measured directly, so
+ *      the number is not diluted by CodeMirror's scheduling),
+ *   2. how long the list takes to appear end to end from a keystroke-less
+ *      `startCompletions` — the debounce is part of this number, on purpose,
+ *      because it is part of what the user waits for,
+ *   3. how long accepting costs.
+ *
+ * Each is measured on a small buffer and on a thesis-sized one, since the two
+ * scans that could hurt (`insideMath`, `documentKeys`) are document-wide.
+ */
+async function runPerfProbe(outputPath: string): Promise<void> {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /**
+   * Average per call inside one timing window. `performance.now()` is
+   * quantised in this webview, so a single call measures as exactly 0.
+   */
+  const average = (call: () => void, iterations: number) => {
+    const start = performance.now();
+    for (let index = 0; index < iterations; index += 1) call();
+    return Number(((performance.now() - start) / iterations).toFixed(4));
+  };
+
+  /** What the clock can resolve here, so the report carries its own caveat. */
+  const timerStep = () => {
+    let min = Number.POSITIVE_INFINITY;
+    let previous = performance.now();
+    for (let index = 0; index < 20000; index += 1) {
+      const now = performance.now();
+      const delta = now - previous;
+      if (delta > 0 && delta < min) min = delta;
+      previous = now;
+    }
+    return Number.isFinite(min) ? Number(min.toFixed(3)) : null;
+  };
+
+  /** Put `text` in the buffer with the caret at `pos`, without touching state. */
+  const place = (text: string, pos: number) => {
+    applyingText = true;
+    editor.setText(text);
+    editor.view.dispatch({ selection: { anchor: pos } });
+    applyingText = false;
+  };
+
+  /** Cost of the source itself: one cold call, then the average of 100. */
+  const measureSource = (text: string, pos: number) => {
+    place(text, pos);
+    const view = editor.view;
+    const call = () => latexCompletionSource(new CompletionContext(view.state, pos, false));
+    const result = call();
+    return { average: average(call, 100), options: result ? result.options.length : 0 };
+  };
+
+  /**
+   * Cost of a keystroke inside `\ref{` on a big document: insert a letter, ask
+   * for completions, delete the letter. Measured with and without the source so
+   * the difference is the scan, not the edit — this is where the half-document
+   * cache either works or does not.
+   */
+  const measureTyping = (text: string) => {
+    place(text, text.length);
+    const view = editor.view;
+    const keystroke = (ask: "source" | "copy" | null) => {
+      const at = view.state.selection.main.head;
+      view.dispatch({ changes: { from: at, insert: "s" }, selection: { anchor: at + 1 } });
+      if (ask === "source") {
+        latexCompletionSource(new CompletionContext(view.state, view.state.selection.main.head, false));
+      } else if (ask === "copy") {
+        // Just materialise the document: separates the copy from the scan.
+        view.state.doc.toString();
+      }
+      view.dispatch({ changes: { from: at, to: at + 1 }, selection: { anchor: at } });
+    };
+    const withSource = average(() => keystroke("source"), 60);
+    const bare = average(() => keystroke(null), 60);
+    const withCopy = average(() => keystroke("copy"), 60);
+    return {
+      keystroke: withSource,
+      bareEdit: bare,
+      toString: Number((withCopy - bare).toFixed(4)),
+      source: Number((withSource - bare).toFixed(4)),
+    };
+  };
+
+  /** End to end: how long until rows are offered, and whether Tab then takes. */
+  const measureOpen = async (text: string, pos: number) => {
+    place(text, pos);
+    const started = performance.now();
+    editor.startCompletions();
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      if (editor.completionSnapshot().status === "active") break;
+      await wait(1);
+    }
+    const open = Number((performance.now() - started).toFixed(1));
+    const offered = editor.completionSnapshot().options.length;
+    // The interaction guard is part of what Tab waits for, so wait past it.
+    await wait(30);
+    const accepted = editor.acceptCompletion();
+    return { open, offered, accepted, tail: editor.getText().slice(-18) };
+  };
+
+  const original = editor.getText();
+  const originalDoc = activeDoc();
+  const originalDirty = originalDoc?.dirty ?? false;
+
+  // Thesis-sized: ~12 000 lines, ~1.1 MB, with labels for the reference scan.
+  const block =
+    "Consider the function $f(x) = x^2$ on the interval, with a reference to " +
+    "\\ref{sec:intro} and a fresh \\label{sec:generated}.\n";
+  const big = block.repeat(4000);
+  const smallMath = "The value $\\al";
+  const smallRef = "\\label{sec:intro}\n\\ref{";
+  const bigMath = `${big}Then $\\al`;
+  const bigRef = `${big}\\ref{`;
+
+  applyingText = true;
+  const report: Record<string, unknown> = {
+    document: { lines: big.split("\n").length, bytes: big.length },
+    timerStepMs: timerStep(),
+  };
+  try {
+    report.source = {
+      command: measureSource("\\al", 3),
+      math: measureSource(smallMath, smallMath.length),
+      environment: measureSource("\\begin{eq", 9),
+      reference: measureSource(smallRef, smallRef.length),
+      bigCommand: measureSource(bigMath, bigMath.length),
+      bigReference: measureSource(bigRef, bigRef.length),
+    };
+    report.typingInReference = measureTyping(bigRef);
+    report.endToEnd = {
+      smallMath: await measureOpen(smallMath, smallMath.length),
+      bigMath: await measureOpen(bigMath, bigMath.length),
+      bigReference: await measureOpen(bigRef, bigRef.length),
+    };
+  } catch (error) {
+    // A probe that dies silently is worse than one that reports the failure.
+    report.error = `${String(error)}`;
+  } finally {
+    editor.setText(original);
+    if (originalDoc) {
+      originalDoc.text = original;
+      originalDoc.dirty = originalDirty;
+    }
+    renderTabsUI();
+    applyingText = false;
+  }
+
+  const reference = report.typingInReference as { source: number } | undefined;
+  ui.engineStatus.textContent = `perfprobe ref-keystroke ${reference?.source ?? "?"}ms`;
+  try {
+    await saveDocument(outputPath, JSON.stringify(report, null, 2));
+    setStatus(`perfprobe → ${outputPath}`);
+  } catch (error) {
+    setStatus(`perfprobe write failed: ${String(error)}`);
+  }
+}
+
+/**
  * The headless debug harness.
  *
  * Every `LATEXPAD_DEBUG=flag,...` behaviour lives here instead of inside
@@ -1790,6 +2071,17 @@ async function runDebugHarness(): Promise<void> {
     ui.engineStatus.textContent = `wrap -> selected "${editor.selectionText()}"`;
   }
   if (has("searchdemo")) editor.openSearch();
+  if (has("completiondemo")) {
+    // Leaves the list open on a formula so a screenshot can judge its styling.
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    applyingText = true;
+    editor.setText("Some prose, then a formula: $\\al");
+    editor.view.dispatch({ selection: { anchor: editor.view.state.doc.length } });
+    applyingText = false;
+    editor.startCompletions();
+    editor.focus();
+    ui.engineStatus.textContent = `completiondemo ${JSON.stringify(editor.completionSnapshot().selected)}`;
+  }
   // Headless PDF checks: `pdfzoom:150` / `pdfzoom:fit-height` / `pdfinvert`.
   const pdfZoomValue = flagValue("pdfzoom");
   if (pdfZoomValue !== null) {
@@ -2586,4 +2878,9 @@ async function runDebugHarness(): Promise<void> {
     const sidebarEl = document.querySelector<HTMLElement>("#sidebar");
     ui.engineStatus.textContent = `sb=${sidebarEl?.offsetWidth ?? -1} collapsed=${sidebarEl?.classList.contains("collapsed")} open=${state.settings.sidebarOpen} rows=${state.tree.length}`;
   }
+  // Last: the completion probe rewrites the buffer and the status bar.
+  const tabProbePath = flagValue("tabprobe");
+  if (tabProbePath !== null) await runTabProbe(tabProbePath);
+  const perfProbePath = flagValue("perfprobe");
+  if (perfProbePath !== null) await runPerfProbe(perfProbePath);
 }

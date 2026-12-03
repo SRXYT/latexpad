@@ -35,6 +35,7 @@ tauri/                  the app (self-contained Cargo project)
   src/main.ts           app state, documents, compile, lint, menus, wiring, and the
                         headless debug harness (`runDebugHarness`)
   src/editor.ts         CodeMirror 6 setup, jump/highlight, diagnostics, selection paint
+  src/completions.ts    completion data and sources: commands, environments, keys, symbols
   src/pdf.ts            pdf.js rendering, animated zoom, invert, point mapping
   src/settings.ts       UI preferences (localStorage, versioned key)
   src/api.ts            typed wrappers around the Tauri commands
@@ -110,6 +111,36 @@ menu is open.
   does nothing — one gesture, one behaviour, and no race between a line jump and
   a word jump. See *SyncTeX* below.
 
+## Completion
+
+Typing a backslash opens a list at the caret. `Tab` inserts the highlighted entry, `Enter` does
+the same, `↑`/`↓` move, `Esc` closes, and `Ctrl+Space` opens it on demand.
+
+| Typed | Offers |
+| --- | --- |
+| `\sec` | `\section`, `\subsection`, … — commands insert their braces and leave the caret inside |
+| `$\al` | math symbols first: `\alpha` with its glyph `α` in the right-hand column |
+| `\begin{eq` | environment names: `equation`, `align`, `gather`, `cases`, … |
+| `\ref{` / `\cite{` | every `\label` and `\bibitem` key defined in the open document |
+
+Ordering is context-aware: inside `$…$`, `$$…$$`, `\[…\]` or an `equation`/`align`-style
+environment, symbols and math commands rank above the structural ones; in prose it is the other
+way round. Commands that take arguments expand as snippets — `\frac` gives `\frac{}{}` with the
+caret in the numerator, `\sqrt[` gives an optional index, and `\begin` inserts a matching `\end`
+whose environment name stays linked while you type it.
+
+`Tab` keeps its other job: with the list closed it still indents (`Shift+Tab` outdents), which is
+why the completion binding sits ahead of the indentation one and simply declines when there is
+nothing to accept. Comments (`% …`) never offer anything, and a bare `\` is deliberate silence —
+`\\` is a line break and must not open a list. Turn the list off with View ▸ Tab autocomplete.
+
+**Speed.** The option list is built once at load, so answering a keystroke is matching only:
+measured at 0.02 ms on a normal document and 0.02 ms on a 492 kB one. Typing opens the list
+after a 40 ms debounce (stock is 100 ms) and `Tab` is honoured 25 ms after the list appears
+(stock 75 ms, which reads as "Tab did nothing"). The one query that touches the whole document —
+completing a name inside `\ref{`/`\cite{` — costs about 0.3 ms for a document with a few hundred
+labels, and is cached per document revision.
+
 ## Menus
 
 The menu bar mirrors a familiar LaTeX editor, minus anything that needs a cloud
@@ -120,7 +151,7 @@ account or an AI service (and no Download — files are already local).
 | **File** | New file · New folder · Open folder · Make a copy · Version history · Word count · Settings |
 | **Edit** | Undo · Redo · Cut · Copy · Paste · Find · Select all |
 | **Insert** | Math · Symbol picker · Figure · Table · Citation · Abstract · Keywords · Title |
-| **View** | Split view · Editor only · PDF only · Show editor tabs · Equation preview on hover · Show file sidebar |
+| **View** | Split view · Editor only · PDF only · Show editor tabs · Equation preview on hover · Tab autocomplete · Show file sidebar |
 | **Format** | Bold · Italics · Bullet list · Numbered list · Increase/Decrease indentation · Normal · Section · Subsection · Subsubsection · Paragraph · Subparagraph |
 
 File operations are real: New file/folder create on disk, Make a copy writes
@@ -143,6 +174,9 @@ and the engine path.
 | `Ctrl/Cmd+B` | Show/hide the file sidebar |
 | `Ctrl/Cmd+L` | Locate: scroll the PDF to the cursor line |
 | `Ctrl/Cmd+F` | Search in the document |
+| `Tab` / `Shift+Tab` | Insert the highlighted completion / indent (outdent) when the list is closed |
+| `Ctrl+Space` | Open the completion list at the caret |
+| `↑` / `↓` then `Enter` or `Tab` | Pick a completion |
 | `Ctrl` + `+` / `−` | Zoom the PDF in / out |
 | `Ctrl+0` / `Ctrl+9` | Fit to width / fit to height |
 | Double-click a word in the PDF | Select that exact word in the editor |
@@ -335,6 +369,9 @@ bar, because a click overwrites the status bar.
 | `docscan` | Sweep a column and report, per row, what a double-click resolves to (word/maths/none and the enclosing float) |
 | `textprobe` | Dump the geometry of the first text item (for calibrating word picks) |
 | `switchprobe` | Open two documents, switch between them and report how many recompiles that caused |
+| `tabprobe:<file>` | Open the completion list for a command, a math symbol, an environment and a reference; accept with a real Tab keydown; write the report to `<file>` |
+| `perfprobe:<file>` | Time the completion source, the open path and Tab acceptance on a small and a 492 kB document; write the numbers to `<file>` |
+| `completiondemo` | Leave the completion list open on a formula, for a screenshot |
 | `probe` / `dump` | Report window, tab-strip and sidebar geometry |
 | `wincheck` | Maximise, read the state, restore |
 

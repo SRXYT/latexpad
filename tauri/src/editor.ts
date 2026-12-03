@@ -40,11 +40,20 @@ import {
   syntaxHighlighting,
 } from "@codemirror/language";
 import { openSearchPanel, searchKeymap } from "@codemirror/search";
+import {
+  acceptCompletion,
+  autocompletion,
+  completionStatus,
+  currentCompletions,
+  selectedCompletion,
+  startCompletion as openCompletions,
+} from "@codemirror/autocomplete";
 import { stex } from "@codemirror/legacy-modes/mode/stex";
 import { setDiagnostics, type Action } from "@codemirror/lint";
 import { tags as t } from "@lezer/highlight";
 
 import type { Diagnostic } from "./api";
+import { latexCompletionSource } from "./completions";
 
 /** Callbacks the shell wires to its own state. */
 export interface EditorHooks {
@@ -230,6 +239,19 @@ export interface Editor {
   /** Toggle a line prefix (used by list formatting). */
   prefixLines: (prefix: string) => void;
   indent: (direction: "in" | "out") => void;
+  /** Enable/disable the Tab completion list. */
+  setAutocomplete: (enabled: boolean) => void;
+  /** Open the completion list at the caret (Ctrl+Space, and the dev probe). */
+  startCompletions: () => void;
+  /** Accept the highlighted completion, as Tab/Enter would. */
+  acceptCompletion: () => boolean;
+  /** What the list currently offers — used by the headless check. */
+  completionSnapshot: () => {
+    status: "active" | "pending" | "inactive";
+    selected: string | null;
+    options: string[];
+    details: string[];
+  };
   /** KaTeX source of the math expression under the caret, if any. */
   mathAtCursor: () => string | null;
   /** Enable/disable the KaTeX tooltip shown when hovering math. */
@@ -327,7 +349,38 @@ const mathTooltip = hoverTooltip(
 export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
   const themeCompartment = new Compartment();
   const mathHoverCompartment = new Compartment();
+  const completionCompartment = new Compartment();
   const mathHover = mathTooltip;
+
+  /**
+   * Tab completes, and falls through to indentation when the list is closed:
+   * `acceptCompletion` returns false when there is nothing to accept, so the
+   * `indentWithTab` binding further down still runs. Enter and Escape keep
+   * CodeMirror's own behaviour from `completionKeymap`.
+   */
+  const completion = {
+    keymap: keymap.of([{ key: "Tab", run: acceptCompletion }]),
+    list: autocompletion({
+      override: [latexCompletionSource],
+      activateOnTyping: true,
+      icons: false,
+      closeOnBlur: true,
+      // The source answers in well under a millisecond, so the stock 100 ms
+      // typing debounce is pure waiting: the list is there before the next
+      // keystroke lands.
+      activateOnTypingDelay: 40,
+      // Stock 75 ms refuses Tab right after the list appears, which reads as
+      // "Tab is broken". A human's next keypress is 60 ms+, so 25 ms still
+      // filters out key repeat and same-burst acceptance.
+      interactionDelay: 25,
+      // The list is 100+ entries on a bare `\a`; rendering more costs nothing
+      // visible and keeps the scrollbar honest.
+      maxRenderedOptions: 40,
+      // Symbol rows get their own class so the glyph column can be styled
+      // differently from a command's description (see `.cm-symbol-option`).
+      optionClass: (completion) => (completion.type === "constant" ? "cm-symbol-option" : ""),
+    }),
+  };
 
   const updateListener = EditorView.updateListener.of((update) => {
     if (update.docChanged) hooks.onChange();
@@ -377,8 +430,12 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       syntaxHighlighting(latexHighlight),
       lineHighlightField,
       selectionDecorations,
+      // Before the keymap holding `indentWithTab`: keymaps are tried in
+      // precedence order, so Tab must reach `acceptCompletion` first.
+      completion.keymap,
       keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
       appKeymap,
+      completionCompartment.of(completion.list),
       themeCompartment.of(lightTheme),
       // Disabled until main.ts applies the user's "Equation preview" setting.
       mathHoverCompartment.of([]),
@@ -776,6 +833,24 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       if (direction === "in") indentMore(view);
       else indentLess(view);
       view.focus();
+    },
+    setAutocomplete: (enabled) => {
+      view.dispatch({
+        effects: completionCompartment.reconfigure(enabled ? completion.list : []),
+      });
+    },
+    startCompletions: () => {
+      openCompletions(view);
+    },
+    acceptCompletion: () => acceptCompletion(view),
+    completionSnapshot: () => {
+      const options = currentCompletions(view.state);
+      return {
+        status: completionStatus(view.state) ?? "inactive",
+        selected: selectedCompletion(view.state)?.label ?? null,
+        options: options.map((option) => option.label),
+        details: options.map((option) => option.detail ?? ""),
+      };
     },
     mathAtCursor: () => {
       const pos = view.state.selection.main.head;
