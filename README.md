@@ -219,8 +219,9 @@ toggles — including each theme by name. It matches subsequences, so `cmp` find
 "Compile" and `al` finds `\alpha`, and it ranks word starts and adjacent letters
 above scattered hits. The backdrop blurs and dims the app, the only surface that
 does, so it reads as a layer above everything rather than a dialog in the middle
-of it. ↑/↓ move, Enter runs, Esc (or `Ctrl+P` again) closes; the list leads with
-the File menu when the box is empty, because that is where people start.
+of it. ↑/↓ or `Tab`/`Shift+Tab` move (wrapping at both ends), Enter runs, Esc
+(or `Ctrl+P` again) closes; the list leads with the File menu when the box is
+empty, because that is where people start.
 
 **Figures** go through Insert ▸ Figure… or a paste: the image is copied into
 `figures/` with a sanitised, collision-free name and the skeleton is inserted

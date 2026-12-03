@@ -216,7 +216,7 @@ export function mountPalette(handles: PaletteHandles) {
     selected = Math.min(selected, Math.max(0, rows.length - 1));
     paintSelection(true);
     handles.hint.textContent = rows.length
-      ? `${rows.length} ${rows.length === 1 ? "result" : "results"} · ↑↓ move · Enter run · Esc close`
+      ? `${rows.length} ${rows.length === 1 ? "result" : "results"} · ↑↓ or Tab move · Enter run · Esc close`
       : "Esc close";
   };
 
@@ -269,6 +269,16 @@ export function mountPalette(handles: PaletteHandles) {
     if (event.key === "Enter") {
       event.preventDefault();
       run(selected);
+      return;
+    }
+    // Tab is the second pair of arrows: the focus never leaves the box, so the
+    // browser's default (moving focus out of the palette) is never what is meant.
+    if (event.key === "Tab") {
+      event.preventDefault();
+      if (rows.length) {
+        selected = (selected + (event.shiftKey ? -1 : 1) + rows.length) % rows.length;
+        paintSelection(true);
+      }
       return;
     }
     if (event.key === "ArrowDown" || (event.key === "n" && event.ctrlKey)) {

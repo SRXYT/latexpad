@@ -4273,6 +4273,40 @@ async function runDebugHarness(): Promise<void> {
         paletteClosed: !palette.isOpen(),
       };
 
+      // Tab and Shift+Tab walk the list, and wrap at both ends.
+      void showPalette();
+      await wait(300);
+      const press = (key: string, shiftKey = false): void => {
+        ui.paletteInput.dispatchEvent(
+          new KeyboardEvent("keydown", { key, shiftKey, bubbles: true, cancelable: true }),
+        );
+      };
+      const startIndex = palette.snapshot().selected;
+      press("Tab");
+      await wait(60);
+      const afterTab = palette.snapshot().selected;
+      press("Tab", true);
+      await wait(60);
+      const afterShiftTab = palette.snapshot().selected;
+      // Shift+Tab at the top wraps to the last row, Tab at the bottom to the first.
+      press("Tab", true);
+      await wait(60);
+      const wrappedUp = palette.snapshot().selected;
+      // One more Tab from the last row must land back on the first.
+      const rowsAfterWrap = palette.snapshot().rows.length;
+      press("Tab");
+      await wait(60);
+      const wrappedDown = palette.snapshot().selected;
+      report.tab = {
+        rows: rowsAfterWrap,
+        start: startIndex,
+        afterTab,
+        afterShiftTab,
+        wrappedUp,
+        wrappedDown,
+      };
+      palette.close();
+
       // And Escape, from a fresh open.
       void showPalette();
       await wait(300);
