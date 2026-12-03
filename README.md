@@ -41,6 +41,7 @@ tauri/                  the app (self-contained Cargo project)
   src/api.ts            typed wrappers around the Tauri commands
   src/ui/menubar.ts     File / Edit / Insert / View / Format menus
   src/ui/sidebar.ts     project tree
+  src/ui/outline.ts     document outline
   src/ui/search.ts      project search results
   src/ui/tabs.ts        open-document tabs
   src/ui/dialogs.ts     modal host (prompt, confirm, settings, history, symbols)
@@ -181,12 +182,18 @@ File operations are real: New file/folder create on disk, Make a copy writes
 lists timestamped snapshots taken on every save (kept per document under
 `.latexpad/history/`, newest 40) with one-click restore.
 
-The sidebar is a fixed icon rail with two sections beside it. The rail never
-moves or collapses — Files and Search sit in the same place whatever the panel is
-showing — and the panel next to it changes: the folder tree (folders first,
-hidden directories and `node_modules`/`target` skipped), or a project search.
-Collapsing the sidebar (`Ctrl+B`) hides the panel and leaves the rail, so the way
-back is always visible; picking a section reopens it.
+The sidebar is a fixed icon rail with three sections beside it. The rail never
+moves or collapses — Files, Outline and Search sit in the same place whatever the
+panel is showing — and the panel next to it changes: the folder tree (folders
+first, hidden directories and `node_modules`/`target` skipped), the project
+outline, or a project search. Collapsing the sidebar (`Ctrl+B`) hides the panel
+and leaves the rail, so the way back is always visible; picking a section reopens
+it.
+
+The outline lists every `\part`/`\chapter`/`\section`/`\subsection`/… in the
+project in reading order, indented by level and grouped by file, and a click
+opens that file at the heading. It is read from disk when the section is opened
+and re-read whenever the tree is refreshed, so it never drifts from the files.
 
 Search reads every `.tex`, `.bib`, `.sty` and `.cls` under the folder (same depth
 limit as the tree, files over 2 MB skipped), runs case-insensitively about
@@ -194,6 +201,20 @@ limit as the tree, files over 2 MB skipped), runs case-insensitively about
 with the match highlighted. A row opens that file and selects the match; the
 count in the file header is the number of matches, not the number of lines.
 Results are capped at 200 lines so a broad query cannot flood the panel.
+
+The second field replaces: **All** rewrites every match in the project, literally
+(no patterns, so `$` and `\` in the replacement stay as typed). Because the edit
+happens on disk, every dirty buffer is saved first and the open documents are
+re-read afterwards — an unsaved paragraph can never be silently overwritten.
+
+**Citations** complete from the project's `.bib` files, with "Author, Year" as
+the detail line, so `ojas_enterprise_2025` is recognisable while typing. Files
+without a `.bib` still complete from their own `\bibitem`s.
+
+**Figures** go through Insert ▸ Figure… or a paste: the image is copied into
+`figures/` with a sanitised, collision-free name and the skeleton is inserted
+with that relative path, never an absolute one — a path outside the folder
+compiles on one machine and nowhere else.
 
 Tabs track every open document
 with a dirty dot; the status bar keeps one cursor position, the grammar control,
@@ -471,6 +492,7 @@ bar, because a click overwrites the status bar.
 | `tabprobe:<file>` | Open the completion list for a command, a math symbol, an environment and a reference; accept with a real Tab keydown; write the report to `<file>` |
 | `perfprobe:<file>` | Time the completion source, the open path and Tab acceptance on a small and a 492 kB document; write the numbers to `<file>` |
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
+| `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |
 | `probe` / `dump` | Report window, tab-strip and sidebar geometry |
 | `wincheck` | Maximise, read the state, restore |

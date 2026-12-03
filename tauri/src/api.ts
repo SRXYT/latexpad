@@ -120,6 +120,57 @@ export interface SearchHit {
   count: number;
 }
 
+/** One citation found in the project's `.bib` files. */
+export interface BibEntry {
+  key: string;
+  kind: string;
+  author: string;
+  year: string;
+  title: string;
+}
+
+/** Every `\cite{…}` key defined anywhere under the folder. */
+export const projectBibEntries = (dir: string) => invoke<BibEntry[]>("project_bib_entries", { dir });
+
+/** One heading of the project outline. */
+export interface OutlineEntry {
+  path: string;
+  line: number;
+  /** 1 `\part` … 7 `\subparagraph`. */
+  level: number;
+  command: string;
+  title: string;
+}
+
+/** Every sectioning heading in the project, in path order. */
+export const projectOutline = (dir: string) => invoke<OutlineEntry[]>("project_outline", { dir });
+
+/** An image copied into the project. */
+export interface ImportedAsset {
+  /** Project-relative path with forward slashes, ready for `\includegraphics`. */
+  relative: string;
+  absolute: string;
+}
+
+/** Copy an image into `<root>/figures` and return its relative path. */
+export const importFigure = (root: string, source: string) =>
+  invoke<ImportedAsset>("import_figure", { root, source });
+
+/** Write clipboard image bytes into `<root>/figures` (base64, as the webview has it). */
+export const importImageBytes = (root: string, name: string, base64: string) =>
+  invoke<ImportedAsset>("import_image_bytes", { root, name, base64 });
+
+/** What a project-wide replace did. */
+export interface ReplaceOutcome {
+  files: number;
+  replacements: number;
+  errors: string[];
+}
+
+/** Replace every match in the project's documents, literally. */
+export const replaceInProject = (dir: string, query: string, replacement: string, matchCase: boolean) =>
+  invoke<ReplaceOutcome>("replace_all", { dir, query, replacement, matchCase });
+
 /** Search the project's `.tex`, `.bib`, `.sty` and `.cls` files. */
 export const searchProject = (dir: string, query: string, limit = 200) =>
   invoke<SearchHit[]>("search_project", { dir, query, limit });

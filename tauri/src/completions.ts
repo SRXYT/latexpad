@@ -18,6 +18,7 @@ import {
   snippetCompletion,
 } from "@codemirror/autocomplete";
 import type { EditorState } from "@codemirror/state";
+import type { BibEntry } from "./api";
 
 /** One entry of Insert ▸ Symbol: the glyph shown and the command it stands for. */
 export interface MathSymbol {
@@ -372,6 +373,25 @@ function insideComment(state: EditorState, pos: number): boolean {
 }
 
 /**
+ * Citation keys from the project's `.bib` files.
+ *
+ * Filled by the app whenever the tree is re-read, because this source runs on
+ * every keystroke and must not touch the disk. The detail line — "Author, Year"
+ * — is what makes the list usable when keys are opaque
+ * (`ojas_enterprise_2025`), which is most of the time.
+ */
+let bibEntries: BibEntry[] = [];
+
+export function setBibEntries(entries: BibEntry[]): void {
+  bibEntries = entries;
+}
+
+/** The keys currently offered, for the headless check. */
+export function bibEntriesSnapshot(): BibEntry[] {
+  return bibEntries;
+}
+
+/**
  * Labels and bibitems defined in the document, for `\ref{` and `\cite{`.
  *
  * Cached per `Text`, so a re-query without an edit (Ctrl+Space, a caret move)
@@ -417,6 +437,31 @@ function documentKeys(state: EditorState): string[] {
  * look like a command followed by a brace, and the braces are the more specific
  * context.
  */
+/**
+ * `\cite{` options: bibliography keys with their author and year, falling back
+ * to the document's own `\bibitem`s when the project has no `.bib` file.
+ */
+function citationOptions(state: EditorState): Completion[] {
+  if (bibEntries.length) {
+    return bibEntries.map((entry) => ({
+      label: entry.key,
+      detail: [entry.author, entry.year].filter(Boolean).join(", ") || entry.kind,
+      type: "constant",
+    }));
+  }
+  // Whole-document scan, memoised per `Text`; see `documentKeys`.
+  return documentKeys(state).map((key) => ({ label: key, detail: "defined here", type: "variable" }));
+}
+
+/** `\ref{` options: labels defined in this document. */
+function referenceOptions(state: EditorState): Completion[] {
+  return documentKeys(state).map((key) => ({
+    label: key,
+    detail: "defined here",
+    type: "variable",
+  }));
+}
+
 export function latexCompletionSource(context: CompletionContext): CompletionResult | null {
   const { state, pos } = context;
   if (insideComment(state, pos)) return null;
@@ -439,14 +484,10 @@ export function latexCompletionSource(context: CompletionContext): CompletionRes
   const reference = context.matchBefore(/\\(?:ref|eqref|pageref|autoref|cref|cite|nocite)\{[^{}]*/);
   if (reference) {
     const brace = reference.text.indexOf("{");
-    // Whole-document scan, memoised per `Text`; see `documentKeys`.
-    const keys = documentKeys(state);
-    if (!keys.length) return null;
-    return {
-      from: reference.from + brace + 1,
-      options: keys.map((key) => ({ label: key, detail: "defined here", type: "variable" })),
-      validFor: /^[^{}]*$/,
-    };
+    const citing = /^\\(?:cite|nocite)/.test(reference.text);
+    const options = citing ? citationOptions(state) : referenceOptions(state);
+    if (!options.length) return null;
+    return { from: reference.from + brace + 1, options, validFor: /^[^{}]*$/ };
   }
 
   // A bare `\` deliberately offers nothing: `\\` is a line break, and popping a

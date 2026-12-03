@@ -11,7 +11,11 @@
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use latexpad_core::compiler;
 use latexpad_core::latex_lint::{self, Diagnostic};
+use latexpad_core::assets::{self, ImportedAsset};
+use latexpad_core::bib::{self, BibEntry};
+use latexpad_core::outline::{self, OutlineEntry};
 use latexpad_core::project::{self, DocEntry};
+use latexpad_core::replace::{self, ReplaceOutcome};
 use latexpad_core::search::{self, SearchHit};
 use latexpad_core::synctex::{ForwardHit, ReverseHit, SyncTeX};
 use serde::Serialize;
@@ -256,6 +260,44 @@ pub struct TreeEntry {
 #[tauri::command]
 fn search_project(dir: String, query: String, limit: Option<usize>) -> Result<Vec<SearchHit>, String> {
     search::search_project(Path::new(&dir), &query, limit.unwrap_or(200))
+}
+
+/// Citation keys defined by the project's `.bib` files.
+#[tauri::command]
+fn project_bib_entries(dir: String) -> Result<Vec<BibEntry>, String> {
+    bib::project_bib_entries(Path::new(&dir))
+}
+
+/// Sectioning headings of every document in the folder, for the outline panel.
+#[tauri::command]
+fn project_outline(dir: String) -> Result<Vec<OutlineEntry>, String> {
+    outline::outline_of_project(Path::new(&dir))
+}
+
+/// Copy an image into `<root>/figures` and return the path TeX should use.
+#[tauri::command]
+fn import_figure(root: String, source: String) -> Result<ImportedAsset, String> {
+    assets::import_file(Path::new(&root), Path::new(&source))
+}
+
+/// Write clipboard image bytes into `<root>/figures` (base64 from the webview).
+#[tauri::command]
+fn import_image_bytes(root: String, name: String, base64: String) -> Result<ImportedAsset, String> {
+    let bytes = B64
+        .decode(base64.as_bytes())
+        .map_err(|e| format!("bad image data: {e}"))?;
+    assets::import_bytes(Path::new(&root), &name, &bytes)
+}
+
+/// Replace every match across the project's documents, literally.
+#[tauri::command]
+fn replace_all(
+    dir: String,
+    query: String,
+    replacement: String,
+    match_case: bool,
+) -> Result<ReplaceOutcome, String> {
+    replace::replace_in_project(Path::new(&dir), &query, &replacement, match_case)
 }
 
 /// Flattened sidebar tree for a folder (folders first, hidden entries skipped).
@@ -593,6 +635,11 @@ pub fn run() {
             remove_personal_word,
             project_tree,
             search_project,
+            project_bib_entries,
+            project_outline,
+            import_figure,
+            import_image_bytes,
+            replace_all,
             create_document,
             create_folder,
             duplicate_document,

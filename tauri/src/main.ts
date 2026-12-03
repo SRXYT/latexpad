@@ -27,8 +27,13 @@ import {
   lintDocument,
   listHistory,
   personalWords,
+  importFigure,
+  importImageBytes,
+  projectBibEntries,
+  projectOutline,
   projectTree,
   readDocument,
+  replaceInProject,
   searchProject,
   removePersonalWord,
   restoreHistory,
@@ -36,10 +41,11 @@ import {
   saveDocumentVersioned,
   syncForward,
   syncReverse,
+  type OutlineEntry,
   type SearchHit,
 } from "./api";
 import { createEditor, type Editor, type EditorTheme } from "./editor";
-import { MATH_SYMBOLS, latexCompletionSource } from "./completions";
+import { MATH_SYMBOLS, latexCompletionSource, setBibEntries } from "./completions";
 import { THEMES, paintTokens, resolveTokens, themeById, type Theme } from "./themes";
 import { EditorView } from "@codemirror/view";
 import { CompletionContext } from "@codemirror/autocomplete";
@@ -47,6 +53,7 @@ import { PdfPane } from "./pdf";
 import type { WordHit } from "./pdf";
 import { closeModal, confirmAction, openModal, promptText } from "./ui/dialogs";
 import { mountMenubar, type Menu } from "./ui/menubar";
+import { markActiveOutline, renderOutline } from "./ui/outline";
 import { markActiveResult, renderSearchResults } from "./ui/search";
 import { mountSidebar } from "./ui/sidebar";
 import { renderTabs } from "./ui/tabs";
@@ -70,6 +77,14 @@ const ui = {
   searchInput: el<HTMLInputElement>("search-input"),
   searchStatus: el<HTMLElement>("search-status"),
   searchResults: el<HTMLElement>("search-results"),
+  replaceInput: el<HTMLInputElement>("replace-input"),
+  replaceAll: el<HTMLButtonElement>("replace-all"),
+  outlinePanel: el<HTMLElement>("outline-panel"),
+  outlineList: el<HTMLElement>("outline-list"),
+  outlineStatus: el<HTMLElement>("outline-status"),
+  tabProblems: el<HTMLButtonElement>("tab-problems"),
+  tabLog: el<HTMLButtonElement>("tab-log"),
+  compileLog: el<HTMLElement>("compile-log"),
   sidebar: el<HTMLElement>("sidebar"),
   sidebarTitle: el<HTMLElement>("sidebar-title"),
   sidebarRefresh: el<HTMLButtonElement>("sidebar-refresh"),
@@ -94,6 +109,7 @@ const ui = {
   problemsPanel: el<HTMLElement>("problems-panel"),
   problemsResize: el<HTMLElement>("problems-resize"),
   problemsTitle: el<HTMLElement>("problems-title"),
+  problemsCount: el<HTMLElement>("problems-count"),
   problemsList: el<HTMLUListElement>("problems-list"),
   problemsClose: el<HTMLButtonElement>("problems-close"),
   dictToggle: el<HTMLButtonElement>("dict-toggle"),
@@ -151,7 +167,9 @@ const state = {
   diagnostics: [] as Diagnostic[],
   settings: loadSettings(),
   /** Which sidebar panel the rail has selected. */
-  sidebarPanel: "files" as "files" | "search",
+  sidebarPanel: "files" as "files" | "search" | "outline",
+  /** Headings of the open project, for the outline panel. */
+  outline: [] as OutlineEntry[],
 };
 
 let editor: Editor;
@@ -203,7 +221,13 @@ function renderTree(): void {
   sidebar.render(state.tree, state.activePath, state.expanded);
   ui.treeEmpty.hidden = state.tree.length > 0;
   ui.sidebarTitle.textContent =
-    state.sidebarPanel === "search" ? "Search" : state.root ? baseName(state.root) : "Files";
+    state.sidebarPanel === "search"
+      ? "Search"
+      : state.sidebarPanel === "outline"
+        ? "Outline"
+        : state.root
+          ? baseName(state.root)
+          : "Files";
 }
 
 /** Re-render the open-document tabs and the fade on the tab strip. */
@@ -266,6 +290,7 @@ async function loadProject(root: string): Promise<void> {
     // A different folder has never been compiled: drop the previous result
     // rather than showing errors from a document the user no longer has open.
     lastCompile = null;
+    lastCompileLog = "";
     renderProblems();
     ui.problemsPanel.hidden = true;
     setCompileIndicator("idle");
@@ -275,6 +300,10 @@ async function loadProject(root: string): Promise<void> {
       if (row.is_dir && row.depth === 0) state.expanded.add(row.path);
     }
     renderTree();
+    // A new folder brings new headings and new citation keys.
+    state.outline = [];
+    void refreshBibKeys();
+    if (state.sidebarPanel === "outline") void refreshOutline();
     renderTabsUI();
 
     const texFiles = state.tree.filter((r) => !r.is_dir && r.name.endsWith(".tex"));
@@ -459,6 +488,28 @@ function setCompileIndicator(
 /** Last compile's parsed problems: the panel and the tooltip both read this. */
 let lastCompile: CompileSummary | null = null;
 
+/** The engine's raw log from the last compile, for the Log tab. */
+let lastCompileLog = "";
+
+/** Which tab the problems panel shows. */
+let panelTab: "problems" | "log" = "problems";
+
+/** Show the parsed problems or the engine log. */
+function showPanelTab(tab: "problems" | "log"): void {
+  panelTab = tab;
+  ui.problemsList.hidden = tab !== "problems";
+  ui.compileLog.hidden = tab !== "log";
+  const problems = tab === "problems";
+  ui.tabProblems.classList.toggle("is-active", problems);
+  ui.tabLog.classList.toggle("is-active", !problems);
+  ui.tabProblems.setAttribute("aria-selected", String(problems));
+  ui.tabLog.setAttribute("aria-selected", String(!problems));
+  if (!problems) {
+    const log = lastCompileLog.trim();
+    ui.compileLog.textContent = log || "Nothing compiled yet — Ctrl+Enter compiles.";
+  }
+}
+
 /**
  * Fill the problems panel.
  *
@@ -473,6 +524,12 @@ function renderProblems(): void {
   const parts: string[] = [];
   if (errors.length) parts.push(`${errors.length} error${errors.length === 1 ? "" : "s"}`);
   if (warnings.length) parts.push(`${warnings.length} warning${warnings.length === 1 ? "" : "s"}`);
+  // The count lives on the tab, where it is the reason to look; the header
+  // summary stays as the accessible description of the same thing.
+  const total = errors.length + warnings.length;
+  ui.problemsCount.textContent = total ? String(total) : "";
+  ui.problemsCount.classList.toggle("is-error", errors.length > 0);
+  ui.problemsCount.title = parts.length ? parts.join(", ") : "No problems";
   ui.problemsTitle.textContent = parts.length ? `Problems — ${parts.join(", ")}` : "Problems — none";
 
   const rows = [
@@ -511,7 +568,10 @@ function renderProblems(): void {
 function showCompileResult(result: CompileResponse): void {
   const summary = parseCompileLog(result.log);
   lastCompile = summary;
+  lastCompileLog = result.log;
   renderProblems();
+  // Keep the open tab honest: if the log is showing, replace it.
+  if (panelTab === "log") showPanelTab("log");
   // A failure is worth interrupting for; warnings are not. Every path that
   // shows a result gets this, including auto-compile on save.
   if (!result.ok) ui.problemsPanel.hidden = false;
@@ -957,6 +1017,45 @@ function insertMath(): void {
 }
 
 /** Insert text at the caret and (optionally) select a placeholder inside it. */
+/**
+ * Add a figure: pick an image, copy it into `figures/`, insert the skeleton
+ * with the relative path TeX can actually resolve.
+ *
+ * The copying matters — `\includegraphics{/home/me/Desktop/plot.png}` compiles
+ * on this machine and nowhere else, and breaks the moment the folder moves.
+ */
+async function insertFigure(): Promise<void> {
+  const root = state.root;
+  if (!root) {
+    setStatus("Open a folder first");
+    return;
+  }
+  const picked = await open({
+    multiple: false,
+    title: "Choose an image",
+    filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "pdf", "eps", "svg", "gif", "webp"] }],
+  });
+  if (typeof picked !== "string") return;
+  await insertFigureFrom(picked);
+}
+
+/** The part of `insertFigure` that runs once a file is chosen (the probe uses it too). */
+async function insertFigureFrom(source: string): Promise<void> {
+  const root = state.root;
+  if (!root) return;
+  try {
+    const asset = await importFigure(root, source);
+    insertSnippet(
+      `\\begin{figure}[h]\n  \\centering\n  \\includegraphics[width=0.8\\textwidth]{${asset.relative}}\n  \\caption{Caption}\n  \\label{fig:label}\n\\end{figure}`,
+      "Caption",
+    );
+    setStatus(`Figure added as ${asset.relative}`);
+    void refreshTree();
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
 function insertSnippet(text: string, select?: string): void {
   editor.insert(text, select);
 }
@@ -1070,12 +1169,8 @@ function buildMenus(): Menu[] {
         { label: "Math", hint: "$…$", run: insertMath },
         { label: "Symbol…", run: showSymbols },
         {
-          label: "Figure",
-          run: () =>
-            insertSnippet(
-              "\\begin{figure}[h]\n  \\centering\n  \\includegraphics[width=0.8\\textwidth]{image.png}\n  \\caption{Caption}\n  \\label{fig:label}\n\\end{figure}",
-              "image.png",
-            ),
+          label: "Figure…",
+          run: () => void insertFigure(),
         },
         {
           label: "Table",
@@ -1382,16 +1477,24 @@ function toggleSidebar(): void {
  * point of it — and clicking a section also brings the panel back after it was
  * collapsed.
  */
-function showSidebarPanel(panel: "files" | "search"): void {
+function showSidebarPanel(panel: "files" | "search" | "outline"): void {
   state.sidebarPanel = panel;
   ui.filesPanel.hidden = panel !== "files";
   ui.searchPanel.hidden = panel !== "search";
+  ui.outlinePanel.hidden = panel !== "outline";
   for (const button of ui.railButtons) {
     const active = button.dataset.panel === panel;
     button.classList.toggle("is-active", active);
     button.setAttribute("aria-pressed", String(active));
   }
-  ui.sidebarTitle.textContent = panel === "search" ? "Search" : state.root ? baseName(state.root) : "Files";
+  ui.sidebarTitle.textContent =
+    panel === "search"
+      ? "Search"
+      : panel === "outline"
+        ? "Outline"
+        : state.root
+          ? baseName(state.root)
+          : "Files";
   if (!state.settings.sidebarOpen) {
     state.settings.sidebarOpen = true;
     applySettings();
@@ -1400,6 +1503,53 @@ function showSidebarPanel(panel: "files" | "search"): void {
     ui.searchInput.focus();
     ui.searchInput.select();
     void runSearch();
+  }
+  if (panel === "outline") void refreshOutline();
+}
+
+/** Read the project's headings for the outline panel. */
+async function refreshOutline(): Promise<void> {
+  const root = state.root;
+  if (!root) {
+    state.outline = [];
+    ui.outlineList.replaceChildren();
+    ui.outlineStatus.textContent = "Open a folder to see its outline.";
+    return;
+  }
+  try {
+    state.outline = await projectOutline(root);
+  } catch (error) {
+    ui.outlineStatus.textContent = String(error);
+    return;
+  }
+  renderOutline(ui.outlineList, state.outline, {
+    root,
+    onPick: (entry) => void openOutlineEntry(entry),
+  });
+  const count = state.outline.length;
+  ui.outlineStatus.textContent = count
+    ? `${count} ${count === 1 ? "heading" : "headings"}`
+    : "No sections yet.";
+}
+
+/** Send the editor to a heading. */
+async function openOutlineEntry(entry: OutlineEntry): Promise<void> {
+  await openDocument(entry.path);
+  editor.jumpToLine(entry.line);
+  markActiveOutline(ui.outlineList, entry.path, entry.line);
+  setStatus(`${baseName(entry.path)} · line ${entry.line}`);
+}
+
+/** Refresh the citation keys the completion list offers. */
+async function refreshBibKeys(): Promise<void> {
+  if (!state.root) {
+    setBibEntries([]);
+    return;
+  }
+  try {
+    setBibEntries(await projectBibEntries(state.root));
+  } catch {
+    setBibEntries([]);
   }
 }
 
@@ -1451,6 +1601,74 @@ async function runSearch(): Promise<void> {
       : `${hits.length} ${hits.length === 1 ? "line" : "lines"} in ${files} ${files === 1 ? "file" : "files"}`;
 }
 
+/** Save every dirty buffer, so a disk-wide replace cannot lose an edit. */
+async function flushDirtyDocuments(): Promise<void> {
+  for (const doc of state.docs) {
+    if (!doc.dirty) continue;
+    const text = doc.path === state.activePath ? editor.view.state.doc.toString() : doc.text;
+    try {
+      await saveDocument(doc.path, text);
+      doc.dirty = false;
+    } catch (error) {
+      setStatus(String(error));
+      return;
+    }
+  }
+  renderTabsUI();
+}
+
+/** Re-read the open documents after something else changed them on disk. */
+async function reloadOpenDocuments(): Promise<void> {
+  for (const doc of state.docs) {
+    const fresh = await readDocument(doc.path).catch(() => null);
+    if (fresh === null || fresh === doc.text) continue;
+    doc.text = fresh;
+    doc.dirty = false;
+    if (doc.path === state.activePath) {
+      applyingText = true;
+      editor.setText(fresh);
+      applyingText = false;
+    }
+  }
+  renderTabsUI();
+}
+
+/**
+ * Replace every match in the project.
+ *
+ * The edit happens on disk, so unsaved buffers are flushed first and reopened
+ * from the new file afterwards — otherwise the editor would be holding text
+ * that no longer matches the file the compile reads.
+ */
+async function replaceAllMatches(): Promise<void> {
+  const root = state.root;
+  const query = ui.searchInput.value;
+  if (!root || !query.trim()) {
+    setStatus("Type something to find first");
+    return;
+  }
+  if (!ui.replaceInput.value && !window.confirm(`Delete every “${query.trim()}” in the project?`)) {
+    return;
+  }
+
+  await flushDirtyDocuments();
+  try {
+    const outcome = await replaceInProject(root, query, ui.replaceInput.value, false);
+    await reloadOpenDocuments();
+    await refreshTree();
+    void runSearch();
+    const files = `${outcome.files} ${outcome.files === 1 ? "file" : "files"}`;
+    setStatus(
+      outcome.replacements
+        ? `Replaced ${outcome.replacements} ${outcome.replacements === 1 ? "match" : "matches"} in ${files}`
+        : "Nothing to replace",
+    );
+    if (outcome.errors.length) setStatus(`${outcome.errors.length} of those files could not be written`);
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
 /** Open the file a result came from and put the caret on the match. */
 async function openSearchHit(hit: SearchHit): Promise<void> {
   await openDocument(hit.path);
@@ -1470,6 +1688,8 @@ async function refreshTree(): Promise<void> {
   }
   // Files may have changed under the results; re-run whatever is typed.
   if (state.sidebarPanel === "search" && ui.searchInput.value.trim()) void runSearch();
+  if (state.sidebarPanel === "outline") void refreshOutline();
+  void refreshBibKeys();
 }
 
 /**
@@ -2006,9 +2226,59 @@ async function boot(): Promise<void> {
   ui.sidebarToggle.addEventListener("click", toggleSidebar);
 
   for (const button of ui.railButtons) {
-    button.addEventListener("click", () => showSidebarPanel(button.dataset.panel === "search" ? "search" : "files"));
+    button.addEventListener("click", () => {
+      const panel = button.dataset.panel;
+      showSidebarPanel(panel === "search" ? "search" : panel === "outline" ? "outline" : "files");
+    });
   }
   ui.searchInput.addEventListener("input", scheduleSearch);
+  ui.replaceAll.addEventListener("click", () => void replaceAllMatches());
+  ui.replaceInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void replaceAllMatches();
+    }
+  });
+  ui.tabProblems.addEventListener("click", () => showPanelTab("problems"));
+  ui.tabLog.addEventListener("click", () => showPanelTab("log"));
+
+  /**
+   * Paste an image straight into the project: it lands in `figures/` and the
+   * figure skeleton is inserted, so a screenshot never enters as a path to
+   * somewhere outside the folder.
+   */
+  ui.editorHost.addEventListener("paste", (event) => {
+    const root = state.root;
+    const items = event.clipboardData?.items;
+    if (!root || !items) return;
+    const file = [...items]
+      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+      .map((item) => item.getAsFile())
+      .find((candidate): candidate is File => candidate !== null);
+    if (!file) return;
+    event.preventDefault();
+    void (async () => {
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let binary = "";
+        // Chunked: a whole screenshot as one String.fromCharCode(...spread)
+        // hits the argument limit.
+        for (let at = 0; at < bytes.length; at += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+        }
+        const extension = file.type === "image/jpeg" ? "jpg" : file.type.split("/")[1] || "png";
+        const asset = await importImageBytes(root, `pasted-${Date.now()}.${extension}`, btoa(binary));
+        insertSnippet(
+          `\\begin{figure}[h]\n  \\centering\n  \\includegraphics[width=0.8\\textwidth]{${asset.relative}}\n  \\caption{Caption}\n  \\label{fig:label}\n\\end{figure}`,
+          "Caption",
+        );
+        setStatus(`Pasted image as ${asset.relative}`);
+        void refreshTree();
+      } catch (error) {
+        setStatus(String(error));
+      }
+    })();
+  });
   ui.searchInput.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -3777,6 +4047,120 @@ async function runDebugHarness(): Promise<void> {
       await saveDocument(outPath, JSON.stringify({ word: wanted, results }, null, 2));
       ui.engineStatus.textContent = `wordfind ${wanted}: ${results.length}`;
     }
+  }
+
+  // Editing-parity checks: `parityprobe:<file>` (image path from `parityimg`).
+  const parityValue = flagValue("parityprobe");
+  if (parityValue !== null) {
+    const report: Record<string, unknown> = { error: null };
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      await waitForPdfPage(1);
+      const settle = 350;
+
+      // 1. The rail now has three sections.
+      report.rail = {
+        buttons: ui.railButtons.length,
+        panels: ui.railButtons.map((button) => button.dataset.panel),
+      };
+
+      // 2. Outline: open it, read the rows, follow one.
+      ui.railButtons.find((button) => button.dataset.panel === "outline")?.click();
+      await wait(settle);
+      const outlineRows = [...ui.outlineList.querySelectorAll<HTMLElement>(".outline-row")];
+      report.outline = {
+        status: ui.outlineStatus.textContent,
+        rows: outlineRows.slice(0, 8).map((row) => ({
+          level: Number(row.className.replace(/.*lvl-(\d+).*/, "$1")),
+          title: row.querySelector(".outline-title")?.textContent ?? "",
+          line: Number(row.dataset.line ?? 0),
+          file: row.dataset.path?.split("/").pop() ?? null,
+        })),
+      };
+      const target = outlineRows.find((row) => row.querySelector(".outline-title")?.textContent === "Results");
+      if (target) {
+        target.click();
+        await wait(settle);
+        const selection = editor.view.state.selection.main;
+        report.outlineJump = {
+          requestedLine: Number(target.dataset.line ?? 0),
+          doc: state.activePath?.split("/").pop() ?? null,
+          line: editor.view.state.doc.lineAt(selection.head).number,
+          activeRows: ui.outlineList.querySelectorAll(".outline-row.active").length,
+        };
+      }
+
+      // 3. Figure: the same path the menu takes, minus the file dialog.
+      const imagePath = flagValue("parityimg");
+      if (imagePath) {
+        await insertFigureFrom(imagePath);
+        await wait(settle);
+        report.figure = {
+          status: ui.status.textContent,
+          inserted: editor.view.state.doc.toString().match(/figures\/[A-Za-z0-9._-]+/)?.[0] ?? null,
+        };
+      }
+
+      // 4. Replace all: through the panel's own controls.
+      ui.searchInput.value = "corpus";
+      ui.searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      await wait(600);
+      const before = (await readDocument(`${state.root}/body.tex`)).match(/corpus/gi)?.length ?? 0;
+      ui.replaceInput.value = "dataset";
+      ui.replaceAll.click();
+      await wait(900);
+      const bodyText = await readDocument(`${state.root}/body.tex`);
+      report.replace = {
+        status: ui.status.textContent,
+        before,
+        after: bodyText.match(/corpus/gi)?.length ?? 0,
+        replaced: bodyText.match(/dataset/gi)?.length ?? 0,
+        searchRows: ui.searchResults.querySelectorAll(".search-row").length,
+      };
+
+      // 5. The log tab, with the real engine log from this boot's compile.
+      ui.tabLog.click();
+      await wait(200);
+      report.log = {
+        visible: !ui.compileLog.hidden,
+        listHidden: ui.problemsList.hidden,
+        active: ui.tabLog.getAttribute("aria-selected"),
+        bytes: ui.compileLog.textContent?.length ?? 0,
+        head: (ui.compileLog.textContent ?? "").slice(0, 120),
+      };
+      ui.tabProblems.click();
+      await wait(150);
+      report.tabs = {
+        backToProblems: ui.tabProblems.classList.contains("is-active"),
+        count: ui.problemsCount.textContent,
+        countIsError: ui.problemsCount.classList.contains("is-error"),
+        summary: ui.problemsTitle.textContent,
+      };
+
+      // 6. Citation completion from refs.bib — last, because it rewrites the
+      // buffer, and the buffer is restored from disk afterwards.
+      const active = activeDoc();
+      if (active) {
+        const original = editor.view.state.doc.toString();
+        editor.setText("\\cite{}");
+        editor.view.dispatch({ selection: { anchor: 6 } });
+        editor.startCompletions();
+        await wait(500);
+        const snapshot = editor.completionSnapshot();
+        report.cite = {
+          status: snapshot.status,
+          options: snapshot.options.slice(0, 6),
+          details: snapshot.details.slice(0, 6),
+        };
+        editor.setText(original);
+        editor.view.dispatch({ selection: { anchor: 0 } });
+      }
+    } catch (error) {
+      report.error = String(error);
+    }
+
+    if (parityValue) await saveDocument(parityValue, JSON.stringify(report, null, 2));
+    ui.engineStatus.textContent = "parityprobe done";
   }
 
   // Sidebar rail + project search: `searchprobe:<query>:<file>`.
