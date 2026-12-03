@@ -1052,6 +1052,59 @@ body.maximized #app {
 }
 
 /* ---------- sidebar ---------- */
+
+/* Fixed activity rail, Overleaf-style: a narrow column that never scrolls or
+   collapses, so the way in and out of the sidebar is always in the same
+   place. The panel beside it changes; the rail does not. */
+.rail {
+  flex: 0 0 46px;
+  width: 46px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 0;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  z-index: 2;
+}
+.rail-btn {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.rail-btn:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+.rail-btn.is-active {
+  background: var(--panel-2);
+  color: var(--accent);
+}
+/* The accent tick makes the active section readable at a glance, the way a
+   selected tab does. */
+.rail-btn.is-active::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 7px;
+  bottom: 7px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.rail-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .sidebar {
   width: 240px;
   flex: 0 0 240px;
@@ -1067,6 +1120,16 @@ body.maximized #app {
   width: 0;
   opacity: 0;
   border-right-width: 0;
+}
+
+.sidebar-panel {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.sidebar-panel[hidden] {
+  display: none;
 }
 
 .sidebar-head {
@@ -1129,6 +1192,129 @@ body.maximized #app {
 }
 .tree-empty {
   margin: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* ---------- search panel ---------- */
+.search-box {
+  padding: 8px 10px 6px;
+}
+.search-input {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: 13px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+}
+.search-input::placeholder {
+  color: var(--muted);
+}
+.search-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.search-status {
+  margin: 0 10px 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.search-results {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding-bottom: 8px;
+}
+.search-group + .search-group {
+  margin-top: 6px;
+}
+.search-file {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--muted);
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+}
+.search-file-name {
+  color: var(--text);
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.search-file-dir {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.8;
+}
+.search-file-count {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+.search-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  padding: 3px 10px 3px 10px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  align-items: baseline;
+}
+.search-row:hover {
+  background: var(--panel-2);
+}
+.search-row.active {
+  background: var(--panel-2);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.search-line {
+  flex: 0 0 auto;
+  min-width: 22px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.search-text {
+  flex: 1 1 auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+/* The match itself, highlighted the same way the editor marks a jump. */
+.search-text mark {
+  background: var(--accent-soft, color-mix(in srgb, var(--accent) 28%, transparent));
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+.search-empty {
+  margin: 4px 10px;
   font-size: 12px;
   color: var(--muted);
 }

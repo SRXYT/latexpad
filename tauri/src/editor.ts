@@ -201,6 +201,12 @@ export interface Editor {
   /** Same, but `column` is 1-based within the line (SyncTeX reverse hits). */
   jumpToLineColumn: (line: number, column?: number) => void;
   /**
+   * Select `length` characters starting at a 1-based column of `line`.
+   * Used by project search, where the hit is a specific range rather than a
+   * word to look up.
+   */
+  selectInLine: (line: number, column: number, length: number) => void;
+  /**
    * Select `word` starting from `line` (1-based). `ratio` is where the word sat
    * across its printed line, used to choose between repeated words.
    *
@@ -502,6 +508,21 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
         effects: [
           setLineHighlight.of(target.number),
           EditorView.scrollIntoView(target.from, { y: "start", yMargin: 12 }),
+        ],
+      });
+      view.focus();
+    },
+    selectInLine(line, column, length) {
+      const doc = view.state.doc;
+      const target = doc.line(clamp(line, 1, doc.lines));
+      const from = target.from + Math.min(Math.max(0, column - 1), target.length);
+      const to = Math.min(target.to, from + Math.max(1, length));
+      highlightActive = true;
+      view.dispatch({
+        selection: { anchor: from, head: to },
+        effects: [
+          setLineHighlight.of(target.number),
+          EditorView.scrollIntoView(from, { y: "center", yMargin: 60 }),
         ],
       });
       view.focus();

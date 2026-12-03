@@ -12,6 +12,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use latexpad_core::compiler;
 use latexpad_core::latex_lint::{self, Diagnostic};
 use latexpad_core::project::{self, DocEntry};
+use latexpad_core::search::{self, SearchHit};
 use latexpad_core::synctex::{ForwardHit, ReverseHit, SyncTeX};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -246,6 +247,15 @@ pub struct TreeEntry {
     pub name: String,
     pub is_dir: bool,
     pub depth: usize,
+}
+
+/// Full-text search across the project's documents, one row per matching line.
+///
+/// `limit` caps the rows so a broad query cannot flood the panel while the user
+/// is still typing.
+#[tauri::command]
+fn search_project(dir: String, query: String, limit: Option<usize>) -> Result<Vec<SearchHit>, String> {
+    search::search_project(Path::new(&dir), &query, limit.unwrap_or(200))
 }
 
 /// Flattened sidebar tree for a folder (folders first, hidden entries skipped).
@@ -582,6 +592,7 @@ pub fn run() {
             add_personal_word,
             remove_personal_word,
             project_tree,
+            search_project,
             create_document,
             create_folder,
             duplicate_document,

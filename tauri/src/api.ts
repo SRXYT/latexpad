@@ -103,6 +103,27 @@ export interface HistoryEntry {
 
 export const projectTree = (dir: string) => invoke<TreeEntry[]>("project_tree", { dir });
 
+/** One matching line from a project-wide search. */
+export interface SearchHit {
+  path: string;
+  /** 1-based line. */
+  line: number;
+  /** 1-based column of the first match, in UTF-16 units (CodeMirror's). */
+  column: number;
+  /** Length of the first match, in UTF-16 units. */
+  length: number;
+  /** The line as it reads on screen, leading whitespace removed. */
+  preview: string;
+  /** How many leading whitespace characters were removed. */
+  indent: number;
+  /** Matches on this line. */
+  count: number;
+}
+
+/** Search the project's `.tex`, `.bib`, `.sty` and `.cls` files. */
+export const searchProject = (dir: string, query: string, limit = 200) =>
+  invoke<SearchHit[]>("search_project", { dir, query, limit });
+
 export const createDocument = (path: string) => invoke<void>("create_document", { path });
 
 export const createFolder = (path: string) => invoke<void>("create_folder", { path });

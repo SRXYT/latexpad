@@ -40,7 +40,8 @@ tauri/                  the app (self-contained Cargo project)
   src/settings.ts       UI preferences (localStorage, versioned key)
   src/api.ts            typed wrappers around the Tauri commands
   src/ui/menubar.ts     File / Edit / Insert / View / Format menus
-  src/ui/sidebar.ts     collapsible project tree
+  src/ui/sidebar.ts     project tree
+  src/ui/search.ts      project search results
   src/ui/tabs.ts        open-document tabs
   src/ui/dialogs.ts     modal host (prompt, confirm, settings, history, symbols)
   src/styles.css        theme tokens and every surface recipe (island, tooltips, chrome)
@@ -180,8 +181,21 @@ File operations are real: New file/folder create on disk, Make a copy writes
 lists timestamped snapshots taken on every save (kept per document under
 `.latexpad/history/`, newest 40) with one-click restore.
 
-The sidebar is a collapsible tree of the opened folder (folders first, hidden
-directories and `node_modules`/`target` skipped). Tabs track every open document
+The sidebar is a fixed icon rail with two sections beside it. The rail never
+moves or collapses — Files and Search sit in the same place whatever the panel is
+showing — and the panel next to it changes: the folder tree (folders first,
+hidden directories and `node_modules`/`target` skipped), or a project search.
+Collapsing the sidebar (`Ctrl+B`) hides the panel and leaves the rail, so the way
+back is always visible; picking a section reopens it.
+
+Search reads every `.tex`, `.bib`, `.sty` and `.cls` under the folder (same depth
+limit as the tree, files over 2 MB skipped), runs case-insensitively about
+160 ms after typing stops, and lists one row per matching line grouped by file,
+with the match highlighted. A row opens that file and selects the match; the
+count in the file header is the number of matches, not the number of lines.
+Results are capped at 200 lines so a broad query cannot flood the panel.
+
+Tabs track every open document
 with a dirty dot; the status bar keeps one cursor position, the grammar control,
 the compile result and the engine path.
 
@@ -192,7 +206,8 @@ the compile result and the engine path.
 | `Ctrl/Cmd+S` | Save (writes a history snapshot first) |
 | `Ctrl/Cmd+Enter` | Compile (consumes the key, no stray newline) |
 | `Ctrl/Cmd+O` | Open folder |
-| `Ctrl/Cmd+B` | Show/hide the file sidebar |
+| `Ctrl/Cmd+B` | Show/hide the sidebar panel (the rail stays) |
+| `Ctrl/Cmd+Shift+F` | Search across the project's files |
 | `Ctrl/Cmd+L` | Locate: scroll the PDF to the cursor line |
 | `Ctrl/Cmd+F` | Search in the document |
 | `Tab` / `Shift+Tab` | Insert the highlighted completion / indent (outdent) when the list is closed |
@@ -448,6 +463,7 @@ bar, because a click overwrites the status bar.
 | `tabprobe:<file>` | Open the completion list for a command, a math symbol, an environment and a reference; accept with a real Tab keydown; write the report to `<file>` |
 | `perfprobe:<file>` | Time the completion source, the open path and Tab acceptance on a small and a 492 kB document; write the numbers to `<file>` |
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
+| `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |
 | `probe` / `dump` | Report window, tab-strip and sidebar geometry |
 | `wincheck` | Maximise, read the state, restore |
 

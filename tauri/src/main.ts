@@ -29,12 +29,14 @@ import {
   personalWords,
   projectTree,
   readDocument,
+  searchProject,
   removePersonalWord,
   restoreHistory,
   saveDocument,
   saveDocumentVersioned,
   syncForward,
   syncReverse,
+  type SearchHit,
 } from "./api";
 import { createEditor, type Editor, type EditorTheme } from "./editor";
 import { MATH_SYMBOLS, latexCompletionSource } from "./completions";
@@ -45,6 +47,7 @@ import { PdfPane } from "./pdf";
 import type { WordHit } from "./pdf";
 import { closeModal, confirmAction, openModal, promptText } from "./ui/dialogs";
 import { mountMenubar, type Menu } from "./ui/menubar";
+import { markActiveResult, renderSearchResults } from "./ui/search";
 import { mountSidebar } from "./ui/sidebar";
 import { renderTabs } from "./ui/tabs";
 import { loadSettings, saveSettings } from "./settings";
@@ -60,6 +63,13 @@ const ui = {
   sidebarToggle: el<HTMLButtonElement>("sidebar-toggle"),
   menubar: el<HTMLElement>("menubar"),
   compileBtn: el<HTMLButtonElement>("compile-btn"),
+  rail: el<HTMLElement>("rail"),
+  railButtons: [...document.querySelectorAll<HTMLButtonElement>(".rail-btn")],
+  filesPanel: el<HTMLElement>("files-panel"),
+  searchPanel: el<HTMLElement>("search-panel"),
+  searchInput: el<HTMLInputElement>("search-input"),
+  searchStatus: el<HTMLElement>("search-status"),
+  searchResults: el<HTMLElement>("search-results"),
   sidebar: el<HTMLElement>("sidebar"),
   sidebarTitle: el<HTMLElement>("sidebar-title"),
   sidebarRefresh: el<HTMLButtonElement>("sidebar-refresh"),
@@ -140,6 +150,8 @@ const state = {
   words: [] as string[],
   diagnostics: [] as Diagnostic[],
   settings: loadSettings(),
+  /** Which sidebar panel the rail has selected. */
+  sidebarPanel: "files" as "files" | "search",
 };
 
 let editor: Editor;
@@ -190,7 +202,8 @@ function setStatus(message: string): void {
 function renderTree(): void {
   sidebar.render(state.tree, state.activePath, state.expanded);
   ui.treeEmpty.hidden = state.tree.length > 0;
-  ui.sidebarTitle.textContent = state.root ? baseName(state.root) : "Files";
+  ui.sidebarTitle.textContent =
+    state.sidebarPanel === "search" ? "Search" : state.root ? baseName(state.root) : "Files";
 }
 
 /** Re-render the open-document tabs and the fade on the tab strip. */
@@ -1364,6 +1377,88 @@ function toggleSidebar(): void {
   applySettings();
 }
 
+/**
+ * Choose what the sidebar shows. The rail stays put either way — that is the
+ * point of it — and clicking a section also brings the panel back after it was
+ * collapsed.
+ */
+function showSidebarPanel(panel: "files" | "search"): void {
+  state.sidebarPanel = panel;
+  ui.filesPanel.hidden = panel !== "files";
+  ui.searchPanel.hidden = panel !== "search";
+  for (const button of ui.railButtons) {
+    const active = button.dataset.panel === panel;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+  ui.sidebarTitle.textContent = panel === "search" ? "Search" : state.root ? baseName(state.root) : "Files";
+  if (!state.settings.sidebarOpen) {
+    state.settings.sidebarOpen = true;
+    applySettings();
+  }
+  if (panel === "search") {
+    ui.searchInput.focus();
+    ui.searchInput.select();
+    void runSearch();
+  }
+}
+
+/** Timer and sequence behind the search box: one run per quiet keystroke. */
+let searchTimer = 0;
+let searchSeq = 0;
+
+function scheduleSearch(): void {
+  window.clearTimeout(searchTimer);
+  searchTimer = window.setTimeout(() => void runSearch(), 160);
+}
+
+/** Run the query in the box and paint the grouped results. */
+async function runSearch(): Promise<void> {
+  const query = ui.searchInput.value;
+  const root = state.root;
+  const seq = ++searchSeq;
+
+  if (!root) {
+    ui.searchResults.replaceChildren();
+    ui.searchStatus.textContent = "Open a folder to search it.";
+    return;
+  }
+  if (!query.trim()) {
+    ui.searchResults.replaceChildren();
+    ui.searchStatus.textContent = "Every .tex, .bib, .sty and .cls file.";
+    return;
+  }
+
+  let hits: SearchHit[] = [];
+  try {
+    hits = await searchProject(root, query, 200);
+  } catch (error) {
+    if (seq === searchSeq) ui.searchStatus.textContent = String(error);
+    return;
+  }
+  // A later keystroke owns the panel now; this answer is stale.
+  if (seq !== searchSeq) return;
+
+  renderSearchResults(ui.searchResults, hits, {
+    root,
+    query,
+    onPick: (hit) => void openSearchHit(hit),
+  });
+  const files = new Set(hits.map((hit) => hit.path)).size;
+  ui.searchStatus.textContent =
+    hits.length === 0
+      ? `No matches for \u201c${query.trim()}\u201d`
+      : `${hits.length} ${hits.length === 1 ? "line" : "lines"} in ${files} ${files === 1 ? "file" : "files"}`;
+}
+
+/** Open the file a result came from and put the caret on the match. */
+async function openSearchHit(hit: SearchHit): Promise<void> {
+  await openDocument(hit.path);
+  editor.selectInLine(hit.line, hit.column, hit.length);
+  markActiveResult(ui.searchResults, hit.path, hit.line);
+  setStatus(`${baseName(hit.path)} \u00b7 line ${hit.line}`);
+}
+
 /** Re-read the project tree from disk. */
 async function refreshTree(): Promise<void> {
   if (!state.root) return;
@@ -1373,6 +1468,8 @@ async function refreshTree(): Promise<void> {
   } catch (error) {
     setStatus(String(error));
   }
+  // Files may have changed under the results; re-run whatever is typed.
+  if (state.sidebarPanel === "search" && ui.searchInput.value.trim()) void runSearch();
 }
 
 /**
@@ -1874,6 +1971,49 @@ async function boot(): Promise<void> {
   menubar = mountMenubar(ui.menubar, buildMenus());
 
   ui.sidebarToggle.addEventListener("click", toggleSidebar);
+
+  for (const button of ui.railButtons) {
+    button.addEventListener("click", () => showSidebarPanel(button.dataset.panel === "search" ? "search" : "files"));
+  }
+  ui.searchInput.addEventListener("input", scheduleSearch);
+  ui.searchInput.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      ui.searchInput.value = "";
+      void runSearch();
+      editor.focus();
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      ui.searchResults.querySelector<HTMLElement>(".search-row")?.click();
+      return;
+    }
+    if (event.key === "ArrowDown") {
+      const first = ui.searchResults.querySelector<HTMLElement>(".search-row");
+      if (first) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+  });
+  // Arrow keys move through results once focus is there; Escape comes back.
+  ui.searchResults.addEventListener("keydown", (event) => {
+    const row = (event.target as HTMLElement).closest<HTMLElement>(".search-row");
+    if (!row) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      (row.nextElementSibling as HTMLElement | null)?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      const previous = row.previousElementSibling as HTMLElement | null;
+      if (previous?.classList.contains("search-row")) previous.focus();
+      else ui.searchInput.focus();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      ui.searchInput.focus();
+    }
+  });
   ui.sidebarRefresh.addEventListener("click", () => void refreshTree());
   ui.compileBtn.addEventListener("click", () => void compile());
   ui.grammarStatus.addEventListener("click", () => {
@@ -1926,6 +2066,10 @@ async function boot(): Promise<void> {
     if (mod && event.key.toLowerCase() === "b" && !event.shiftKey) {
       event.preventDefault();
       toggleSidebar();
+    }
+    if (mod && event.shiftKey && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      showSidebarPanel("search");
     }
     if (mod && event.key.toLowerCase() === "l") {
       event.preventDefault();
@@ -3531,6 +3675,91 @@ async function runDebugHarness(): Promise<void> {
       await saveDocument(outPath, JSON.stringify({ word: wanted, results }, null, 2));
       ui.engineStatus.textContent = `wordfind ${wanted}: ${results.length}`;
     }
+  }
+
+  // Sidebar rail + project search: `searchprobe:<query>:<file>`.
+  const searchValue = flagValue("searchprobe");
+  if (searchValue !== null) {
+    const parts = searchValue.split(":");
+    const query = parts[0] ?? "";
+    const outPath = parts.slice(1).join(":");
+    const report: Record<string, unknown> = { query, error: null };
+    try {
+      await waitForPdfPage(1);
+
+      const railButton = (panel: string) =>
+        ui.railButtons.find((button) => button.dataset.panel === panel) ?? null;
+      const panelState = () => ({
+        filesHidden: ui.filesPanel.hidden,
+        searchHidden: ui.searchPanel.hidden,
+        title: ui.sidebarTitle.textContent,
+        active: ui.railButtons.find((button) => button.classList.contains("is-active"))?.dataset.panel ?? null,
+      });
+
+      report.rail = {
+        buttons: ui.railButtons.length,
+        panels: ui.railButtons.map((button) => button.dataset.panel),
+        width: Math.round(ui.rail.getBoundingClientRect().width),
+        panelWidth: Math.round(ui.sidebar.getBoundingClientRect().width),
+      };
+      report.initial = panelState();
+
+      // Through the real button, so the click handler is part of what is tested.
+      railButton("search")?.click();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      report.afterRailClick = {
+        ...panelState(),
+        focused: document.activeElement === ui.searchInput,
+        // The panel is the rail's companion: opening a section must widen it
+        // even when it had been collapsed.
+        panelWidth: Math.round(ui.sidebar.getBoundingClientRect().width),
+        emptyHidden: ui.treeEmpty.hidden,
+      };
+
+      // A real input event, as typing would send.
+      ui.searchInput.value = query;
+      ui.searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 600));
+
+      const rows = [...ui.searchResults.querySelectorAll<HTMLElement>(".search-row")];
+      report.search = {
+        status: ui.searchStatus.textContent,
+        groups: ui.searchResults.querySelectorAll(".search-group").length,
+        rows: rows.slice(0, 6).map((row) => ({
+          file: row.dataset.path?.split("/").pop() ?? null,
+          line: Number(row.dataset.line ?? 0),
+          text: row.querySelector(".search-text")?.textContent ?? "",
+        })),
+        marked: ui.searchResults.querySelectorAll(".search-text mark").length,
+      };
+
+      const first = rows[0];
+      if (first) {
+        first.click();
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        const selection = editor.view.state.selection.main;
+        const line = editor.view.state.doc.lineAt(selection.head);
+        report.jump = {
+          requestedLine: Number(first.dataset.line ?? 0),
+          doc: state.activePath?.split("/").pop() ?? null,
+          line: line.number,
+          column: selection.head - line.from + 1,
+          selected: editor.view.state.doc.sliceString(selection.from, selection.to),
+          activeRow: ui.searchResults.querySelectorAll(".search-row.active").length,
+          status: ui.status.textContent,
+        };
+      }
+
+      // And back to the tree, to prove the rail switches both ways.
+      railButton("files")?.click();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      report.afterBack = panelState();
+    } catch (error) {
+      report.error = String(error);
+    }
+
+    if (outPath) await saveDocument(outPath, JSON.stringify(report, null, 2));
+    ui.engineStatus.textContent = `searchprobe ${query}`;
   }
 
   // Word box against the canvas ink: `wordink:<page>:<fx>:<fy>:<file>`.
