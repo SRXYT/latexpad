@@ -7,6 +7,7 @@
  */
 import * as pdfjs from "pdfjs-dist";
 import type { PDFDocumentProxy } from "pdfjs-dist";
+import { TextLayer } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
@@ -56,11 +57,28 @@ interface PageView {
   /** Page size in PDF points (the scale-1 viewport). */
   points: { width: number; height: number };
   overlay: HTMLDivElement;
-  /** Text layer, loaded the first time a word is picked. */
+  /** Text items, loaded the first time a word is picked. */
   text: PdfTextItem[] | null;
+  /**
+   * Invisible DOM text layer, built on the first word pick on this page.
+   *
+   * The canvas paints the page and pdf.js gives us one text item per *line*;
+   * dividing that line's width evenly per character is what made word boxes
+   * drift into the neighbouring word. This layer is the same text with the
+   * PDF's own font, so the browser can answer where a word really is.
+   */
+  textLayer: HTMLElement | null;
 }
 
 export class PdfPane {
+  /** Dev aid: why the last word box was or was not snapped to the ink. */
+  lastSnap: unknown = null;
+  /** Dev aid: why the text layer could not be built, if it could not. */
+  textLayerError: string | null = null;
+  /** Dev aid: which path answered the last lookup. */
+  lastWordSource: "layer" | "no-layer" | "layer-miss" | "items" | "none" = "none";
+  /** Dev aid: where the text-layer lookup gave up. */
+  lastLayerMiss: string | null = null;
   private doc: PDFDocumentProxy | null = null;
   private pages: PageView[] = [];
   private renderToken = 0;
@@ -383,6 +401,7 @@ export class PdfPane {
         points: { width: base.width, height: base.height },
         overlay,
         text: null,
+        textLayer: null,
       });
     }
     return { views, nodes };
@@ -434,116 +453,401 @@ export class PdfPane {
       if (clientX < rect.left || clientX > rect.right) continue;
       if (clientY < rect.top || clientY > rect.bottom) continue;
 
-      const items = await this.textItemsFor(view.page);
-      if (!items?.length) return null;
-
       const scaleX = view.points.width / rect.width;
       const scaleY = view.points.height / rect.height;
       const x = (clientX - rect.left) * scaleX;
+      // PDF user space has y up, the pointer is measured from the top.
       const yUp = view.points.height - (clientY - rect.top) * scaleY;
 
-      let best: { item: PdfTextItem; index: number } | null = null;
-      for (const item of items) {
-        if (!item.str.trim()) continue;
-        const [, , , , ex, ey] = item.transform;
-        const width = item.width;
-        const height = item.height;
-        if (x < ex - 2 || x > ex + width + 2) continue;
-        // The baseline sits at `ey`. Accept anything within about one and a
-        // half line heights and let the closest baseline win, so a click in the
-        // gap between two lines still lands on the nearer one.
-        if (yUp < ey - height * 1.6 || yUp > ey + height * 1.8) continue;
-        if (best && Math.abs(ey - yUp) >= Math.abs(best.item.transform[5] - yUp)) continue;
-        const index = Math.min(
-          item.str.length - 1,
-          Math.max(0, Math.floor(((x - ex) / Math.max(width, 0.001)) * item.str.length)),
-        );
-        best = { item, index };
-      }
-      if (!best) return null;
+      const items = await this.textItemsFor(view.page);
 
-      const { item, index } = best;
-
-      // Maths: TeX sets it in dedicated fonts (CMMI, CMSY, CMEX, MSAM, …) and
-      // scatters a single formula across many tiny items. When the click lands
-      // on one, the run is grown across the neighbouring glyphs of the same
-      // baseline so the marker covers the whole formula, not one letter.
-      const run = mathRun(items, item);
-      // A run only counts as maths when it actually contains an operator; a
-      // lone glyph such as the article "a" falls through to the word path.
-      if (run && run.operators > 0) {
-        const padX = (item.height || 10) * 0.09;
-        const padY = (item.height || 10) * 0.12;
-        return {
-          page: view.page,
-          hit: {
-            kind: "math",
-            word: run.text || item.str,
-            rect: {
-              x: run.left - padX,
-              y: view.points.height - run.topY - padY,
-              width: Math.max(2, run.right - run.left + padX * 2),
-              height: Math.max(4, run.topY - run.bottomY + padY * 2),
-            },
-            ratio: 0.5,
-            context: [],
-          },
-        };
-      }
-
-      const match = expandWord(item.str, index);
-      if (!match) return null;
-
-      const charWidth = item.width / Math.max(1, item.str.length);
-      const left = item.transform[4] + match.start * charWidth;
-      const right = item.transform[4] + match.end * charWidth;
-      const height = item.height || 10;
-      const baseline = item.transform[5];
-
-      // Rebuild the printed line as words with positions: it gives both the
-      // word's place along the line and its neighbours, which is what tells a
-      // short word like "is" apart from the same letters inside another word.
-      const sameLine = items.filter(
-        (other) => other.str.trim() && Math.abs(other.transform[5] - baseline) < height * 0.6,
-      );
-      const words: { word: string; left: number; right: number }[] = [];
-      for (const other of sameLine) {
-        const text = other.str;
-        const perChar = other.width / Math.max(1, text.length);
-        for (const match of text.matchAll(/[\p{L}\p{N}''’\-]+/gu)) {
-          const at = match.index ?? 0;
-          words.push({
-            word: match[0],
-            left: other.transform[4] + at * perChar,
-            right: other.transform[4] + (at + match[0].length) * perChar,
-          });
+      // Maths first: TeX sets it in dedicated fonts and scatters one formula
+      // across many tiny items, so the run is grown across the glyphs rather
+      // than being looked up as a word.
+      if (items?.length) {
+        const seed = itemAt(items, x, yUp);
+        if (seed) {
+          const run = mathRun(items, seed.item);
+          if (run && run.operators > 0) {
+            const padX = (seed.item.height || 10) * 0.09;
+            const padY = (seed.item.height || 10) * 0.12;
+            return {
+              page: view.page,
+              hit: {
+                kind: "math",
+                word: run.text || seed.item.str,
+                rect: {
+                  x: run.left - padX,
+                  y: view.points.height - run.topY - padY,
+                  width: Math.max(2, run.right - run.left + padX * 2),
+                  height: Math.max(4, run.topY - run.bottomY + padY * 2),
+                },
+                ratio: 0.5,
+                context: [],
+              },
+            };
+          }
         }
       }
-      words.sort((a, b) => a.left - b.left);
-      const wordIndex = words.findIndex((w) => w.left <= left + 0.5 && w.right >= right - 0.5);
-      const lineLeft = words.length ? words[0].left : left;
-      const lineRight = words.length ? words[words.length - 1].right : right;
-      const span = Math.max(1, lineRight - lineLeft);
-      const context =
+
+      // Prose: measure it in the DOM text layer, where the browser has shaped
+      // the same string with the PDF's own font. This is the accurate path —
+      // a text item is usually a whole line, so geometry from item widths
+      // cannot say where one word ends.
+      const layer = await this.textLayerFor(view);
+      if (layer) {
+        const hit = this.wordFromLayer(view, layer, clientX, clientY);
+        if (hit) {
+          this.lastWordSource = "layer";
+          return { page: view.page, hit };
+        }
+        this.lastWordSource = "layer-miss";
+      } else {
+        this.lastWordSource = "no-layer";
+      }
+
+      // Fallback for a page with no usable text layer: the old estimate.
+      if (!items?.length) return null;
+      const seed = itemAt(items, x, yUp);
+      if (!seed) return null;
+      const estimated = this.wordFromItems(view, items, seed.item, seed.index, x);
+      if (!estimated) return null;
+      this.lastWordSource = "items";
+      return { page: view.page, hit: estimated };
+    }
+    return null;
+  }
+
+  /**
+   * Build (once per page) an invisible text layer at scale 1, scaled by CSS to
+   * the page's current size. Nothing is rendered: it exists so that a
+   * `Range` over its text nodes returns real glyph boxes.
+   */
+  private async textLayerFor(view: PageView): Promise<HTMLElement | null> {
+    if (view.textLayer) return view.textLayer;
+    if (!this.doc) return null;
+    try {
+      const page = await this.doc.getPage(view.page);
+      const viewport = page.getViewport({ scale: 1 });
+      const container = document.createElement("div");
+      container.className = "pdf-text-layer";
+      // The layer fills the page box and pdf.js positions its spans in percent
+      // of it, so the *viewport* stays at scale 1 (points) and the page scale
+      // is handed over as `--total-scale-factor` — that is how the stock
+      // viewer does it, and doing it any other way scales the text twice.
+      container.style.setProperty("--total-scale-factor", String(view.scale));
+      const layer = new TextLayer({
+        textContentSource: await page.getTextContent(),
+        container,
+        viewport,
+      });
+      await layer.render();
+      // pdf.js registers the embedded font with @font-face while rendering;
+      // measuring before it arrives would use fallback glyph widths, and the
+      // span's scaleX would then pin the line's ends while the middle drifts.
+      await document.fonts.ready;
+      view.element.append(container);
+      view.textLayer = container;
+      return container;
+    } catch (error) {
+      // No text layer means the geometric fallback takes over — but remember
+      // why, so a silent failure cannot hide behind a plausible-looking box.
+      this.textLayerError = String(error);
+      return null;
+    }
+  }
+
+  /** The word under the pointer, measured from the text layer's own glyphs. */
+  private wordFromLayer(
+    view: PageView,
+    layer: HTMLElement,
+    clientX: number,
+    clientY: number,
+  ): WordHit | null {
+    // pdf.js emits one absolutely-positioned span per text item, so the span
+    // under the pointer is the printed line (or a run of it).
+    let span: HTMLElement | null = null;
+    let spanRect: DOMRect | null = null;
+    for (const node of layer.querySelectorAll<HTMLElement>("span")) {
+      if (!(node.textContent ?? "").trim()) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.width < 2 || rect.height < 2) continue;
+      if (clientX < rect.left - 1 || clientX > rect.right + 1) continue;
+      if (clientY < rect.top - 1 || clientY > rect.bottom + 1) continue;
+      span = node;
+      spanRect = rect;
+      break;
+    }
+    if (!span || !spanRect) {
+      this.lastLayerMiss = "no-span";
+      return null;
+    }
+
+    const textNode = [...span.childNodes].find(
+      (node): node is Text => node.nodeType === Node.TEXT_NODE && (node.textContent ?? "").trim() !== "",
+    );
+    if (!textNode) {
+      this.lastLayerMiss = "no-text-node";
+      return null;
+    }
+
+    const text = textNode.data;
+    const index = characterAtX(textNode, clientX);
+    if (index < 0) {
+      this.lastLayerMiss = "no-character";
+      return null;
+    }
+    const match = expandWord(text, index);
+    if (!match) {
+      this.lastLayerMiss = "no-token";
+      return null;
+    }
+
+    // Measured from the first and last characters rather than from a Range
+    // over the word: under WebKitGTK a range that starts mid-run reports its
+    // left edge a space too early, which is exactly the "box is offset" look.
+    const first = charRect(textNode, match.start);
+    const last = charRect(textNode, match.end - 1);
+    if (!first || !last || last.right - first.left < 0.5) {
+      this.lastLayerMiss = "no-char-rect";
+      return null;
+    }
+    const box = { left: first.left, right: last.right, top: first.top, bottom: first.bottom };
+
+    const pageRect = view.element.getBoundingClientRect();
+    const pointsX = view.points.width / pageRect.width;
+    const pointsY = view.points.height / pageRect.height;
+
+    // The strip of words on this printed line: same-line neighbours are what
+    // tell a short word ("is") apart from the same letters inside another one.
+    const words = wordsIn(text);
+    const at = words.indexOf(match.text);
+    const context =
+      at >= 0
+        ? [...words.slice(Math.max(0, at - 2), at), ...words.slice(at + 1, at + 3)]
+        : [];
+
+    const measured = {
+      x: (box.left - pageRect.left) * pointsX,
+      y: (box.top - pageRect.top) * pointsY,
+      width: (box.right - box.left) * pointsX,
+      height: (box.bottom - box.top) * pointsY,
+    };
+    const snapped = this.snapToInk(view, measured);
+
+    return {
+      kind: "word",
+      word: match.text,
+      rect: snapped.rect,
+      ratio: ((box.left + box.right) / 2 - spanRect.left) / Math.max(1, spanRect.width),
+      context,
+    };
+  }
+
+  /**
+   * Snap a measured word box to the ink actually drawn on the canvas.
+   *
+   * The DOM layer knows *which* word it is, but not its exact edges: pdf.js can
+   * only web-font the embedded fonts it understands, and for the Type1 CM
+   * subsets TeX emits it falls back to a generic serif whose advances differ by
+   * a few points across a line (endpoints are pinned by `scaleX`, the middle
+   * drifts). The canvas is the printed truth, so the run of ink that best
+   * overlaps the box wins — with a guard that refuses the swap when the run's
+   * centre is more than half a word away, so a bad estimate can never make the
+   * marker jump to the neighbouring word.
+   */
+  private snapToInk(
+    view: PageView,
+    rect: { x: number; y: number; width: number; height: number },
+  ): { rect: { x: number; y: number; width: number; height: number }; applied: boolean } {
+    const ink = this.inkRun(view.page, rect);
+    if (!ink || ink.left === null || ink.right === null) {
+      this.lastSnap = { reason: ink ? "no-ink" : "no-canvas", rect, ink };
+      return { rect, applied: false };
+    }
+    const em = Math.max(rect.height, 4);
+    const boxCentre = rect.x + rect.width / 2;
+    const inkCentre = (ink.left + ink.right) / 2;
+    const inkWidth = ink.right - ink.left;
+    if (Math.abs(inkCentre - boxCentre) > em * 0.6) {
+      this.lastSnap = { reason: "centre", em, boxCentre, inkCentre, rect, ink };
+      return { rect, applied: false };
+    }
+    if (inkWidth < em * 0.25 || inkWidth > rect.width * 2.2 + em) {
+      this.lastSnap = { reason: "width", em, inkWidth, rect, ink };
+      return { rect, applied: false };
+    }
+    this.lastSnap = { reason: "applied", em, rect, ink };
+    return { rect: { ...rect, x: ink.left, width: inkWidth }, applied: true };
+  }
+
+  /**
+   * Geometric estimate from the text items: correct word, approximate box.
+   * Only used when a page has no text layer to measure.
+   */
+  private wordFromItems(
+    view: PageView,
+    items: PdfTextItem[],
+    item: PdfTextItem,
+    index: number,
+    _x: number,
+  ): WordHit | null {
+    const match = expandWord(item.str, index);
+    if (!match) return null;
+
+    const charWidth = item.width / Math.max(1, item.str.length);
+    const left = item.transform[4] + match.start * charWidth;
+    const right = item.transform[4] + match.end * charWidth;
+    const height = item.height || 10;
+    const baseline = item.transform[5];
+
+    const sameLine = items.filter(
+      (other) => other.str.trim() && Math.abs(other.transform[5] - baseline) < height * 0.6,
+    );
+    const words: { word: string; left: number; right: number }[] = [];
+    for (const other of sameLine) {
+      const text = other.str;
+      const perChar = other.width / Math.max(1, text.length);
+      for (const entry of text.matchAll(/[\p{L}\p{N}''’\-]+/gu)) {
+        const at = entry.index ?? 0;
+        words.push({
+          word: entry[0],
+          left: other.transform[4] + at * perChar,
+          right: other.transform[4] + (at + entry[0].length) * perChar,
+        });
+      }
+    }
+    words.sort((a, b) => a.left - b.left);
+    const wordIndex = words.findIndex((w) => w.left <= left + 0.5 && w.right >= right - 0.5);
+    const lineLeft = words.length ? words[0].left : left;
+    const lineRight = words.length ? words[words.length - 1].right : right;
+    const span = Math.max(1, lineRight - lineLeft);
+
+    return {
+      kind: "word",
+      word: match.text,
+      rect: wordBox(view.points.height, left, right, baseline, height),
+      ratio: ((left + right) / 2 - lineLeft) / span,
+      context:
         wordIndex >= 0
           ? [
               ...words.slice(Math.max(0, wordIndex - 2), wordIndex).map((w) => w.word),
               ...words.slice(wordIndex + 1, wordIndex + 3).map((w) => w.word),
             ]
-          : [];
+          : [],
+    };
+  }
 
-      return {
-        page: view.page,
-        hit: {
-          kind: "word",
-          word: match.text,
-          rect: wordBox(view.points.height, left, right, baseline, height),
-          ratio: ((left + right) / 2 - lineLeft) / span,
-          context,
-        },
-      };
+  /** Dev aid: geometry of the built text layer, for calibrating the probe. */
+  textLayerDebug(): { layer: DOMRect | null; spans: { text: string; rect: DOMRect; fontSize: string }[] } | null {
+    const container = document.querySelector<HTMLElement>(".pdf-text-layer");
+    if (!container) return null;
+    return {
+      layer: container.getBoundingClientRect(),
+      spans: [...container.querySelectorAll<HTMLElement>("span")].slice(0, 6).map((span) => ({
+        text: (span.textContent ?? "").slice(0, 24),
+        rect: span.getBoundingClientRect(),
+        fontSize: getComputedStyle(span).fontSize,
+        style: span.getAttribute("style"),
+      })),
+    };
+  }
+
+  /** Client rect of one page, for probes that need to pick a point. */
+  pageClientRect(page: number): DOMRect | null {
+    return this.pages.find((view) => view.page === page)?.element.getBoundingClientRect() ?? null;
+  }
+
+  /**
+   * Horizontal extent of the printed ink through a box, in PDF points.
+   *
+   * Reads the rendered canvas rather than the text layer, so it is independent
+   * evidence: if the text layer (and the box measured from it) is offset from
+   * what is actually drawn, this returns a different interval.
+   */
+  inkRun(page: number, box: { x: number; y: number; width: number; height: number }): {
+    left: number | null;
+    right: number | null;
+    inkedColumns: number;
+    band: { top: number; bottom: number };
+    canvas: { width: number; height: number };
+    pxPerPoint: number;
+  } | null {
+    const view = this.pages.find((entry) => entry.page === page);
+    const canvas = view?.element.querySelector("canvas");
+    const context = canvas?.getContext("2d", { willReadFrequently: true });
+    if (!view || !canvas || !context) return null;
+
+    // Canvas pixels per PDF point.
+    const pxPerPoint = canvas.width / view.points.width;
+    const bandTop = Math.round((box.y + box.height * 0.3) * pxPerPoint);
+    const bandBottom = Math.round((box.y + box.height * 0.7) * pxPerPoint);
+    const height = Math.max(1, bandBottom - bandTop);
+    const band = context.getImageData(0, bandTop, canvas.width, height).data;
+
+    const inked = new Uint8Array(canvas.width);
+    let inkedColumns = 0;
+    for (let column = 0; column < canvas.width; column += 1) {
+      for (let row = 0; row < height; row += 1) {
+        const index = (row * canvas.width + column) * 4;
+        // Anything darker than mid-grey counts as ink (the page is white).
+        if (band[index] < 140 && band[index + 3] > 0) {
+          inked[column] = 1;
+          inkedColumns += 1;
+          break;
+        }
+      }
     }
-    return null;
+
+    const info = {
+      left: null as number | null,
+      right: null as number | null,
+      inkedColumns,
+      band: { top: bandTop, bottom: bandBottom },
+      canvas: { width: canvas.width, height: canvas.height },
+      pxPerPoint,
+    };
+    if (!inkedColumns) return info;
+
+    // Letters have gaps inside a word, so the ink is grouped into runs with a
+    // gap tolerance of about a fifth of an em; the run that overlaps the box
+    // most is the printed word.
+    const tolerance = Math.max(2, Math.round(box.height * 0.22 * pxPerPoint));
+    const boxLeft = box.x * pxPerPoint;
+    const boxRight = (box.x + box.width) * pxPerPoint;
+    const from = Math.max(0, Math.floor(boxLeft - tolerance * 3));
+    const to = Math.min(canvas.width - 1, Math.ceil(boxRight + tolerance * 3));
+
+    // Runs of ink, closed where a gap is wider than the tolerance.
+    interface InkRun {
+      left: number;
+      right: number;
+      overlap: number;
+    }
+    const runs: InkRun[] = [];
+    let runStart = -1;
+    let lastInk = -1;
+    for (let column = from; column <= to; column += 1) {
+      if (!inked[column]) continue;
+      if (runStart >= 0 && column - lastInk > tolerance) {
+        runs.push({ left: runStart, right: lastInk + 1, overlap: 0 });
+        runStart = -1;
+      }
+      if (runStart < 0) runStart = column;
+      lastInk = column;
+    }
+    if (runStart >= 0) runs.push({ left: runStart, right: lastInk + 1, overlap: 0 });
+
+    let best: InkRun | null = null;
+    for (const run of runs) {
+      run.overlap = Math.min(run.right, boxRight) - Math.max(run.left, boxLeft);
+      if (!best || run.overlap > best.overlap) best = run;
+    }
+    if (!best) return info;
+
+    info.left = Number((best.left / pxPerPoint).toFixed(2));
+    info.right = Number((best.right / pxPerPoint).toFixed(2));
+    return info;
   }
 
   /** One-line summary of the text layer, for calibrating the probe. */
@@ -652,8 +956,41 @@ export class PdfPane {
   }
 }
 
-/** Characters that continue a word: letters, digits, apostrophes, hyphens. */
-const WORD_CHAR = /[\p{L}\p{N}''’\-]/u;
+/**
+ * Characters that continue a word: letters, digits, apostrophes, hyphens, and
+ * the dot — `7.5` and `e.g` are single words, so splitting on the dot would
+ * leave two one-character stumps that no click can select.
+ */
+const WORD_CHAR = /[\p{L}\p{N}''’\-.]/u;
+
+/** Punctuation a word may pick up at its edges but does not own. */
+const WORD_EDGE = /[.\-–]/;
+
+/**
+ * Words in a line of text, with their offsets.
+ *
+ * Runs of {@link WORD_CHAR} are trimmed of edge punctuation, so `end.` yields
+ * `end` and `7.5` stays whole. Stumps shorter than two characters are dropped:
+ * clicking `a` should select a word, not a letter.
+ */
+function tokensIn(text: string): { text: string; start: number; end: number }[] {
+  const tokens: { text: string; start: number; end: number }[] = [];
+  let start = -1;
+  for (let index = 0; index <= text.length; index += 1) {
+    const inWord = index < text.length && WORD_CHAR.test(text[index]);
+    if (inWord && start < 0) {
+      start = index;
+    } else if (!inWord && start >= 0) {
+      let from = start;
+      let to = index;
+      while (from < to && WORD_EDGE.test(text[from])) from += 1;
+      while (to > from && WORD_EDGE.test(text[to - 1])) to -= 1;
+      if (to - from >= 2) tokens.push({ text: text.slice(from, to), start: from, end: to });
+      start = -1;
+    }
+  }
+  return tokens;
+}
 
 /** Characters that only appear inside a formula, never in prose. */
 const MATH_OPERATOR = /[=+−\-×÷∫∑∏√∞≤≥≈≠±⋅·^_{}|<>]/;
@@ -767,21 +1104,92 @@ function wordBox(
 }
 
 /** Grow `index` inside `text` to the word around it; returns offsets or null. */
-function expandWord(text: string, index: number): { text: string; start: number; end: number } | null {
-  if (!WORD_CHAR.test(text[index] ?? "")) {
-    // Clicked a space: take the word just before it, if any.
-    let back = index - 1;
-    while (back >= 0 && !WORD_CHAR.test(text[back])) back -= 1;
-    if (back < 0) return null;
-    index = back;
+/** The text item whose box contains the point, preferring the nearest baseline. */
+function itemAt(
+  items: PdfTextItem[],
+  x: number,
+  yUp: number,
+): { item: PdfTextItem; index: number } | null {
+  let best: { item: PdfTextItem; index: number } | null = null;
+  for (const item of items) {
+    if (!item.str.trim()) continue;
+    const [, , , , ex, ey] = item.transform;
+    const width = item.width;
+    const height = item.height;
+    if (x < ex - 2 || x > ex + width + 2) continue;
+    // The baseline sits at `ey`. The window is asymmetric — most of a glyph
+    // sits above its baseline, a little below — and deliberately narrower than
+    // the leading, so a click in the blank margin beside a short line cannot
+    // be answered with a word from the line above.
+    const em = height || 10;
+    if (yUp < ey - em * 0.72 || yUp > ey + em * 0.38) continue;
+    if (best && Math.abs(ey - yUp) >= Math.abs(best.item.transform[5] - yUp)) continue;
+    const index = Math.min(
+      item.str.length - 1,
+      Math.max(0, Math.floor(((x - ex) / Math.max(width, 0.001)) * item.str.length)),
+    );
+    best = { item, index };
   }
-  let start = index;
-  while (start > 0 && WORD_CHAR.test(text[start - 1])) start -= 1;
-  let end = index + 1;
-  while (end < text.length && WORD_CHAR.test(text[end])) end += 1;
-  const word = text.slice(start, end).replace(/^[-–]+|[-–]+$/g, "");
-  if (word.length < 2) return null;
-  return { text: word, start, end };
+  return best;
+}
+
+/** Client rect of one character in a text node, or null. */
+function charRect(node: Text, index: number): DOMRect | null {
+  const range = document.createRange();
+  range.setStart(node, index);
+  range.setEnd(node, Math.min(index + 1, node.data.length));
+  return range.getClientRects()[0] ?? null;
+}
+
+/**
+ * Index of the character whose glyph box contains `clientX`.
+ *
+ * Binary search over single-character ranges: `Range.getClientRects()` is the
+ * only portable way to ask the browser where a character actually sits, and it
+ * is exact — no assumptions about glyph widths.
+ */
+function characterAtX(node: Text, clientX: number): number {
+  const length = node.data.length;
+  if (!length) return -1;
+  const rectAt = (index: number): DOMRect | null => charRect(node, index);
+  let low = 0;
+  let high = length - 1;
+  let nearest = 0;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const rect = rectAt(mid);
+    if (!rect) {
+      low = mid + 1;
+      continue;
+    }
+    if (clientX < rect.left) high = mid - 1;
+    else if (clientX > rect.right) low = mid + 1;
+    else return mid;
+    const distance = Math.min(Math.abs(clientX - rect.left), Math.abs(clientX - rect.right));
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      nearest = mid;
+    }
+  }
+  return nearest;
+}
+
+/** Printed words on one line, for the "which occurrence" context. */
+function wordsIn(text: string): string[] {
+  return tokensIn(text).map((token) => token.text);
+}
+
+function expandWord(text: string, index: number): { text: string; start: number; end: number } | null {
+  const tokens = tokensIn(text);
+  const at = tokens.find((token) => index >= token.start && index < token.end);
+  if (at) return at;
+  // Clicked a space or punctuation: take the word just before it, if any.
+  let best: { text: string; start: number; end: number } | null = null;
+  for (const token of tokens) {
+    if (token.end <= index + 1 && (!best || token.end > best.end)) best = token;
+  }
+  return best;
 }
 
 /** A point on a page, plus the client coordinate it must stay under. */

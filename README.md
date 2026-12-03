@@ -262,6 +262,27 @@ neighbours wins, with position along the line breaking the remaining ties. If
 the word is not on the SyncTeX line at all — a title or caption is typeset on
 the `\maketitle`/`\caption` line — the nearest line containing it is used.
 
+The marker's box is measured in two steps. First the word is measured in an
+invisible DOM copy of the page's text: pdf.js builds one absolutely-positioned
+span per text item, so a range over that span knows exactly which characters
+are under the pointer — a text item is usually a whole line, and geometry from
+its width alone cannot say where one word ends. The box is then taken from the
+first and last *character* rects rather than from one range over the word,
+because under WebKitGTK a range that starts mid-run reports its left edge a
+space too early.
+
+That copy is still only an approximation of the printing: pdf.js can web-font
+the embedded fonts it understands, and for the Type1 Computer Modern subsets TeX
+emits it falls back to a generic serif, whose advances differ from the PDF's by
+up to ~4 pt across a line (the span's `scaleX` pins the line's ends, so the
+error grows towards the middle). So the second step snaps the box to the ink:
+the rendered canvas is read along the word's baseline band, runs of dark pixels
+are grouped with a gap tolerance of about a fifth of an em, and the run that
+overlaps the box most becomes the box. A guard refuses the swap when that run's
+centre is more than half a word away, so a bad estimate can never make the
+marker jump to the neighbouring word — which is the failure the old
+width-splitting estimate showed as a box covering two words.
+
 **Formulas.** Clicking anywhere in an equation selects the whole maths source
 (`$…$`, `\[…\]`, or the `equation`/`align`/… environment), and the marker covers
 the whole formula. Two things make that work:
@@ -407,6 +428,7 @@ bar, because a click overwrites the status bar.
 | `wordscan:<word>` | Sweep the page for one word and report where the text layer finds it, with its printed neighbours |
 | `wordcase` | Matching checks for short words: `is` on its own line vs. `is` inside `visual` |
 | `wordflash:P:X:Y` | Hold the word marker on screen (re-flashed) so a screenshot can judge it |
+| `wordink:P:X:Y:<file>` | Double-click at a fraction of page `P`, then report the word, its box, the ink extent measured off the canvas, the difference between them (pt), which path answered, and whether the double-click actually selected that word in the editor |
 | `mathprobe:P:X:Y` | Double-click a formula (`X` may be `*` to hunt along the row) and report the run, the selected source and the marker box |
 | `mathscan` | Sweep the page for formula runs |
 | `docscan` | Sweep a column and report, per row, what a double-click resolves to (word/maths/none and the enclosing float) |

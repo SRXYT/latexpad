@@ -3437,6 +3437,97 @@ async function runDebugHarness(): Promise<void> {
     const sidebarEl = document.querySelector<HTMLElement>("#sidebar");
     ui.engineStatus.textContent = `sb=${sidebarEl?.offsetWidth ?? -1} collapsed=${sidebarEl?.classList.contains("collapsed")} open=${state.settings.sidebarOpen} rows=${state.tree.length}`;
   }
+  // Word box against the canvas ink: `wordink:<page>:<fx>:<fy>:<file>`.
+  const inkValue = flagValue("wordink");
+  if (inkValue !== null) {
+    const parts = inkValue.split(":");
+    const outPath = parts.slice(3).join(":");
+    const page = Number(parts[0]) || 1;
+    const fx = Number(parts[1]) || 0.5;
+    const fy = Number(parts[2]) || 0.5;
+    await waitForPdfPage(page);
+    // Bring the page fully into view first: a point past the window edge is
+    // never clicked, which would read as "the app did nothing".
+    document.querySelector(".pdf-pages > *")?.scrollIntoView({ block: "start", inline: "center" });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const pageRect = pdf.pageClientRect(page);
+    if (pageRect && outPath) {
+      const clientX = pageRect.left + fx * pageRect.width;
+      const clientY = pageRect.top + fy * pageRect.height;
+      const found = await pdf.wordAt(clientX, clientY);
+      const ink = found ? pdf.inkRun(found.page, found.hit.rect) : null;
+      const report = {
+        page,
+        fractions: [fx, fy],
+        hit: found?.hit ?? null,
+        ink,
+        // Signs say which way the box is off: positive left = box starts later
+        // than the ink, positive right = box ends past the ink.
+        delta:
+          ink && found && ink.left !== null && ink.right !== null
+            ? {
+                left: Number((found.hit.rect.x - ink.left).toFixed(2)),
+                right: Number((found.hit.rect.x + found.hit.rect.width - ink.right).toFixed(2)),
+              }
+            : null,
+        textLayerSpans: document.querySelectorAll(".pdf-text-layer span").length,
+        snap: pdf.lastSnap,
+        source: pdf.lastWordSource,
+        layerMiss: pdf.lastLayerMiss,
+        textLayerError: pdf.textLayerError,
+        click: { x: clientX, y: clientY },
+        pageRect: { left: pageRect.left, top: pageRect.top, width: pageRect.width, height: pageRect.height },
+        layer: pdf.textLayerDebug(),
+        spanFont: (() => {
+          const span = document.querySelector<HTMLElement>(".pdf-text-layer span");
+          return span ? getComputedStyle(span).fontFamily : null;
+        })(),
+      };
+      // Then the real thing: a double-click through the app's own handler,
+      // so the probe covers SyncTeX too, not just the geometry.
+      const view = editor.view;
+      const selectionBefore = view.state.selection.main;
+      const points = pdf.pagePoints(page);
+      const wordPoint = (live: DOMRect) =>
+        found && points
+          ? {
+              x: live.left + (found.hit.rect.x + found.hit.rect.width / 2) * (live.width / points.width),
+              y: live.top + (found.hit.rect.y + found.hit.rect.height / 2) * (live.height / points.height),
+            }
+          : { x: clientX, y: clientY };
+
+      // Scroll the pane itself so the word sits in the middle of the visible
+      // part: the page is wider than the pane, and a point outside it is not a
+      // click at all.
+      const pane = ui.pdfContainer;
+      const paneRect = pane.getBoundingClientRect();
+      const before = wordPoint(pageRect);
+      pane.scrollLeft += before.x - (paneRect.left + paneRect.width / 2);
+      pane.scrollTop += before.y - (paneRect.top + paneRect.height / 2);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const live = pdf.pageClientRect(page) ?? pageRect;
+      const at = wordPoint(live);
+      const target = document.elementFromPoint(at.x, at.y);
+      Object.assign(report, { clickTarget: target ? `${target.tagName}.${target.className}` : null, at });
+      target?.dispatchEvent(
+        new MouseEvent("dblclick", { clientX: at.x, clientY: at.y, bubbles: true, cancelable: true, detail: 2 }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      const selection = view.state.selection.main;
+      const docText = view.state.doc;
+      Object.assign(report, {
+        selected: docText.sliceString(selection.from, selection.to),
+        moved: selection.from !== selectionBefore.from || selection.to !== selectionBefore.to,
+        status: ui.status?.textContent ?? null,
+        flashVisible: document.querySelectorAll(".pdf-hit:not([hidden])").length,
+      });
+
+      await saveDocument(outPath, JSON.stringify(report, null, 2));
+      ui.engineStatus.textContent =
+        `wordink "${found?.hit.word ?? "none"}" Δ=${report.delta?.left ?? "?"}/${report.delta?.right ?? "?"}`;
+    }
+  }
+
   // Last: the completion probe rewrites the buffer and the status bar.
   const tabProbePath = flagValue("tabprobe");
   if (tabProbePath !== null) await runTabProbe(tabProbePath);
