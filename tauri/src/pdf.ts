@@ -24,6 +24,14 @@ export interface WordHit {
   ratio: number;
   /** Up to two words on each side, used to pick the right occurrence. */
   context: string[];
+  /**
+   * The printed neighbours, split by side and nearest-first, so the editor can
+   * compare the word immediately before and after each candidate occurrence.
+   * A flat list is not enough: in a paragraph set as one long source line the
+   * neighbours of one `AI` all turn up within a few characters of the next.
+   */
+  before?: string[];
+  after?: string[];
 }
 
 /**
@@ -620,12 +628,14 @@ export class PdfPane {
 
     // The strip of words on this printed line: same-line neighbours are what
     // tell a short word ("is") apart from the same letters inside another one.
-    const words = wordsIn(text);
-    const at = words.indexOf(match.text);
-    const context =
-      at >= 0
-        ? [...words.slice(Math.max(0, at - 2), at), ...words.slice(at + 1, at + 3)]
-        : [];
+    // The neighbours are the tokens either side of *this* occurrence. Looking
+    // the word up by value would find the first of several `AI`s in the same
+    // span and describe the wrong one.
+    const tokens = tokensIn(text);
+    const at = tokens.findIndex((token) => token.start === match.start);
+    const before = at >= 0 ? tokens.slice(Math.max(0, at - 2), at).map((token) => token.text).reverse() : [];
+    const after = at >= 0 ? tokens.slice(at + 1, at + 3).map((token) => token.text) : [];
+    const context = at >= 0 ? [...before.slice().reverse(), ...after] : [];
 
     const measured = {
       x: (box.left - pageRect.left) * pointsX,
@@ -641,6 +651,8 @@ export class PdfPane {
       rect: snapped.rect,
       ratio: ((box.left + box.right) / 2 - spanRect.left) / Math.max(1, spanRect.width),
       context,
+      before,
+      after,
     };
   }
 
@@ -723,18 +735,18 @@ export class PdfPane {
     const lineRight = words.length ? words[words.length - 1].right : right;
     const span = Math.max(1, lineRight - lineLeft);
 
+    const before =
+      wordIndex >= 0 ? words.slice(Math.max(0, wordIndex - 2), wordIndex).map((w) => w.word).reverse() : [];
+    const after = wordIndex >= 0 ? words.slice(wordIndex + 1, wordIndex + 3).map((w) => w.word) : [];
+
     return {
       kind: "word",
       word: match.text,
       rect: wordBox(view.points.height, left, right, baseline, height),
       ratio: ((left + right) / 2 - lineLeft) / span,
-      context:
-        wordIndex >= 0
-          ? [
-              ...words.slice(Math.max(0, wordIndex - 2), wordIndex).map((w) => w.word),
-              ...words.slice(wordIndex + 1, wordIndex + 3).map((w) => w.word),
-            ]
-          : [],
+      context: [...before.slice().reverse(), ...after],
+      before,
+      after,
     };
   }
 
@@ -970,8 +982,8 @@ const WORD_EDGE = /[.\-–]/;
  * Words in a line of text, with their offsets.
  *
  * Runs of {@link WORD_CHAR} are trimmed of edge punctuation, so `end.` yields
- * `end` and `7.5` stays whole. Stumps shorter than two characters are dropped:
- * clicking `a` should select a word, not a letter.
+ * `end` and `7.5` stays whole. Single characters are kept: they are useless as
+ * targets but often the deciding neighbour (`out of 6 AI tools`).
  */
 function tokensIn(text: string): { text: string; start: number; end: number }[] {
   const tokens: { text: string; start: number; end: number }[] = [];
@@ -985,7 +997,9 @@ function tokensIn(text: string): { text: string; start: number; end: number }[] 
       let to = index;
       while (from < to && WORD_EDGE.test(text[from])) from += 1;
       while (to > from && WORD_EDGE.test(text[to - 1])) to -= 1;
-      if (to - from >= 2) tokens.push({ text: text.slice(from, to), start: from, end: to });
+      // Single characters stay: `6` in "(out of 6 AI tools)" is one of the
+      // strongest cues for picking the right occurrence of a short word.
+      if (to > from) tokens.push({ text: text.slice(from, to), start: from, end: to });
       start = -1;
     }
   }
@@ -1173,11 +1187,6 @@ function characterAtX(node: Text, clientX: number): number {
     }
   }
   return nearest;
-}
-
-/** Printed words on one line, for the "which occurrence" context. */
-function wordsIn(text: string): string[] {
-  return tokensIn(text).map((token) => token.text);
 }
 
 function expandWord(text: string, index: number): { text: string; start: number; end: number } | null {

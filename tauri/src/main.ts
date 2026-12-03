@@ -1495,6 +1495,7 @@ function jumpToPdfWord(page: number, hit: WordHit | null, point: { x: number; y:
         hit.ratio,
         hit.context,
         floatEnv ? { fromLine: floatEnv.fromLine, toLine: floatEnv.toLine } : undefined,
+        { before: hit.before ?? [], after: hit.after ?? [] },
       );
       if (result.selected) {
         setStatus(`Page ${page} → line ${result.line} · "${hit.word}"`);
@@ -3437,6 +3438,101 @@ async function runDebugHarness(): Promise<void> {
     const sidebarEl = document.querySelector<HTMLElement>("#sidebar");
     ui.engineStatus.textContent = `sb=${sidebarEl?.offsetWidth ?? -1} collapsed=${sidebarEl?.classList.contains("collapsed")} open=${state.settings.sidebarOpen} rows=${state.tree.length}`;
   }
+  // Every occurrence of a word in the text layer, and where a double-click on
+  // each one actually lands in the source: `wordfind:<word>:<file>`.
+  const findValue = flagValue("wordfind");
+  if (findValue !== null) {
+    const parts = findValue.split(":");
+    const wanted = (parts[0] ?? "").toLowerCase();
+    const outPath = parts.slice(1).join(":");
+    await waitForPdfPage(1);
+    if (outPath) {
+      const pageRect = pdf.pageClientRect(1);
+      if (pageRect) {
+        // The layer is built on demand by the first lookup, so make one.
+        await pdf
+          .wordAt(pageRect.left + pageRect.width * 0.5, pageRect.top + pageRect.height * 0.5)
+          .catch(() => null);
+      }
+
+      const charBox = (node: Text, index: number): DOMRect | null => {
+        const range = document.createRange();
+        range.setStart(node, index);
+        range.setEnd(node, Math.min(index + 1, node.data.length));
+        return range.getClientRects()[0] ?? null;
+      };
+
+      type Found = { node: Text; start: number; length: number; before: string[]; after: string[] };
+      const found: Found[] = [];
+      for (const span of document.querySelectorAll<HTMLElement>(".pdf-text-layer span")) {
+        const node = [...span.childNodes].find(
+          (child): child is Text => child.nodeType === Node.TEXT_NODE && (child.textContent ?? "").trim() !== "",
+        );
+        if (!node) continue;
+        const tokens = [...node.data.matchAll(/[\p{L}\p{N}][\p{L}\p{N}''’\-.]*/gu)];
+        tokens.forEach((entry, position) => {
+          if (entry[0].toLowerCase() !== wanted) return;
+          const neighbour = (offset: number) => tokens[position + offset]?.[0] ?? null;
+          found.push({
+            node,
+            start: entry.index ?? 0,
+            length: entry[0].length,
+            before: [neighbour(-1), neighbour(-2)].filter((word): word is string => Boolean(word)),
+            after: [neighbour(1), neighbour(2)].filter((word): word is string => Boolean(word)),
+          });
+        });
+      }
+
+      // Click each one through the app's own handler and read back the source.
+      const doc = editor.view.state.doc;
+      const pane = ui.pdfContainer;
+      const results: unknown[] = [];
+      for (const occurrence of found) {
+        const point = (): { x: number; y: number } | null => {
+          const first = charBox(occurrence.node, occurrence.start);
+          const last = charBox(occurrence.node, occurrence.start + occurrence.length - 1);
+          if (!first || !last) return null;
+          return { x: (first.left + last.right) / 2, y: first.top + first.height / 2 };
+        };
+        const initial = point();
+        if (!initial) continue;
+        const paneRect = pane.getBoundingClientRect();
+        pane.scrollLeft += initial.x - (paneRect.left + paneRect.width / 2);
+        pane.scrollTop += initial.y - (paneRect.top + paneRect.height / 2);
+        await new Promise((resolve) => setTimeout(resolve, 180));
+        const at = point();
+        if (!at) continue;
+        const target = document.elementFromPoint(at.x, at.y);
+        const picked = await pdf.wordAt(at.x, at.y).catch(() => null);
+        target?.dispatchEvent(
+          new MouseEvent("dblclick", { clientX: at.x, clientY: at.y, bubbles: true, cancelable: true, detail: 2 }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        const selection = editor.view.state.selection.main;
+        results.push({
+          before: occurrence.before,
+          after: occurrence.after,
+          hit: picked?.hit
+            ? { word: picked.hit.word, before: picked.hit.before, after: picked.hit.after, ratio: Number(picked.hit.ratio.toFixed(3)) }
+            : null,
+          at: { x: Math.round(at.x), y: Math.round(at.y) },
+          selected: doc.sliceString(selection.from, selection.to),
+          // Bracketed, so the exact word that got selected is unambiguous.
+          source: (
+            doc.sliceString(Math.max(0, selection.from - 34), selection.from) +
+            "[[" +
+            doc.sliceString(selection.from, selection.to) +
+            "]]" +
+            doc.sliceString(selection.to, Math.min(doc.length, selection.to + 22))
+          ).replace(/\s+/g, " "),
+        });
+      }
+
+      await saveDocument(outPath, JSON.stringify({ word: wanted, results }, null, 2));
+      ui.engineStatus.textContent = `wordfind ${wanted}: ${results.length}`;
+    }
+  }
+
   // Word box against the canvas ink: `wordink:<page>:<fx>:<fy>:<file>`.
   const inkValue = flagValue("wordink");
   if (inkValue !== null) {
@@ -3517,6 +3613,7 @@ async function runDebugHarness(): Promise<void> {
       const docText = view.state.doc;
       Object.assign(report, {
         selected: docText.sliceString(selection.from, selection.to),
+        selectedContext: docText.sliceString(Math.max(0, selection.from - 30), Math.min(docText.length, selection.to + 20)),
         moved: selection.from !== selectionBefore.from || selection.to !== selectionBefore.to,
         status: ui.status?.textContent ?? null,
         flashVisible: document.querySelectorAll(".pdf-hit:not([hidden])").length,

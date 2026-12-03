@@ -214,6 +214,8 @@ export interface Editor {
     ratio?: number,
     context?: string[],
     range?: { fromLine: number; toLine: number },
+    /** Printed neighbours, split by side and nearest-first. */
+    sides?: { before: string[]; after: string[] },
   ) => { line: number; selected: boolean };
   /**
    * Select the maths expression nearest `line`: `$…$`, `$$…$$`, `\(…\)`,
@@ -513,7 +515,7 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
           : target.from;
       this.jumpToLine(line, offset);
     },
-    selectWordInLine(line, word, ratio, context, range) {
+    selectWordInLine(line, word, ratio, context, range, sides) {
       const doc = view.state.doc;
       const targetLine = clamp(line, 1, doc.lines);
       const needle = word.trim();
@@ -574,6 +576,24 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
 
       // Prefer the occurrence whose neighbours match the words printed around
       // it — the reliable tie-breaker for short, repeated words ("is", "the").
+      //
+      // The printed neighbours are compared *by side and by distance*, not as a
+      // bag of words in a window: a paragraph is often one long source line, so
+      // every neighbour of one `AI` sits within a few characters of the next
+      // one, and a window would score them all alike.
+      const norm = (w: string): string => w.trim().toLowerCase().replace(/[^\p{L}\p{N}''’\-.]/gu, "");
+      const sidesBefore = (sides?.before ?? []).map(norm).filter(Boolean);
+      const sidesAfter = (sides?.after ?? []).map(norm).filter(Boolean);
+      const useSides = sidesBefore.length > 0 || sidesAfter.length > 0;
+
+      // Token offsets, so "the word before this one" is a comparison of
+      // neighbouring tokens rather than of substrings.
+      const tokens: { text: string; start: number; end: number }[] = [];
+      for (const entry of text.matchAll(/[\p{L}\p{N}][\p{L}\p{N}''’\-.]*/gu)) {
+        const start = entry.index ?? 0;
+        tokens.push({ text: norm(entry[0]), start, end: start + entry[0].length });
+      }
+
       const contextWords = (context ?? [])
         .map((w) => w.trim().toLowerCase())
         .filter((w) => w.length >= 2 && /^[\p{L}\p{N}''’\-]+$/u.test(w));
@@ -581,14 +601,25 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       let bestScore = Number.NEGATIVE_INFINITY;
       let bestDelta = Number.POSITIVE_INFINITY;
       for (const at of starts) {
-        const windowStart = Math.max(0, at - 80);
-        const windowText = text.slice(windowStart, Math.min(text.length, at + needle.length + 80)).toLowerCase();
         let score = 0;
-        for (const word of contextWords) {
-          for (let hit = windowText.indexOf(word); hit !== -1; hit = windowText.indexOf(word, hit + 1)) {
-            if (!isWordChar(windowText[hit - 1]) && !isWordChar(windowText[hit + word.length])) {
-              score += 1;
-              break;
+        if (useSides) {
+          const previous = [...tokens].reverse().find((token) => token.end <= at);
+          const following = tokens.find((token) => token.start >= at + needle.length);
+          // An exact neighbour is worth more than a remembered one, and the
+          // word right after the hit is as telling as the one right before.
+          if (previous && sidesBefore[0] && previous.text === sidesBefore[0]) score += 6;
+          if (following && sidesAfter[0] && following.text === sidesAfter[0]) score += 6;
+          if (previous && sidesBefore[1] && previous.text === sidesBefore[1]) score += 2;
+          if (following && sidesAfter[1] && following.text === sidesAfter[1]) score += 2;
+        } else {
+          const windowStart = Math.max(0, at - 80);
+          const windowText = text.slice(windowStart, Math.min(text.length, at + needle.length + 80)).toLowerCase();
+          for (const word of contextWords) {
+            for (let hit = windowText.indexOf(word); hit !== -1; hit = windowText.indexOf(word, hit + 1)) {
+              if (!isWordChar(windowText[hit - 1]) && !isWordChar(windowText[hit + word.length])) {
+                score += 1;
+                break;
+              }
             }
           }
         }

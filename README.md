@@ -257,10 +257,18 @@ records — one per word and kern — so reverse search prefers, in order:
 layer gives the word itself and its printed neighbours, and the editor then has
 to find *that* occurrence. Two rules make it reliable: matches must be whole
 words (so `is` never matches inside `visual`), and when a word appears more than
-once on the line, the occurrence whose surrounding words match the printed
-neighbours wins, with position along the line breaking the remaining ties. If
+once on the line, the occurrence whose neighbours match the printed ones wins. If
 the word is not on the SyncTeX line at all — a title or caption is typeset on
 the `\maketitle`/`\caption` line — the nearest line containing it is used.
+
+Those neighbours are compared *by side and by distance*, not as a bag of words
+in a window: a paragraph is usually set as one long source line, so `out of 6 AI
+tools` shares its surroundings with every other `AI` in the paragraph, and the
+position ratio is measured on a printed line that has nothing to do with offsets
+in that source line. The word immediately before and after the hit are what
+actually differ — `6` before and nothing after, versus `generative` before and
+`tool` after — so an exact neighbour on each side outweighs a remembered one,
+and single characters count as neighbours for exactly that reason.
 
 The marker's box is measured in two steps. First the word is measured in an
 invisible DOM copy of the page's text: pdf.js builds one absolutely-positioned
@@ -426,6 +434,7 @@ bar, because a click overwrites the status bar.
 | `zoomprobe` | Zoom 100 %→150 % about a fixed point and report pivot drift and that the animation ran and settled |
 | `wordprobe:P:X:Y` | Double-click at a fraction of page `P`, report the word found and what got selected in the editor |
 | `wordscan:<word>` | Sweep the page for one word and report where the text layer finds it, with its printed neighbours |
+| `wordfind:<word>:<file>` | Double-click every printed occurrence of a word through the app's handler and write, for each, its printed neighbours and the source it actually selected (bracketed) — the check for repeated words in one paragraph |
 | `wordcase` | Matching checks for short words: `is` on its own line vs. `is` inside `visual` |
 | `wordflash:P:X:Y` | Hold the word marker on screen (re-flashed) so a screenshot can judge it |
 | `wordink:P:X:Y:<file>` | Double-click at a fraction of page `P`, then report the word, its box, the ink extent measured off the canvas, the difference between them (pt), which path answered, and whether the double-click actually selected that word in the editor |
