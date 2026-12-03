@@ -1,0 +1,801 @@
+/**
+ * CodeMirror 6 editor for `.tex` files.
+ *
+ * CodeMirror supplies the document model, gutters, line numbers, scrolling to a
+ * line and search, so this file is mostly configuration plus the few
+ * decorations this app needs (jump highlight, diagnostics, selection paint).
+ */
+import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
+import type { ViewUpdate } from "@codemirror/view";
+import katex from "katex";
+import {
+  Decoration,
+  type DecorationSet,
+  EditorView,
+  ViewPlugin,
+  dropCursor,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  highlightSpecialChars,
+  hoverTooltip,
+  activateHover,
+  keymap,
+  lineNumbers,
+} from "@codemirror/view";
+import {
+  defaultKeymap,
+  history,
+  historyKeymap,
+  indentLess,
+  indentMore,
+  indentWithTab,
+  redo,
+  selectAll as selectAllCommand,
+  undo,
+} from "@codemirror/commands";
+import {
+  HighlightStyle,
+  StreamLanguage,
+  bracketMatching,
+  syntaxHighlighting,
+} from "@codemirror/language";
+import { openSearchPanel, searchKeymap } from "@codemirror/search";
+import { stex } from "@codemirror/legacy-modes/mode/stex";
+import { setDiagnostics, type Action } from "@codemirror/lint";
+import { tags as t } from "@lezer/highlight";
+
+import type { Diagnostic } from "./api";
+
+/** Callbacks the shell wires to its own state. */
+export interface EditorHooks {
+  onChange: () => void;
+  onCursor: (line: number) => void;
+  onCompile: () => void;
+  onSave: () => void;
+  /** Called from the tooltip's "Add to dictionary" action. */
+  onAddWord: (word: string) => void;
+}
+
+/** Effect that paints one line with the "jump target" background. */
+const setLineHighlight = StateEffect.define<number | null>();
+
+/**
+ * Paints the current selection with a decoration instead of relying on the
+ * browser's own selection rendering (and instead of CodeMirror's
+ * `drawSelection`, whose layer never got a background under WebKitGTK here).
+ */
+const selectionDecorations = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+
+    constructor(view: EditorView) {
+      this.decorations = buildSelection(view);
+    }
+
+    update(update: ViewUpdate) {
+      if (update.selectionSet || update.docChanged || update.viewportChanged) {
+        this.decorations = buildSelection(update.view);
+      }
+    }
+  },
+  { decorations: (plugin) => plugin.decorations },
+);
+
+/**
+ * Paint the user's selection ourselves.
+ *
+ * CodeMirror's own selection layer renders nothing under WebKitGTK (and
+ * suppresses the native selection while doing it), so each range becomes a
+ * `cm-selectedText` mark with a background that matches the line box.
+ */
+function buildSelection(view: EditorView): DecorationSet {
+  const ranges = view.state.selection.ranges.filter((range) => !range.empty);
+  if (ranges.length === 0) return Decoration.none;
+  return Decoration.set(
+    ranges.map((range) => Decoration.mark({ class: "cm-selectedText" }).range(range.from, range.to)),
+    true,
+  );
+}
+
+const lineHighlightField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(decorations, tr) {
+    // Keep existing decorations in sync with edits, then apply a new target.
+    let next = decorations.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (!effect.is(setLineHighlight)) continue;
+      if (effect.value === null) {
+        next = Decoration.none;
+        continue;
+      }
+      const line = tr.state.doc.line(clamp(effect.value, 1, tr.state.doc.lines));
+      next = Decoration.set([
+        Decoration.line({ class: "HighlightedSourceLine" }).range(line.from),
+      ]);
+    }
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
+
+/** LaTeX token colours, chosen to stay readable on both backgrounds. */
+const latexHighlight = HighlightStyle.define([
+  { tag: t.keyword, color: "#a626a4" },
+  { tag: t.comment, color: "#8a8a94", fontStyle: "italic" },
+  { tag: t.string, color: "#1f7a4d" },
+  { tag: t.typeName, color: "#2f6fed" },
+  { tag: t.atom, color: "#b45309" },
+  { tag: t.number, color: "#b45309" },
+  { tag: t.meta, color: "#8a5a00" },
+]);
+
+const lightTheme = EditorView.theme(
+  {
+    "&": { backgroundColor: "var(--bg)", color: "var(--text)" },
+    ".cm-content": { caretColor: "var(--text)" },
+    ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--text)" },
+    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
+      backgroundColor: "var(--selection) !important",
+    },
+    ".cm-activeLine": { backgroundColor: "var(--panel-2)" },
+    ".cm-activeLineGutter": { backgroundColor: "var(--panel-2)" },
+    ".cm-gutters": {
+      backgroundColor: "var(--panel)",
+      color: "var(--muted)",
+      borderRight: "1px solid var(--border)",
+    },
+  },
+  { dark: false },
+);
+
+const darkTheme = EditorView.theme(
+  {
+    "&": { backgroundColor: "var(--bg)", color: "var(--text)" },
+    ".cm-content": { caretColor: "var(--text)" },
+    ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--text)" },
+    "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
+      backgroundColor: "var(--selection) !important",
+    },
+    ".cm-activeLine": { backgroundColor: "var(--panel-2)" },
+    ".cm-activeLineGutter": { backgroundColor: "var(--panel-2)" },
+    ".cm-gutters": {
+      backgroundColor: "var(--panel)",
+      color: "var(--muted)",
+      borderRight: "1px solid var(--border)",
+    },
+  },
+  { dark: true },
+);
+
+export interface Editor {
+  view: EditorView;
+  setText: (text: string) => void;
+  getText: () => string;
+  /** Move the caret to `line` (1-based), highlight it, and scroll to it. */
+  jumpToLine: (line: number, anchor?: number) => void;
+  /** Same, but `column` is 1-based within the line (SyncTeX reverse hits). */
+  jumpToLineColumn: (line: number, column?: number) => void;
+  /**
+   * Select `word` starting from `line` (1-based). `ratio` is where the word sat
+   * across its printed line, used to choose between repeated words.
+   *
+   * When the line itself does not contain the word — a title or caption is
+   * typeset on the line holding `\maketitle` or `\caption` — the nearest line
+   * that does contain it wins. Resolves with the line actually used.
+   */
+  selectWordInLine: (
+    line: number,
+    word: string,
+    ratio?: number,
+    context?: string[],
+    range?: { fromLine: number; toLine: number },
+  ) => { line: number; selected: boolean };
+  /**
+   * Select the maths expression nearest `line`: `$…$`, `$$…$$`, `\(…\)`,
+   * `\[…\]` or an `equation`/`align`/… environment. Resolves with the line the
+   * selection starts on.
+   */
+  selectMathSpan: (line: number) => { line: number; selected: boolean };
+  /**
+   * The innermost float-ish environment (figure, table, tabular, algorithm, …)
+   * containing `line`, if any. Used so a click on a picture or a table cell lands
+   * on the whole float instead of a stray word.
+   */
+  enclosingFloat: (line: number) => {
+    name: string;
+    from: number;
+    to: number;
+    fromLine: number;
+    toLine: number;
+  } | null;
+  /** Select a whole environment (by its start line). */
+  selectEnvironment: (line: number) => { line: number; selected: boolean; name: string | null };
+  /** Replace the squiggles shown in the editor and its gutter. */
+  showDiagnostics: (diagnostics: Diagnostic[]) => void;
+  /** Remove the yellow "jumped here" line, if any. */
+  clearHighlight: () => void;
+  setTheme: (mode: "light" | "dark") => void;
+  focus: () => void;
+  // --- editing primitives used by the menus ---
+  undo: () => void;
+  redo: () => void;
+  selectAll: () => void;
+  openSearch: () => void;
+  /** Text currently selected (empty string when there is no selection). */
+  selectionText: () => string;
+  /** Insert text at the caret, replacing the selection and selecting `select`. */
+  insert: (text: string, select?: string) => void;
+  /** Wrap the selection (or the caret) with `before` / `after`. */
+  wrap: (before: string, after: string, placeholder: string) => void;
+  /** Toggle a line prefix (used by list formatting). */
+  prefixLines: (prefix: string) => void;
+  indent: (direction: "in" | "out") => void;
+  /** KaTeX source of the math expression under the caret, if any. */
+  mathAtCursor: () => string | null;
+  /** Enable/disable the KaTeX tooltip shown when hovering math. */
+  setMathHover: (enabled: boolean) => void;
+  /** Open the math tooltip at `pos` (used by the headless check). */
+  showMathTooltipAt: (pos: number) => boolean;
+  /** Open every hover popover available at `pos` (lint in particular). */
+  showHoverAt: (pos: number) => void;
+}
+
+/** Environments whose content is drawn as a picture or a grid, not prose. */
+const FLOAT_ENVIRONMENTS = new Set([
+  "figure",
+  "figure*",
+  "subfigure",
+  "wrapfigure",
+  "table",
+  "table*",
+  "longtable",
+  "tabular",
+  "tabular*",
+  "tabularx",
+  "algorithm",
+  "algorithmic",
+  "lstlisting",
+  "minted",
+]);
+
+/** Keep a document offset inside `[min, max]`; both bounds are inclusive. */
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
+
+/**
+ * Finds the LaTeX math span containing `pos` on its line.
+ * Shared by the caret query and the hover tooltip so both agree on what counts
+ * as math (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`, and `equation` environments).
+ */
+function findMathAt(
+  state: EditorState,
+  pos: number,
+): { latex: string; from: number; to: number } | null {
+  const line = state.doc.lineAt(pos);
+  const column = pos - line.from;
+  const patterns: RegExp[] = [
+    /\$\$([^$]+)\$\$/g,
+    /\$([^$\n]+)\$/g,
+    /\\\((.+?)\\\)/g,
+    /\\\[(.+?)\\\]/g,
+    /\\begin\{equation\}([\s\S]*?)\\end\{equation\}/g,
+  ];
+  for (const pattern of patterns) {
+    for (const match of line.text.matchAll(pattern)) {
+      const start = match.index ?? 0;
+      const end = start + match[0].length;
+      if (column >= start && column <= end) {
+        return { latex: (match[1] ?? "").trim(), from: line.from + start, to: line.from + end };
+      }
+    }
+  }
+  return null;
+}
+
+/** The hover tooltip: a KaTeX rendering of whatever math the pointer is over. */
+const mathTooltip = hoverTooltip(
+  (view, pos) => {
+    const found = findMathAt(view.state, pos);
+    if (!found || !found.latex) return null;
+    return {
+      pos: found.from,
+      end: found.to,
+      above: true,
+      create() {
+        const dom = document.createElement("div");
+        dom.className = "math-tooltip";
+        try {
+          dom.innerHTML = katex.renderToString(found.latex, {
+            throwOnError: false,
+            displayMode: false,
+          });
+        } catch {
+          dom.textContent = found.latex;
+        }
+        return { dom };
+      },
+    };
+  },
+  { hoverTime: 220 },
+);
+
+/**
+ * Build the editor instance: extensions, keymap, hooks into the app, and the
+ * handle the rest of the UI drives.
+ */
+export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
+  const themeCompartment = new Compartment();
+  const mathHoverCompartment = new Compartment();
+  const mathHover = mathTooltip;
+
+  const updateListener = EditorView.updateListener.of((update) => {
+    if (update.docChanged) hooks.onChange();
+    if (update.docChanged || update.selectionSet) {
+      const head = update.state.selection.main.head;
+      hooks.onCursor(update.state.doc.lineAt(head).number);
+    }
+  });
+
+  // Toolbar-level shortcuts. Returning true consumes the key, so Ctrl+Enter
+  // never also inserts a newline.
+  const appKeymap = keymap.of([
+    {
+      key: "Mod-Enter",
+      preventDefault: true,
+      run: () => {
+        hooks.onCompile();
+        return true;
+      },
+    },
+    {
+      key: "Mod-s",
+      preventDefault: true,
+      run: () => {
+        hooks.onSave();
+        return true;
+      },
+    },
+  ]);
+
+  const state = EditorState.create({
+    doc: "",
+    extensions: [
+      lineNumbers(),
+      highlightActiveLineGutter(),
+      highlightSpecialChars(),
+      history(),
+      // Native browser selection on purpose: CodeMirror's own drawSelection
+      // layer paints nothing under WebKitGTK here (the layer element exists but
+      // never gets a background), and it suppresses the native selection, so
+      // dragging over text appeared to do nothing.
+      dropCursor(),
+      highlightActiveLine(),
+      bracketMatching(),
+      EditorState.allowMultipleSelections.of(true),
+      StreamLanguage.define(stex),
+      syntaxHighlighting(latexHighlight),
+      lineHighlightField,
+      selectionDecorations,
+      keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
+      appKeymap,
+      themeCompartment.of(lightTheme),
+      // Disabled until main.ts applies the user's "Equation preview" setting.
+      mathHoverCompartment.of([]),
+      updateListener,
+      EditorView.lineWrapping,
+    ],
+  });
+
+  const view = new EditorView({ state, parent });
+
+  // Tracked explicitly: the field always returns a DecorationSet (possibly
+  // empty), so dispatching on every mousedown would disturb the drag gesture.
+  let highlightActive = false;
+
+  /** Drop the yellow "jumped here" line; called on any real edit or click. */
+  const clearHighlight = () => {
+    if (!highlightActive) return;
+    highlightActive = false;
+    view.dispatch({ effects: setLineHighlight.of(null) });
+  };
+
+  // The highlight is a navigation aid, not a persistent mark: the moment the
+  // user clicks into the text it should look normal again.
+  view.dom.addEventListener("mousedown", clearHighlight);
+
+  return {
+    view,
+    setText(text: string) {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: text },
+        effects: setLineHighlight.of(null),
+      });
+    },
+    getText: () => view.state.doc.toString(),
+    jumpToLine(line: number, anchor?: number) {
+      const doc = view.state.doc;
+      const target = doc.line(clamp(line, 1, doc.lines));
+      const pos = anchor !== undefined && anchor >= target.from && anchor <= target.to
+        ? anchor
+        : target.from;
+      highlightActive = true;
+      view.dispatch({
+        selection: { anchor: pos },
+        effects: [
+          setLineHighlight.of(target.number),
+          EditorView.scrollIntoView(target.from, { y: "start", yMargin: 12 }),
+        ],
+      });
+      view.focus();
+    },
+    jumpToLineColumn(line, column) {
+      const doc = view.state.doc;
+      const target = doc.line(clamp(line, 1, doc.lines));
+      const offset =
+        column !== undefined && column > 0
+          ? target.from + Math.min(column - 1, target.length)
+          : target.from;
+      this.jumpToLine(line, offset);
+    },
+    selectWordInLine(line, word, ratio, context, range) {
+      const doc = view.state.doc;
+      const targetLine = clamp(line, 1, doc.lines);
+      const needle = word.trim();
+      if (needle.length < 2) {
+        this.jumpToLine(targetLine);
+        return { line: targetLine, selected: false };
+      }
+
+      const isWordChar = (ch: string | undefined): boolean =>
+        ch !== undefined && /[\p{L}\p{N}]/u.test(ch);
+
+      /**
+       * Whole-word occurrences in a line.
+       *
+       * Plain `indexOf` is not enough: searching for "is" found it inside
+       * "visual" and sent the caret to the wrong place, so a match only counts
+       * when neither neighbour is a letter or digit.
+       */
+      const occurrencesIn = (text: string): number[] => {
+        const haystack = text.toLowerCase();
+        const wanted = needle.toLowerCase();
+        const found: number[] = [];
+        for (let at = haystack.indexOf(wanted); at !== -1; at = haystack.indexOf(wanted, at + 1)) {
+          if (isWordChar(haystack[at - 1]) || isWordChar(haystack[at + wanted.length])) continue;
+          found.push(at);
+          if (found.length > 50) break;
+        }
+        return found;
+      };
+
+      let chosenLine = targetLine;
+      let starts = occurrencesIn(doc.line(targetLine).text);
+      if (!starts.length) {
+        // \maketitle and \caption typeset text written on another line, so take
+        // the nearest line that actually mentions the word.
+        let bestDistance = Number.POSITIVE_INFINITY;
+        const first = range ? Math.max(1, range.fromLine) : 1;
+        const last = range ? Math.min(doc.lines, range.toLine) : doc.lines;
+        for (let n = first; n <= last; n += 1) {
+          const text = doc.line(n).text;
+          if (text.length < needle.length) continue;
+          if (!occurrencesIn(text).length) continue;
+          const distance = Math.abs(n - targetLine);
+          if (distance < bestDistance) {
+            bestDistance = distance;
+            chosenLine = n;
+          }
+        }
+        if (bestDistance === Number.POSITIVE_INFINITY) {
+          this.jumpToLine(targetLine);
+          return { line: targetLine, selected: false };
+        }
+        starts = occurrencesIn(doc.line(chosenLine).text);
+      }
+
+      const target = doc.line(chosenLine);
+      const text = target.text;
+
+      // Prefer the occurrence whose neighbours match the words printed around
+      // it — the reliable tie-breaker for short, repeated words ("is", "the").
+      const contextWords = (context ?? [])
+        .map((w) => w.trim().toLowerCase())
+        .filter((w) => w.length >= 2 && /^[\p{L}\p{N}''’\-]+$/u.test(w));
+      let chosen = starts[0];
+      let bestScore = Number.NEGATIVE_INFINITY;
+      let bestDelta = Number.POSITIVE_INFINITY;
+      for (const at of starts) {
+        const windowStart = Math.max(0, at - 80);
+        const windowText = text.slice(windowStart, Math.min(text.length, at + needle.length + 80)).toLowerCase();
+        let score = 0;
+        for (const word of contextWords) {
+          for (let hit = windowText.indexOf(word); hit !== -1; hit = windowText.indexOf(word, hit + 1)) {
+            if (!isWordChar(windowText[hit - 1]) && !isWordChar(windowText[hit + word.length])) {
+              score += 1;
+              break;
+            }
+          }
+        }
+        const delta = ratio === undefined ? 0 : Math.abs(at / Math.max(1, target.length) - ratio);
+        if (score > bestScore || (score === bestScore && delta < bestDelta)) {
+          bestScore = score;
+          bestDelta = delta;
+          chosen = at;
+        }
+      }
+
+      const from = target.from + chosen;
+      const to = from + needle.length;
+      highlightActive = true;
+      view.dispatch({
+        selection: { anchor: from, head: to },
+        effects: [
+          setLineHighlight.of(target.number),
+          EditorView.scrollIntoView(from, { y: "center", yMargin: 60 }),
+        ],
+      });
+      view.focus();
+      return { line: target.number, selected: true };
+    },
+    selectMathSpan(line) {
+      const doc = view.state.doc;
+      const text = doc.toString();
+
+      // One pass over the document; maths delimiters do not nest, so a global
+      // alternation is enough and stays readable.
+      const pattern =
+        /\$\$[\s\S]*?\$\$|\$[^$\n]*\$|\\\[[\s\S]*?\\\]|\\\([\s\S]*?\\\)|\\begin\{(?:equation|align|gather|multline|eqnarray|displaymath)\*?\}[\s\S]*?\\end\{(?:equation|align|gather|multline|eqnarray|displaymath)\*?\}/g;
+
+      const spans: { from: number; to: number; startLine: number; endLine: number }[] = [];
+      for (const match of text.matchAll(pattern)) {
+        if (match.index === undefined) continue;
+        const from = match.index;
+        const to = from + match[0].length;
+        spans.push({
+          from,
+          to,
+          startLine: doc.lineAt(from).number,
+          endLine: doc.lineAt(Math.min(to, doc.length)).number,
+        });
+        if (spans.length >= 500) break;
+      }
+
+      const target = clamp(line, 1, doc.lines);
+      if (!spans.length) {
+        this.jumpToLine(target);
+        return { line: target, selected: false };
+      }
+
+      // Closest span wins: inside it (distance 0), otherwise the nearest one
+      // above or below, which is what a formula typeset on its own line wants.
+      let best = spans[0];
+      let bestScore = Number.POSITIVE_INFINITY;
+      for (const span of spans) {
+        const distance =
+          target < span.startLine
+            ? span.startLine - target
+            : target > span.endLine
+              ? target - span.endLine
+              : 0;
+        const score = distance * 1000 + Math.abs(span.startLine - target);
+        if (score < bestScore) {
+          bestScore = score;
+          best = span;
+        }
+      }
+
+      highlightActive = true;
+      view.dispatch({
+        selection: { anchor: best.from, head: best.to },
+        effects: [
+          setLineHighlight.of(best.startLine),
+          EditorView.scrollIntoView(best.from, { y: "center", yMargin: 60 }),
+        ],
+      });
+      view.focus();
+      return { line: best.startLine, selected: true };
+    },
+    enclosingFloat(line) {
+      const doc = view.state.doc;
+      const target = clamp(line, 1, doc.lines);
+      // LaTeX environments do nest, so a stack keeps the innermost one.
+      const stack: { name: string; from: number; fromLine: number }[] = [];
+      let found: { name: string; from: number; to: number; fromLine: number; toLine: number } | null =
+        null;
+
+      for (let n = 1; n <= doc.lines; n += 1) {
+        const text = doc.line(n).text;
+        for (const match of text.matchAll(/\\(begin|end)\{([A-Za-z*]+)\}/g)) {
+          const [, kind, name] = match;
+          if (kind === "begin") {
+            stack.push({ name, from: doc.line(n).from + (match.index ?? 0), fromLine: n });
+            continue;
+          }
+          // Pop to the matching opener, tolerating unbalanced files.
+          let index = stack.length - 1;
+          while (index >= 0 && stack[index].name !== name) index -= 1;
+          if (index < 0) continue;
+          const open = stack[index];
+          stack.length = index;
+          if (target >= open.fromLine && target <= n && FLOAT_ENVIRONMENTS.has(open.name)) {
+            const to = doc.line(n).from + (match.index ?? 0) + match[0].length;
+            // Innermost wins: later matches start closer to the target.
+            if (!found || open.fromLine >= found.fromLine) {
+              found = { name: open.name, from: open.from, to, fromLine: open.fromLine, toLine: n };
+            }
+          }
+        }
+      }
+      return found;
+    },
+    selectEnvironment(line) {
+      const env = this.enclosingFloat(line);
+      if (!env) {
+        this.jumpToLine(line);
+        return { line, selected: false, name: null };
+      }
+      highlightActive = true;
+      view.dispatch({
+        selection: { anchor: env.from, head: env.to },
+        effects: [
+          setLineHighlight.of(env.fromLine),
+          EditorView.scrollIntoView(env.from, { y: "center", yMargin: 60 }),
+        ],
+      });
+      view.focus();
+      return { line: env.fromLine, selected: true, name: env.name };
+    },
+    showDiagnostics(diagnostics: Diagnostic[]) {
+      const doc = view.state.doc;
+      view.dispatch(
+        setDiagnostics(
+          view.state,
+          diagnostics.map((d) => {
+            const from = clamp(d.start, 0, doc.length);
+            const to = clamp(d.end, from, doc.length);
+            const isSpelling = d.kind.toLowerCase() === "spelling";
+
+            const actions: Action[] = d.suggestions.map((s) => ({
+              name: s.title,
+              apply: (target: EditorView, replaceFrom: number, replaceTo: number) => {
+                target.dispatch({
+                  changes: { from: replaceFrom, to: replaceTo, insert: s.replacement },
+                });
+              },
+            }));
+
+            // Spelling hits can be silenced for good, straight from the popover.
+            if (isSpelling) {
+              actions.push({
+                name: "Add to dictionary",
+                // Distinct styling: see `.cm-diagnosticAction-dict`.
+                markClass: "cm-diagnosticAction-dict",
+                apply: (target: EditorView, wordFrom: number, wordTo: number) => {
+                  hooks.onAddWord(target.state.sliceDoc(wordFrom, wordTo));
+                },
+              });
+            }
+
+            return {
+              from,
+              to,
+              // Spelling gets the red "error" underline; grammar rules keep the
+              // softer warning treatment.
+              severity: isSpelling ? "error" : "warning",
+              message: d.message,
+              actions,
+            };
+          }),
+        ),
+      );
+    },
+    setTheme(mode) {
+      view.dispatch({
+        effects: themeCompartment.reconfigure(mode === "dark" ? darkTheme : lightTheme),
+      });
+    },
+    clearHighlight,
+    focus: () => view.focus(),
+
+    undo: () => {
+      undo(view);
+      view.focus();
+    },
+    redo: () => {
+      redo(view);
+      view.focus();
+    },
+    selectAll: () => {
+      selectAllCommand(view);
+      view.focus();
+    },
+    openSearch: () => {
+      openSearchPanel(view);
+    },
+    selectionText: () => {
+      const { from, to } = view.state.selection.main;
+      return view.state.sliceDoc(from, to);
+    },
+    insert: (text: string, select?: string) => {
+      const { from, to } = view.state.selection.main;
+      view.dispatch({
+        changes: { from, to, insert: text },
+        selection: { anchor: from + text.length },
+      });
+      if (select) {
+        const index = text.indexOf(select);
+        if (index >= 0) {
+          view.dispatch({
+            selection: { anchor: from + index, head: from + index + select.length },
+          });
+        }
+      }
+      view.focus();
+    },
+    wrap: (before: string, after: string, placeholder: string) => {
+      const { from, to } = view.state.selection.main;
+      const selected = view.state.sliceDoc(from, to);
+      const inner = selected.length > 0 ? selected : placeholder;
+      view.dispatch({
+        changes: { from, to, insert: `${before}${inner}${after}` },
+        selection: { anchor: from + before.length, head: from + before.length + inner.length },
+      });
+      view.focus();
+    },
+    prefixLines: (prefix: string) => {
+      const { from, to } = view.state.selection.main;
+      const startLine = view.state.doc.lineAt(from).number;
+      const endLine = view.state.doc.lineAt(to).number;
+      const changes: { from: number; to: number; insert: string }[] = [];
+      let allPrefixed = true;
+
+      for (let n = startLine; n <= endLine; n++) {
+        const line = view.state.doc.line(n);
+        if (line.text.startsWith(prefix)) {
+          changes.push({ from: line.from, to: line.from + prefix.length, insert: "" });
+        } else {
+          allPrefixed = false;
+          changes.push({ from: line.from, to: line.from, insert: prefix });
+        }
+      }
+
+      // Mixed selection: make every line match the first line's new state.
+      if (allPrefixed) {
+        changes.length = 0;
+        for (let n = startLine; n <= endLine; n++) {
+          const line = view.state.doc.line(n);
+          changes.push({ from: line.from, to: line.from + prefix.length, insert: "" });
+        }
+      }
+
+      view.dispatch({ changes });
+      view.focus();
+    },
+    indent: (direction) => {
+      if (direction === "in") indentMore(view);
+      else indentLess(view);
+      view.focus();
+    },
+    mathAtCursor: () => {
+      const pos = view.state.selection.main.head;
+      return findMathAt(view.state, pos)?.latex ?? null;
+    },
+    setMathHover: (enabled) => {
+      view.dispatch({
+        effects: mathHoverCompartment.reconfigure(enabled ? mathHover : []),
+      });
+    },
+    showMathTooltipAt: (pos) => {
+      const found = findMathAt(view.state, pos);
+      if (!found) return false;
+      // CodeMirror's own entry point: same code path the mouse hover uses.
+      activateHover(view, found.from + 1, 1, { tooltip: mathHover });
+      return true;
+    },
+    showHoverAt: (pos) => {
+      // No `tooltip` filter: activates the linter's hover provider too.
+      activateHover(view, pos, 1);
+    },
+  };
+}

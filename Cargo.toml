@@ -1,0 +1,22 @@
+[workspace]
+# The whole UI lives in `tauri/` (a separate crate with its own target dir, as
+# Tauri requires); this workspace only builds the shared core that it links.
+members = ["crates/core"]
+exclude = ["tauri/src-tauri"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# Dependencies (Harper) stay optimised even in debug builds; without this the
+# grammar checker takes ~17 s instead of ~0.3 s on the first run.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

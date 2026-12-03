@@ -1,0 +1,498 @@
+//! LaTeX-aware grammar and spelling diagnostics.
+//!
+//! Harper (`harper-core`) is a plain-English linter: it has no idea that
+//! `\cite{knuth1984}` is not a word. The strategy here is a *masking*
+//! preprocessor that blanks out every span of LaTeX that is not prose while
+//! **preserving character offsets one-for-one** (masked characters become
+//! spaces, newlines stay newlines). Harper therefore reports spans that are
+//! already valid indices into the original buffer.
+//!
+//! Two extra corrections are applied afterwards:
+//!   1. Diagnostics that touch a masked region are dropped (masking creates
+//!      runs of spaces that Harper would otherwise complain about).
+//!   2. Harper spans are char (Unicode scalar) indices, while CodeMirror uses
+//!      UTF-16 code units, so every span is converted before it leaves Rust.
+//!
+//! Everything here is pure `std` + `harper-core`, so it behaves identically on
+//! Linux, macOS and Windows.
+
+use harper_core::linting::{LintGroup, Linter};
+use harper_core::spell::FstDictionary;
+use harper_core::{Dialect, Document};
+use serde::Serialize;
+use std::sync::{Mutex, OnceLock};
+
+/// A single replacement the UI can offer as a one-click fix.
+#[derive(Serialize, Clone, Debug)]
+pub struct QuickFix {
+    /// Text shown in the suggestion popover.
+    pub title: String,
+    /// Replacement text for the diagnostic span (may be empty = delete).
+    pub replacement: String,
+}
+
+/// One diagnostic, already converted to CodeMirror (UTF-16) offsets.
+#[derive(Serialize, Clone, Debug)]
+pub struct Diagnostic {
+    pub start: usize,
+    pub end: usize,
+    /// 1-based line of `start`, so a plain-text UI can jump there directly.
+    pub line: usize,
+    /// 0-based character column of `start` within that line.
+    pub column_start: usize,
+    /// 0-based character column where the diagnostic ends (same line).
+    pub column_end: usize,
+    pub message: String,
+    /// Harper's rule category, useful for styling (spelling vs. grammar).
+    pub kind: String,
+    pub suggestions: Vec<QuickFix>,
+}
+
+/// Commands whose `{...}` / `[...]` argument is a key, path or option rather
+/// than prose, and therefore must never reach the grammar checker.
+const MASKED_ARG_COMMANDS: &[&str] = &[
+    "cite",
+    "citep",
+    "citet",
+    "citeauthor",
+    "citeyear",
+    "nocite",
+    "ref",
+    "eqref",
+    "pageref",
+    "autoref",
+    "cref",
+    "Cref",
+    "label",
+    "url",
+    "href",
+    "input",
+    "include",
+    "includeonly",
+    "includegraphics",
+    "bibliography",
+    "bibliographystyle",
+    "usepackage",
+    "documentclass",
+    "newcommand",
+    "renewcommand",
+    "providecommand",
+    "def",
+    "let",
+    "setlength",
+    "addtolength",
+    "setcounter",
+    "addtocounter",
+    "graphicspath",
+    "hypersetup",
+    "geometry",
+    "linespread",
+];
+
+/// Environments whose body is not prose (math, code, comments).
+fn is_opaque_environment(name: &str) -> bool {
+    matches!(
+        name,
+        "equation"
+            | "equation*"
+            | "align"
+            | "align*"
+            | "alignat"
+            | "alignat*"
+            | "gather"
+            | "gather*"
+            | "multline"
+            | "multline*"
+            | "eqnarray"
+            | "eqnarray*"
+            | "displaymath"
+            | "math"
+            | "split"
+            | "cases"
+            | "matrix"
+            | "verbatim"
+            | "verbatim*"
+            | "lstlisting"
+            | "minted"
+            | "comment"
+            | "tikzpicture"
+            | "pgfpicture"
+            | "thebibliography"
+    )
+}
+
+/// Blank out LaTeX syntax while keeping the string length (in chars) intact.
+///
+/// Returns the masked copy plus a per-character flag vector: `masked[i] == true`
+/// means character `i` was replaced, which lets us discard diagnostics that
+/// land inside masked regions.
+pub fn mask_latex(src: &str) -> (String, Vec<bool>) {
+    let chars: Vec<char> = src.chars().collect();
+    let n = chars.len();
+    let mut out = chars.clone();
+    let mut masked = vec![false; n];
+
+    let blank = |out: &mut Vec<char>, masked: &mut Vec<bool>, a: usize, b: usize| {
+        for i in a..b.min(n) {
+            if out[i] != '\n' {
+                out[i] = ' ';
+                masked[i] = true;
+            }
+        }
+    };
+
+    let mut i = 0usize;
+    while i < n {
+        match chars[i] {
+            // `%` comment: blank to end of line (unless escaped as `\%`).
+            '%' if i == 0 || chars[i - 1] != '\\' => {
+                let mut j = i;
+                while j < n && chars[j] != '\n' {
+                    j += 1;
+                }
+                blank(&mut out, &mut masked, i, j);
+                i = j;
+            }
+
+            // Inline math `$...$`, display math `$$...$$`.
+            '$' => {
+                let display = i + 1 < n && chars[i + 1] == '$';
+                let mut j = i + if display { 2 } else { 1 };
+                while j < n {
+                    if chars[j] == '\\' {
+                        j += 2; // skip escaped character, e.g. `\$`
+                        continue;
+                    }
+                    if chars[j] == '$' {
+                        if display {
+                            if j + 1 < n && chars[j + 1] == '$' {
+                                j += 2;
+                                break;
+                            }
+                        } else {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                blank(&mut out, &mut masked, i, j);
+                i = j;
+            }
+
+            // Control sequences: `\command`, `\\`, `\%`…
+            '\\' => {
+                let start = i;
+                i += 1;
+
+                // Display/inline math delimiters: `\[ ... \]` and `\( ... \)`.
+                // Their bodies are not prose, so mask the whole range.
+                if i < n && (chars[i] == '[' || chars[i] == '(') {
+                    let closing = if chars[i] == '[' { "\\]" } else { "\\)" };
+                    let rest: String = chars[i + 1..].iter().collect();
+                    let end_char = rest
+                        .find(closing)
+                        .map(|pos| i + 1 + rest[..pos].chars().count() + closing.chars().count())
+                        .unwrap_or(n);
+                    blank(&mut out, &mut masked, start, end_char);
+                    i = end_char;
+                    continue;
+                }
+
+                if i < n && !chars[i].is_alphabetic() {
+                    // Control symbol such as `\\`, `\%`, `\,`.
+                    i += 1;
+                    blank(&mut out, &mut masked, start, i);
+                    continue;
+                }
+                while i < n && chars[i].is_alphabetic() {
+                    i += 1;
+                }
+                let name: String = chars[start + 1..i].iter().collect();
+                blank(&mut out, &mut masked, start, i);
+
+                // `\begin{env}` / `\end{env}`: blank the command name and the
+                // environment name, and blank the whole body for opaque envs.
+                if name == "begin" || name == "end" {
+                    let mut k = i;
+                    while k < n && chars[k].is_whitespace() {
+                        k += 1;
+                    }
+                    if k < n && chars[k] == '{' {
+                        let mut close = k;
+                        while close < n && chars[close] != '}' {
+                            close += 1;
+                        }
+                        let env: String = chars[k + 1..close.min(n)].iter().collect();
+                        blank(&mut out, &mut masked, k, (close + 1).min(n));
+                        i = (close + 1).min(n);
+
+                        if name == "begin" && is_opaque_environment(env.trim()) {
+                            // Find the matching `\end{env}` and blank everything
+                            // up to and including it.
+                            let needle = format!("\\end{{{}}}", env.trim());
+                            let rest: String = chars[i..].iter().collect();
+                            if let Some(pos) = rest.find(&needle) {
+                                let end_char =
+                                    i + rest[..pos].chars().count() + needle.chars().count();
+                                blank(&mut out, &mut masked, i, end_char);
+                                i = end_char;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Commands with non-prose arguments: blank the argument group.
+                if MASKED_ARG_COMMANDS.contains(&name.as_str()) {
+                    let mut k = i;
+                    while k < n && chars[k] == ' ' {
+                        k += 1;
+                    }
+                    while k < n && (chars[k] == '{' || chars[k] == '[') {
+                        let opener = chars[k];
+                        let close = if opener == '{' { '}' } else { ']' };
+                        let mut depth = 0i32;
+                        let arg_start = k;
+                        while k < n {
+                            if chars[k] == opener {
+                                depth += 1;
+                            } else if chars[k] == close {
+                                depth -= 1;
+                                if depth == 0 {
+                                    k += 1;
+                                    break;
+                                }
+                            }
+                            k += 1;
+                        }
+                        blank(&mut out, &mut masked, arg_start, k);
+                    }
+                    i = k.max(i);
+                }
+            }
+
+            // `--` and `---` are LaTeX's en and em dashes, not typos.
+            '-' if i + 1 < n && chars[i + 1] == '-' => {
+                let start = i;
+                while i < n && chars[i] == '-' {
+                    i += 1;
+                }
+                blank(&mut out, &mut masked, start, i);
+            }
+
+            _ => i += 1,
+        }
+    }
+
+    (out.into_iter().collect(), masked)
+}
+
+/// Convert a char index into a UTF-16 code-unit index (CodeMirror's unit).
+fn char_to_utf16(src: &str, char_idx: usize) -> usize {
+    src.chars().take(char_idx).map(char::len_utf16).sum()
+}
+
+/// Process-wide linter instance. Building the curated dictionary is the
+/// expensive part, so it is created once and reused behind a mutex.
+fn linter() -> &'static Mutex<LintGroup> {
+    static LINTER: OnceLock<Mutex<LintGroup>> = OnceLock::new();
+    LINTER.get_or_init(|| {
+        Mutex::new(LintGroup::new_curated(
+            FstDictionary::curated(),
+            Dialect::American,
+        ))
+    })
+}
+
+/// Lint LaTeX source and return diagnostics with CodeMirror offsets.
+pub fn lint_latex(src: &str) -> Vec<Diagnostic> {
+    lint_latex_with_words(src, &[])
+}
+
+/// Words the user has added to their personal dictionary are accepted as
+/// spelled correctly. Lower-cased; compared against the flagged span so a word
+/// keeps any capitalisation it has in the document.
+fn is_personal_word(src: &str, start: usize, end: usize, personal: &[String]) -> bool {
+    if personal.is_empty() {
+        return false;
+    }
+    let raw: String = src
+        .chars()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect();
+    // Spans can include surrounding punctuation (e.g. `Suam,`).
+    let trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-');
+    let word = trimmed.to_lowercase();
+    !word.is_empty() && personal.contains(&word)
+}
+
+/// Lint LaTeX source, treating `personal` (lower-case) as valid spellings.
+pub fn lint_latex_with_words(src: &str, personal: &[String]) -> Vec<Diagnostic> {
+    let (masked_text, masked) = mask_latex(src);
+
+    // Fast path: nothing left to check (e.g. an empty file).
+    if masked_text.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let document = Document::new_plain_english_curated(&masked_text);
+    let lints = match linter().lock() {
+        Ok(mut guard) => guard.lint(&document),
+        Err(_) => return Vec::new(), // mutex poisoned: fail quietly
+    };
+
+    let mut out: Vec<Diagnostic> = Vec::new();
+    for lint in lints {
+        let (s, e) = (lint.span.start, lint.span.end);
+
+        // Drop anything that touches a masked region: those spans come from
+        // our own blanking (long runs of spaces) rather than the user's prose.
+        if (s..e).any(|idx| masked.get(idx).copied().unwrap_or(true)) {
+            continue;
+        }
+
+        // Indentation and alignment spaces are LaTeX layout, not prose. Harper
+        // reports them as "multiple spaces"; a span that is nothing but
+        // whitespace is never a writing problem worth a squiggle.
+        let original: Vec<char> = src.chars().skip(s).take(e.saturating_sub(s)).collect();
+        if original.iter().all(|c| c.is_whitespace()) {
+            continue;
+        }
+
+        let kind = format!("{:?}", lint.lint_kind);
+        // A personal word is correct by definition; never report it as a typo.
+        if kind.eq_ignore_ascii_case("spelling") && is_personal_word(src, s, e, personal) {
+            continue;
+        }
+
+        // Harper reports the same typo through several rules; keep the first.
+        if out
+            .iter()
+            .any(|d| d.start == char_to_utf16(src, s) && d.end == char_to_utf16(src, e))
+        {
+            continue;
+        }
+
+        let suggestions = lint
+            .suggestions
+            .iter()
+            .filter_map(|sug| match sug {
+                harper_core::linting::Suggestion::ReplaceWith(chars) => Some(QuickFix {
+                    title: format!("Replace with “{}”", chars.iter().collect::<String>()),
+                    replacement: chars.iter().collect(),
+                }),
+                harper_core::linting::Suggestion::Remove => Some(QuickFix {
+                    title: "Remove".to_string(),
+                    replacement: String::new(),
+                }),
+                _ => None,
+            })
+            .collect();
+
+        let chars: Vec<char> = src.chars().collect();
+        let line_start = chars[..s]
+            .iter()
+            .rposition(|c| *c == '\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let line_end = chars[s..]
+            .iter()
+            .position(|c| *c == '\n')
+            .map(|i| s + i)
+            .unwrap_or(chars.len());
+
+        out.push(Diagnostic {
+            start: char_to_utf16(src, s),
+            end: char_to_utf16(src, e),
+            line: chars[..s].iter().filter(|c| **c == '\n').count() + 1,
+            column_start: s - line_start,
+            column_end: e.min(line_end) - line_start,
+            message: lint.message.to_string(),
+            kind,
+            suggestions,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masking_preserves_length() {
+        let src = "Text $x^2$ and \\cite{key} here.\n% comment\n";
+        let (masked, _) = mask_latex(src);
+        assert_eq!(masked.chars().count(), src.chars().count());
+    }
+
+    #[test]
+    fn finds_a_real_typo() {
+        let src = "This is teh document.";
+        let diags = lint_latex(src);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message.to_lowercase().contains("teh")),
+            "expected a diagnostic for `teh`, got: {:?}",
+            diags.iter().map(|d| &d.message).collect::<Vec<_>>()
+        );
+        // Span must point at "teh" in the original buffer.
+        let d = diags
+            .iter()
+            .find(|d| d.message.to_lowercase().contains("teh"))
+            .unwrap();
+        assert_eq!(&src[d.start..d.end], "teh");
+    }
+
+    #[test]
+    fn personal_words_are_not_reported() {
+        let src = "This is teh document about Suam.";
+        // Without a personal dictionary, both misspellings are flagged.
+        assert!(lint_latex(src).len() >= 2);
+
+        let personal = vec!["suam".to_string()];
+        let diags = lint_latex_with_words(src, &personal);
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.kind.eq_ignore_ascii_case("spelling") && &src[d.start..d.end] == "Suam"),
+            "`Suam` should be accepted once it is in the personal dictionary"
+        );
+        // The real typo is still reported.
+        assert!(diags
+            .iter()
+            .any(|d| d.message.to_lowercase().contains("teh")));
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::lint_latex;
+
+    /// Table rows are LaTeX syntax: indentation and `&`/`\\` must not be
+    /// reported as writing problems.
+    #[test]
+    fn table_markup_is_not_linted() {
+        let src = "\\begin{table}[h]\n  \\centering\n  \\begin{tabular}{ll}\n    A & B \\\\\n    \\hline\n    1 & 2 \\\\\n  \\end{tabular}\n  \\caption{Caption}\n\\end{table}\n";
+        let diags = lint_latex(src);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    }
+
+    /// Plain prose still has to be checked.
+    #[test]
+    fn prose_is_still_linted() {
+        let diags = lint_latex("We recieve teh message.\n");
+        assert!(!diags.is_empty(), "prose diagnostics disappeared");
+    }
+
+    /// `--` and `---` are LaTeX's en and em dashes, so Harper's hyphen rules
+    /// must not fire on them.
+    #[test]
+    fn latex_dashes_are_not_hyphen_typos() {
+        let diags = lint_latex("Pages 10--20 and a break---right here.\n");
+        assert!(diags.is_empty(), "dash markup was linted: {diags:?}");
+    }
+}

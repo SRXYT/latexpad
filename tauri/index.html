@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>latexpad</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+
+  <body>
+    <div id="app">
+      <!-- Custom title bar: draggable, window controls on the right, title centred -->
+      <header id="titlebar" class="titlebar" data-tauri-drag-region>
+        <span id="titlebar-title" class="titlebar-title" data-tauri-drag-region>latexpad</span>
+        <div class="window-controls">
+          <button id="win-min" class="window-btn" title="Minimise" aria-label="Minimise">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8" /></svg>
+          </button>
+          <button id="win-max" class="window-btn" title="Maximise" aria-label="Maximise">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.5" y="2.5" width="7" height="7" rx="1" /></svg>
+          </button>
+          <button id="win-close" class="window-btn close" title="Close" aria-label="Close">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" /></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Resize edges: the window has no native frame, so these stand in for it -->
+      <div class="resize-handle n" data-resize="North"></div>
+      <div class="resize-handle s" data-resize="South"></div>
+      <div class="resize-handle e" data-resize="East"></div>
+      <div class="resize-handle w" data-resize="West"></div>
+      <div class="resize-handle ne" data-resize="NorthEast"></div>
+      <div class="resize-handle nw" data-resize="NorthWest"></div>
+      <div class="resize-handle se" data-resize="SouthEast"></div>
+      <div class="resize-handle sw" data-resize="SouthWest"></div>
+
+      <!-- Toolbar: sidebar toggle, menus, actions -->
+      <header class="topbar">
+        <button id="sidebar-toggle" class="btn icon" title="Toggle the file sidebar (Ctrl+B)">
+          <span class="icon-bars"></span>
+        </button>
+
+        <nav id="menubar" class="menubar" aria-label="Main menu"></nav>
+
+        <span class="spacer"></span>
+
+        <button id="theme-btn" class="btn ghost" title="Toggle light/dark">Light</button>
+        <button id="compile-btn" class="btn primary" title="Compile (Ctrl+Enter)">Compile</button>
+      </header>
+
+      <div class="body">
+        <!-- Collapsible project tree -->
+        <aside id="sidebar" class="sidebar">
+          <div class="sidebar-head">
+            <span id="sidebar-title" class="sidebar-title">Files</span>
+            <button id="sidebar-refresh" class="btn icon small" title="Refresh">⟳</button>
+          </div>
+          <div id="tree" class="tree" role="tree"></div>
+          <p id="tree-empty" class="tree-empty">Open a folder to see its files.</p>
+        </aside>
+
+        <main id="workspace" class="workspace" data-layout="split">
+          <section class="pane editor-pane">
+            <div class="tabs-wrap" id="tabs-wrap">
+              <div id="tabs" class="tabs" role="tablist"></div>
+            </div>
+            <div id="empty-state" class="empty-state">
+              <p class="empty-title">No folder open</p>
+              <p class="empty-hint">Open a folder containing .tex files to begin.</p>
+            </div>
+            <div id="editor" hidden></div>
+          </section>
+
+          <div class="divider" id="divider" role="separator" aria-orientation="vertical"></div>
+
+          <section class="pane pdf-pane" id="pdf-pane">
+            <!-- Floating zoom control, mirroring a familiar PDF reader. -->
+            <div class="pdf-toolbar" id="pdf-toolbar">
+              <button id="pdf-zoom-out" class="btn icon small" title="Zoom out (Ctrl −)">−</button>
+              <button id="pdf-zoom-btn" class="btn small" title="Zoom">100%</button>
+              <button id="pdf-zoom-in" class="btn icon small" title="Zoom in (Ctrl +)">+</button>
+            </div>
+            <div id="pdf-zoom-menu" class="zoom-menu" hidden>
+              <div class="zoom-entry">
+                <input
+                  id="pdf-zoom-input"
+                  class="zoom-input"
+                  type="text"
+                  inputmode="numeric"
+                  value="100"
+                  aria-label="Zoom percentage"
+                />
+                <span class="zoom-unit">%</span>
+              </div>
+              <button class="zoom-item" data-zoom="in">Zoom in<span>Ctrl +</span></button>
+              <button class="zoom-item" data-zoom="out">Zoom out<span>Ctrl −</span></button>
+              <button class="zoom-item" data-zoom="fit-width">
+                Fit to width<span>Ctrl 0</span>
+              </button>
+              <button class="zoom-item" data-zoom="fit-height">
+                Fit to height<span>Ctrl 9</span>
+              </button>
+              <div class="zoom-sep"></div>
+              <div class="zoom-presets">
+                <button data-preset="50">50%</button>
+                <button data-preset="75">75%</button>
+                <button data-preset="100">100%</button>
+                <button data-preset="125">125%</button>
+                <button data-preset="150">150%</button>
+                <button data-preset="200">200%</button>
+                <button data-preset="300">300%</button>
+                <button data-preset="400">400%</button>
+              </div>
+              <div class="zoom-sep"></div>
+              <label class="zoom-item toggle">
+                <input id="pdf-invert" type="checkbox" />
+                Invert PDF colours
+              </label>
+            </div>
+            <div id="pdf-container" class="pdf-container"></div>
+          </section>
+        </main>
+      </div>
+
+      <!-- Spelling &amp; grammar suggestions -->
+      <section id="grammar-panel" class="grammar-panel" hidden>
+        <div
+          id="grammar-resize"
+          class="panel-resize"
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize the suggestions panel"
+          tabindex="0"
+          title="Drag to resize"
+        ></div>
+        <div class="panel-head">
+          <span id="grammar-title">Spelling &amp; Grammar</span>
+          <span class="spacer"></span>
+          <button id="dict-toggle" class="btn tiny ghost" title="Edit your personal dictionary">
+            Dictionary
+          </button>
+          <button id="grammar-close" class="btn tiny ghost">Close</button>
+        </div>
+        <ul id="grammar-list" class="grammar-list"></ul>
+
+        <div id="dict-view" class="dict-view" hidden>
+          <div class="dict-add">
+            <input id="dict-input" class="dict-input" placeholder="Add a word…" />
+            <button id="dict-add-btn" class="btn tiny">Add</button>
+          </div>
+          <ul id="dict-list" class="dict-list"></ul>
+          <p id="dict-empty" class="dict-empty">No personal words yet.</p>
+        </div>
+      </section>
+
+      <!-- Compile log -->
+      <section id="log-panel" class="log-panel" hidden>
+        <div class="panel-head">
+          <span>Compile log</span>
+          <span class="spacer"></span>
+          <button id="log-close" class="btn tiny ghost">Close</button>
+        </div>
+        <pre id="log-text"></pre>
+      </section>
+
+      <footer class="statusbar">
+        <span id="status" class="status-text">Ready</span>
+        <span class="spacer"></span>
+        <button id="grammar-status" class="status-grammar" title="Show spelling & grammar suggestions">
+          <span id="grammar-icon" class="grammar-icon" aria-hidden="true"></span>
+          <span id="grammar-label">Grammar</span>
+        </button>
+        <span id="engine-status" class="status-text muted"></span>
+        <span id="cursor-status" class="status-text muted">Ln 1</span>
+      </footer>
+
+      <!-- Modal host (prompts, history, settings, symbol picker) -->
+      <div id="modal" class="modal" hidden>
+        <div id="modal-card" class="modal-card" role="dialog" aria-modal="true"></div>
+      </div>
+    </div>
+  </body>
+</html>

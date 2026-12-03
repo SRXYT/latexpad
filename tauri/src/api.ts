@@ -1,0 +1,129 @@
+/**
+ * Thin typed wrappers around the Rust commands in `src-tauri/src/lib.rs`.
+ *
+ * Every path that crosses this boundary is produced by Rust (absolute, correct
+ * separators), so nothing here needs to know whether it is running on Linux,
+ * macOS or Windows.
+ */
+import { invoke } from "@tauri-apps/api/core";
+
+/** A `.tex` file discovered in the opened folder. */
+export interface DocEntry {
+  path: string;
+  name: string;
+  dir: string;
+  is_root: boolean;
+}
+
+/** One grammar/spelling diagnostic, offsets in UTF-16 units (CodeMirror). */
+export interface Diagnostic {
+  start: number;
+  end: number;
+  /** 1-based line of `start`, so the panel can jump there directly. */
+  line: number;
+  column_start: number;
+  column_end: number;
+  message: string;
+  kind: string;
+  suggestions: { title: string; replacement: string }[];
+}
+
+/** Compile result; `pdf` is base64-encoded. */
+export interface CompileResponse {
+  ok: boolean;
+  log: string;
+  engine: string;
+  duration_ms: number;
+  pdf: string | null;
+  has_synctex: boolean;
+}
+
+export interface ForwardHit {
+  page: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ReverseHit {
+  file: string;
+  line: number;
+  column: number | null;
+}
+
+export const listDocuments = (dir: string) =>
+  invoke<DocEntry[]>("list_documents", { dir });
+
+export const readDocument = (path: string) =>
+  invoke<string>("read_document", { path });
+
+export const saveDocument = (path: string, contents: string) =>
+  invoke<void>("save_document", { path, contents });
+
+export const lintDocument = (text: string) =>
+  invoke<Diagnostic[]>("lint_document", { text });
+
+export const compileDocument = (path: string) =>
+  invoke<CompileResponse>("compile_document", { path });
+
+export const syncForward = (path: string, line: number) =>
+  invoke<ForwardHit | null>("sync_forward", { path, line });
+
+export const syncReverse = (page: number, x: number, y: number) =>
+  invoke<ReverseHit | null>("sync_reverse", { page, x, y });
+
+export const engineStatus = () => invoke<string>("engine_status");
+
+/** Words the user has added to their personal dictionary (lower-case). */
+export const personalWords = () => invoke<string[]>("personal_words");
+
+/** Add a word; resolves with the updated dictionary. */
+export const addPersonalWord = (word: string) =>
+  invoke<string[]>("add_personal_word", { word });
+
+/** Remove a word; resolves with the updated dictionary. */
+export const removePersonalWord = (word: string) =>
+  invoke<string[]>("remove_personal_word", { word });
+
+/** A row in the project tree (folders and files, with depth for indentation). */
+export interface TreeEntry {
+  path: string;
+  name: string;
+  is_dir: boolean;
+  depth: number;
+}
+
+/** One saved snapshot of a document. */
+export interface HistoryEntry {
+  id: string;
+  stamp_ms: number;
+  bytes: number;
+}
+
+export const projectTree = (dir: string) => invoke<TreeEntry[]>("project_tree", { dir });
+
+export const createDocument = (path: string) => invoke<void>("create_document", { path });
+
+export const createFolder = (path: string) => invoke<void>("create_folder", { path });
+
+/** Duplicate a document next to itself; resolves with the new path. */
+export const duplicateDocument = (path: string) =>
+  invoke<string>("duplicate_document", { path });
+
+/** Copy an external file into the project; resolves with the new path. */
+export const importFile = (targetDir: string, source: string) =>
+  invoke<string>("import_file", { targetDir, source });
+
+/** Save and keep a timestamped snapshot (newest `keep` retained). */
+export const saveDocumentVersioned = (path: string, contents: string, keep = 30) =>
+  invoke<void>("save_document_versioned", { path, contents, keep });
+
+export const listHistory = (path: string) => invoke<HistoryEntry[]>("list_history", { path });
+
+export const readHistory = (path: string, id: string) =>
+  invoke<string>("read_history", { path, id });
+
+/** Restore a snapshot to disk; resolves with its text. */
+export const restoreHistory = (path: string, id: string) =>
+  invoke<string>("restore_history", { path, id });

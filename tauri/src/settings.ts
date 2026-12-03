@@ -1,0 +1,55 @@
+/**
+ * User preferences, persisted in localStorage.
+ *
+ * Everything here is a pure UI preference; the backend never needs to know.
+ */
+export interface Settings {
+  layout: "split" | "editor" | "pdf";
+  showTabs: boolean;
+  equationPreview: boolean;
+  autoCompileOnSave: boolean;
+  fontSize: number;
+  sidebarOpen: boolean;
+  /** PDF zoom: a percentage, or one of the fit modes. */
+  pdfZoom: number | "fit-width" | "fit-height";
+  /** Invert the rendered PDF pages (dark-mode reading). */
+  pdfInvert: boolean;
+}
+
+// Versioned key: a stale shape from an older build must not silently turn
+// features off (it did: the sidebar came back collapsed). v3 added the PDF zoom
+// and colour settings, and v2 had a bad `pdfZoom: 129` written by a blur handler.
+const KEY = "latexpad.settings.v3";
+
+const DEFAULTS: Settings = {
+  layout: "split",
+  showTabs: true,
+  equationPreview: true,
+  autoCompileOnSave: true,
+  fontSize: 14,
+  sidebarOpen: true,
+  pdfZoom: "fit-width",
+  pdfInvert: false,
+};
+
+/**
+ * Preferences from `localStorage`, merged over the defaults so an older saved
+ * object still yields a complete settings record.
+ */
+export function loadSettings(): Settings {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (!raw) return { ...DEFAULTS };
+    return { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Settings>) };
+  } catch {
+    return { ...DEFAULTS };
+  }
+}
+
+/**
+ * Persist preferences. Failures (private mode, quota) are ignored: the app
+ * keeps working with in-memory settings for the session.
+ */
+export function saveSettings(settings: Settings): void {
+  localStorage.setItem(KEY, JSON.stringify(settings));
+}

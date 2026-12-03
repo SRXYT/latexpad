@@ -1,0 +1,14 @@
+[package]
+name = "latexpad-core"
+description = "LaTeX compilation, grammar checking and SyncTeX indexing without any UI toolkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Grammar/spelling engine (MIT). Runs entirely offline.
+harper-core = "3.2"
+# Gunzip for .synctex.gz
+flate2 = "1"
+# Serialisation for diagnostics sent to the UI layer.
+serde = { version = "1", features = ["derive"] }

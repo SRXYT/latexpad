@@ -1,0 +1,597 @@
+//! Tauri command surface for latexpad.
+//!
+//! This file is deliberately thin: every piece of behaviour lives in
+//! `latexpad-core`, which has no GUI dependency, so the webview never owns
+//! logic. Commands here only marshal values across the IPC boundary.
+//!
+//! Paths are always produced by Rust (absolute, correct separators), so the
+//! webview never does path joining and behaves identically on Linux, macOS and
+//! Windows.
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use latexpad_core::compiler;
+use latexpad_core::latex_lint::{self, Diagnostic};
+use latexpad_core::project::{self, DocEntry};
+use latexpad_core::synctex::{ForwardHit, ReverseHit, SyncTeX};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use tauri::Manager;
+
+/// Result of a compile, serialised to the webview.
+#[derive(Serialize)]
+pub struct CompileResponse {
+    pub ok: bool,
+    pub log: String,
+    pub engine: String,
+    pub duration_ms: u64,
+    /// Base64-encoded PDF. Small documents only (a few MB), which avoids
+    /// registering a custom protocol just to hand the webview a byte array.
+    pub pdf: Option<String>,
+    pub has_synctex: bool,
+}
+
+/// State shared across commands: the SyncTeX index of the last compile and the
+/// user's personal dictionary.
+#[derive(Default)]
+pub struct AppState {
+    synctex: Mutex<Option<SyncTeX>>,
+    /// Lower-cased words the user marked as correct.
+    words: Mutex<Vec<String>>,
+    /// Where `words` is persisted (`dictionary.txt` in the app config dir).
+    words_path: Mutex<Option<PathBuf>>,
+}
+
+/// Read the personal dictionary: one word per line, lower-cased, de-duplicated.
+fn load_words(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut words: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let word = line.trim().to_lowercase();
+        if !word.is_empty() && !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    words
+}
+
+/// Persist the dictionary. Failure is not fatal: the session keeps working, the
+/// words just will not survive a restart.
+fn save_words(path: &Path, words: &[String]) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut text = String::new();
+    for word in words {
+        text.push_str(word);
+        text.push('\n');
+    }
+    let _ = std::fs::write(path, text);
+}
+
+/// Copy of the dictionary, so callers never hold the lock while doing work.
+fn words_snapshot(state: &tauri::State<'_, AppState>) -> Vec<String> {
+    state.words.lock().map(|w| w.clone()).unwrap_or_default()
+}
+
+/// Write the in-memory dictionary back to `dictionary.txt`.
+fn persist(state: &tauri::State<'_, AppState>) {
+    let words = words_snapshot(state);
+    if let Ok(path) = state.words_path.lock() {
+        if let Some(path) = path.as_ref() {
+            save_words(path, &words);
+        }
+    }
+}
+
+/// Load the on-disk dictionary into shared state and remember where it lives.
+fn init_dictionary(state: &AppState, path: PathBuf) {
+    if let Ok(mut guard) = state.words.lock() {
+        *guard = load_words(&path);
+    }
+    if let Ok(mut guard) = state.words_path.lock() {
+        *guard = Some(path);
+    }
+}
+
+/// The documents the project knows about (`.tex` files, in load order).
+#[tauri::command]
+fn list_documents(dir: String) -> Result<Vec<DocEntry>, String> {
+    project::list_documents(&PathBuf::from(dir))
+}
+
+/// Read one document as UTF-8 text.
+#[tauri::command]
+fn read_document(path: String) -> Result<String, String> {
+    project::read_document(Path::new(&path))
+}
+
+/// Write one document, creating parent folders if they are missing.
+#[tauri::command]
+fn save_document(path: String, contents: String) -> Result<(), String> {
+    project::save_document(Path::new(&path), &contents)
+}
+
+/// Grammar and spelling check. CPU-bound (Harper), so it runs on the blocking
+/// pool instead of the async runtime.
+#[tauri::command]
+async fn lint_document(
+    text: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<Diagnostic>, String> {
+    let words = words_snapshot(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        latex_lint::lint_latex_with_words(&text, &words)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The current personal dictionary (lower-case, sorted).
+#[tauri::command]
+fn personal_words(state: tauri::State<'_, AppState>) -> Vec<String> {
+    let mut words = words_snapshot(&state);
+    words.sort();
+    words
+}
+
+/// Mark a word as correctly spelled. Returns the updated dictionary.
+#[tauri::command]
+fn add_personal_word(word: String, state: tauri::State<'_, AppState>) -> Vec<String> {
+    let cleaned: String = word
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-')
+        .to_lowercase();
+
+    if !cleaned.is_empty() {
+        if let Ok(mut words) = state.words.lock() {
+            if !words.contains(&cleaned) {
+                words.push(cleaned);
+            }
+        }
+        persist(&state);
+    }
+    personal_words(state)
+}
+
+/// Forget a word, so it is reported as a typo again.
+#[tauri::command]
+fn remove_personal_word(word: String, state: tauri::State<'_, AppState>) -> Vec<String> {
+    let cleaned = word.trim().to_lowercase();
+    if let Ok(mut words) = state.words.lock() {
+        words.retain(|w| w != &cleaned);
+    }
+    persist(&state);
+    personal_words(state)
+}
+
+/// Compile the document, cache its SyncTeX index, and return the PDF as base64.
+#[tauri::command]
+async fn compile_document(
+    path: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<CompileResponse, String> {
+    let root = PathBuf::from(path);
+    let output = tauri::async_runtime::spawn_blocking(move || compiler::compile(&root))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    let has_synctex = output.synctex.is_some();
+    if let Ok(mut guard) = state.synctex.lock() {
+        *guard = output.synctex;
+    }
+
+    Ok(CompileResponse {
+        ok: output.ok,
+        log: output.log,
+        engine: output.engine,
+        duration_ms: output.duration_ms as u64,
+        pdf: output.pdf.map(|bytes| B64.encode(bytes)),
+        has_synctex,
+    })
+}
+
+/// Source line -> page and rectangle (PDF points, origin top-left).
+#[tauri::command]
+fn sync_forward(path: String, line: u32, state: tauri::State<'_, AppState>) -> Option<ForwardHit> {
+    let guard = state.synctex.lock().ok()?;
+    guard.as_ref()?.forward(Path::new(&path), line)
+}
+
+/// PDF point (PDF points, origin top-left) -> source line.
+#[tauri::command]
+fn sync_reverse(page: u32, x: f64, y: f64, state: tauri::State<'_, AppState>) -> Option<ReverseHit> {
+    let guard = state.synctex.lock().ok()?;
+    guard.as_ref()?.reverse(page, x, y)
+}
+
+/// Human-readable engine status for the footer.
+#[tauri::command]
+fn engine_status() -> String {
+    match compiler::find_engine() {
+        Ok(engine) => format!(
+            "{} — {}",
+            match engine.kind {
+                compiler::EngineKind::Tectonic => "tectonic",
+                compiler::EngineKind::Latexmk => "latexmk",
+            },
+            engine.path.display()
+        ),
+        Err(error) => error,
+    }
+}
+
+/// Folder passed on the command line, if any (`latexpad ~/papers/thesis`).
+#[tauri::command]
+fn initial_folder() -> Option<String> {
+    let arg = std::env::args().skip(1).find(|a| Path::new(a).is_dir())?;
+    Some(arg)
+}
+
+/// Dev aid: `LATEXPAD_DEBUG=compile,jump:28` lets a headless check exercise
+/// compile and jump without synthesising clicks. Empty in normal use.
+#[tauri::command]
+fn debug_flags() -> String {
+    std::env::var("LATEXPAD_DEBUG").unwrap_or_default()
+}
+
+// ------------------------------------------------ project tree & file ops
+
+/// One row in the sidebar: a folder or a file, with its depth for indentation.
+#[derive(Serialize)]
+pub struct TreeEntry {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub depth: usize,
+}
+
+/// Flattened sidebar tree for a folder (folders first, hidden entries skipped).
+#[tauri::command]
+fn project_tree(dir: String) -> Result<Vec<TreeEntry>, String> {
+    let root = PathBuf::from(&dir);
+    if !root.is_dir() {
+        return Err(format!("Not a folder: {dir}"));
+    }
+    let mut out = Vec::new();
+    walk_tree(&root, 0, &mut out)?;
+    Ok(out)
+}
+
+/// Depth-first walk behind `project_tree`; depth is capped so a deep tree cannot
+/// stall the IPC call.
+fn walk_tree(dir: &Path, depth: usize, out: &mut Vec<TreeEntry>) -> Result<(), String> {
+    if depth > 6 {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("read {}: {e}", dir.display()))?
+        .flatten()
+        .collect();
+    // Folders first, then files, each alphabetical — like a file manager.
+    entries.sort_by_key(|e| {
+        let p = e.path();
+        (!p.is_dir(), e.file_name().to_string_lossy().to_lowercase())
+    });
+
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // Hidden folders hold build output and VCS data; node_modules is huge.
+        if name.starts_with('.') || name == "node_modules" || name == "target" {
+            continue;
+        }
+        let is_dir = path.is_dir();
+        out.push(TreeEntry {
+            path: path.to_string_lossy().into_owned(),
+            name,
+            is_dir,
+            depth,
+        });
+        if is_dir {
+            walk_tree(&path, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Create an empty `.tex` file, refusing to overwrite anything.
+#[tauri::command]
+fn create_document(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if target.exists() {
+        return Err(format!("Already exists: {path}"));
+    }
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    std::fs::write(&target, "").map_err(|e| format!("write {path}: {e}"))
+}
+
+/// Create an empty folder, refusing to overwrite anything.
+#[tauri::command]
+fn create_folder(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if target.exists() {
+        return Err(format!("Already exists: {path}"));
+    }
+    std::fs::create_dir_all(&target).map_err(|e| format!("create {path}: {e}"))
+}
+
+/// Copy a document next to itself as `name-copy.tex` (never clobbering).
+#[tauri::command]
+fn duplicate_document(path: String) -> Result<String, String> {
+    let source = PathBuf::from(&path);
+    let text = std::fs::read_to_string(&source).map_err(|e| format!("read {path}: {e}"))?;
+
+    let dir = source.parent().ok_or("invalid path")?.to_path_buf();
+    let stem = source
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "copy".to_string());
+
+    for n in 1..1000 {
+        let suffix = if n == 1 { "-copy".to_string() } else { format!("-copy{n}") };
+        let candidate = dir.join(format!("{stem}{suffix}.tex"));
+        if !candidate.exists() {
+            std::fs::write(&candidate, text).map_err(|e| format!("write: {e}"))?;
+            return Ok(candidate.to_string_lossy().into_owned());
+        }
+    }
+    Err("too many copies".into())
+}
+
+/// Copy an external file into the project, keeping its name (or adding a suffix).
+#[tauri::command]
+fn import_file(target_dir: String, source: String) -> Result<String, String> {
+    let dir = PathBuf::from(&target_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+
+    let source_path = PathBuf::from(&source);
+    let file_name = source_path
+        .file_name()
+        .ok_or("source has no file name")?
+        .to_string_lossy()
+        .into_owned();
+
+    let stem = Path::new(&file_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = Path::new(&file_name)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+
+    for n in 1..1000 {
+        let candidate = dir.join(if n == 1 {
+            file_name.clone()
+        } else {
+            format!("{stem}-{n}{ext}")
+        });
+        if !candidate.exists() {
+            std::fs::copy(&source_path, &candidate).map_err(|e| format!("copy: {e}"))?;
+            return Ok(candidate.to_string_lossy().into_owned());
+        }
+    }
+    Err("too many files with that name".into())
+}
+
+// ------------------------------------------------------------ version history
+
+/// One snapshot of a document, kept in `.latexpad/history/<file>/`.
+#[derive(Serialize)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub stamp_ms: u64,
+    pub bytes: u64,
+}
+
+/// Where snapshots for one document live: `<dir>/.latexpad/history/<name>/`.
+fn history_dir(path: &Path) -> Option<PathBuf> {
+    let dir = path.parent()?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    Some(dir.join(".latexpad").join("history").join(name))
+}
+
+/// Save and keep a timestamped snapshot (bounded to `keep` newest).
+#[tauri::command]
+fn save_document_versioned(path: String, contents: String, keep: usize) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    let history = history_dir(&target).ok_or("invalid path")?;
+    std::fs::create_dir_all(&history).map_err(|e| format!("create history: {e}"))?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    std::fs::write(history.join(format!("{stamp}.tex")), &contents)
+        .map_err(|e| format!("snapshot: {e}"))?;
+
+    // Prune old snapshots so the history folder cannot grow forever.
+    let mut snaps: Vec<u64> = std::fs::read_dir(&history)
+        .map_err(|e| format!("read history: {e}"))?
+        .flatten()
+        .filter_map(|e| {
+            e.path()
+                .file_stem()
+                .and_then(|s| s.to_string_lossy().parse::<u64>().ok())
+        })
+        .collect();
+    snaps.sort_unstable();
+    while snaps.len() > keep.max(1) {
+        let oldest = snaps.remove(0);
+        let _ = std::fs::remove_file(history.join(format!("{oldest}.tex")));
+    }
+
+    project::save_document(&target, &contents)
+}
+
+/// Snapshots for a document, newest first.
+#[tauri::command]
+fn list_history(path: String) -> Result<Vec<HistoryEntry>, String> {
+    let target = PathBuf::from(&path);
+    let Some(history) = history_dir(&target) else {
+        return Ok(Vec::new());
+    };
+    if !history.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut out: Vec<HistoryEntry> = std::fs::read_dir(&history)
+        .map_err(|e| format!("read history: {e}"))?
+        .flatten()
+        .filter_map(|entry| {
+            let p = entry.path();
+            let id = p.file_stem()?.to_string_lossy().into_owned();
+            let stamp_ms = id.parse::<u64>().ok()?;
+            let bytes = entry.metadata().ok()?.len();
+            Some(HistoryEntry { id, stamp_ms, bytes })
+        })
+        .collect();
+    out.sort_by_key(|a| std::cmp::Reverse(a.stamp_ms));
+    Ok(out)
+}
+
+/// Text of one snapshot, without touching the document on disk.
+#[tauri::command]
+fn read_history(path: String, id: String) -> Result<String, String> {
+    let target = PathBuf::from(&path);
+    let snapshot = history_dir(&target)
+        .ok_or("invalid path")?
+        .join(format!("{id}.tex"));
+    std::fs::read_to_string(&snapshot).map_err(|e| format!("read snapshot: {e}"))
+}
+
+/// Put a snapshot back on disk (and hand the text to the editor).
+#[tauri::command]
+fn restore_history(path: String, id: String) -> Result<String, String> {
+    let text = read_history(path.clone(), id)?;
+    project::save_document(Path::new(&path), &text)?;
+    Ok(text)
+}
+
+/// Palette/fonts reported by the desktop, so the app can match the system
+/// instead of imposing its own look.
+#[derive(Serialize)]
+pub struct DesktopTheme {
+    pub dark: bool,
+    pub accent: String,
+    /// UI font family (size stripped by the frontend).
+    pub font: String,
+    pub mono: String,
+}
+
+/// Read one gsettings key, with quotes stripped; `None` on any failure so
+/// callers can fall back to the built-in defaults.
+#[cfg(target_os = "linux")]
+fn gsettings(schema: &str, key: &str) -> Option<String> {
+    let output = std::process::Command::new("gsettings")
+        .args(["get", schema, key])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Some(raw.trim_matches('\'').to_string())
+}
+
+/// Desktop fonts, accent colour and light/dark preference, with sensible
+/// cross-platform defaults when the session cannot be queried (macOS, Windows).
+#[tauri::command]
+fn desktop_theme() -> DesktopTheme {
+    #[cfg(target_os = "linux")]
+    {
+        let scheme = gsettings("org.gnome.desktop.interface", "color-scheme").unwrap_or_default();
+        let gtk_theme = gsettings("org.gnome.desktop.interface", "gtk-theme").unwrap_or_default();
+        let accent_name =
+            gsettings("org.gnome.desktop.interface", "accent-color").unwrap_or_else(|| "blue".into());
+        let font = gsettings("org.gnome.desktop.interface", "font-name")
+            .unwrap_or_else(|| "Adwaita Sans 11".into());
+        let mono = gsettings("org.gnome.desktop.interface", "monospace-font-name")
+            .unwrap_or_else(|| "Ubuntu Sans Mono 11".into());
+
+        let dark = scheme.contains("dark") || gtk_theme.to_lowercase().contains("dark");
+        // GNOME's accent names -> their standard colours.
+        let accent = match accent_name.as_str() {
+            "teal" => "#2190a4",
+            "green" => "#3a944a",
+            "yellow" => "#e5a50a",
+            "orange" => "#ed5b00",
+            "red" => "#e01b24",
+            "pink" => "#ed4d9f",
+            "purple" => "#9141ac",
+            "slate" => "#6f8396",
+            _ => "#3584e4",
+        };
+
+        DesktopTheme {
+            dark,
+            accent: accent.to_string(),
+            font,
+            mono,
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        DesktopTheme {
+            dark: false,
+            accent: "#3584e4".into(),
+            font: "system-ui".into(),
+            mono: "ui-monospace".into(),
+        }
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Entry point used by `main.rs`: build the window, register the command
+/// surface, and start the event loop.
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState::default())
+        // Personal dictionary and the Harper warm-up both happen before the
+        // first lint request arrives.
+        .setup(|app| {
+            if let Ok(dir) = app.path().app_config_dir() {
+                init_dictionary(&app.state::<AppState>(), dir.join("dictionary.txt"));
+            }
+
+            std::thread::spawn(|| {
+                let _ = latexpad_core::latex_lint::lint_latex("Warm the dictionary up.");
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            list_documents,
+            read_document,
+            save_document,
+            lint_document,
+            compile_document,
+            sync_forward,
+            sync_reverse,
+            engine_status,
+            initial_folder,
+            debug_flags,
+            personal_words,
+            add_personal_word,
+            remove_personal_word,
+            project_tree,
+            create_document,
+            create_folder,
+            duplicate_document,
+            import_file,
+            save_document_versioned,
+            list_history,
+            read_history,
+            restore_history,
+            desktop_theme
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

@@ -1,0 +1,2607 @@
+/**
+ * Application shell.
+ *
+ * Owns the document model (open buffers, active file), wires the menu bar, the
+ * project tree, the tabs, the editor and the PDF pane to the Rust backend.
+ *
+ * Every filesystem operation goes through `api.ts` → Tauri commands; nothing
+ * here builds paths for the OS.
+ */
+import { open } from "@tauri-apps/plugin-dialog";
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+// KaTeX styles are needed app-wide: the hover tooltip renders inside the editor.
+import "katex/dist/katex.min.css";
+
+import {
+  type CompileResponse,
+  type Diagnostic,
+  type HistoryEntry,
+  type TreeEntry,
+  addPersonalWord,
+  compileDocument,
+  createDocument,
+  createFolder,
+  duplicateDocument,
+  engineStatus,
+  importFile,
+  lintDocument,
+  listHistory,
+  personalWords,
+  projectTree,
+  readDocument,
+  removePersonalWord,
+  restoreHistory,
+  saveDocumentVersioned,
+  syncForward,
+  syncReverse,
+} from "./api";
+import { createEditor, type Editor } from "./editor";
+import { EditorView } from "@codemirror/view";
+import { PdfPane } from "./pdf";
+import type { WordHit } from "./pdf";
+import { closeModal, confirmAction, openModal, promptText } from "./ui/dialogs";
+import { mountMenubar, type Menu } from "./ui/menubar";
+import { mountSidebar } from "./ui/sidebar";
+import { renderTabs } from "./ui/tabs";
+import { loadSettings, saveSettings } from "./settings";
+
+const el = <T extends HTMLElement>(id: string): T => {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`missing element #${id}`);
+  return node as T;
+};
+
+const ui = {
+  sidebarToggle: el<HTMLButtonElement>("sidebar-toggle"),
+  menubar: el<HTMLElement>("menubar"),
+  themeBtn: el<HTMLButtonElement>("theme-btn"),
+  compileBtn: el<HTMLButtonElement>("compile-btn"),
+  sidebar: el<HTMLElement>("sidebar"),
+  sidebarTitle: el<HTMLElement>("sidebar-title"),
+  sidebarRefresh: el<HTMLButtonElement>("sidebar-refresh"),
+  tree: el<HTMLDivElement>("tree"),
+  treeEmpty: el<HTMLParagraphElement>("tree-empty"),
+  workspace: el<HTMLElement>("workspace"),
+  tabs: el<HTMLDivElement>("tabs"),
+  emptyState: el<HTMLDivElement>("empty-state"),
+  editorHost: el<HTMLDivElement>("editor"),
+  pdfContainer: el<HTMLDivElement>("pdf-container"),
+  grammarPanel: el<HTMLElement>("grammar-panel"),
+  grammarResize: el<HTMLElement>("grammar-resize"),
+  grammarTitle: el<HTMLElement>("grammar-title"),
+  grammarList: el<HTMLUListElement>("grammar-list"),
+  grammarClose: el<HTMLButtonElement>("grammar-close"),
+  grammarStatus: el<HTMLButtonElement>("grammar-status"),
+  grammarIcon: el<HTMLElement>("grammar-icon"),
+  grammarLabel: el<HTMLElement>("grammar-label"),
+  dictToggle: el<HTMLButtonElement>("dict-toggle"),
+  dictView: el<HTMLDivElement>("dict-view"),
+  dictInput: el<HTMLInputElement>("dict-input"),
+  dictAddBtn: el<HTMLButtonElement>("dict-add-btn"),
+  dictList: el<HTMLUListElement>("dict-list"),
+  dictEmpty: el<HTMLParagraphElement>("dict-empty"),
+  logPanel: el<HTMLElement>("log-panel"),
+  logText: el<HTMLPreElement>("log-text"),
+  logClose: el<HTMLButtonElement>("log-close"),
+  status: el<HTMLElement>("status"),
+  engineStatus: el<HTMLElement>("engine-status"),
+  cursorStatus: el<HTMLElement>("cursor-status"),
+  divider: el<HTMLElement>("divider"),
+  titlebar: el<HTMLElement>("titlebar"),
+  titlebarTitle: el<HTMLElement>("titlebar-title"),
+  winMin: el<HTMLButtonElement>("win-min"),
+  winMax: el<HTMLButtonElement>("win-max"),
+  winClose: el<HTMLButtonElement>("win-close"),
+  tabsWrap: el<HTMLDivElement>("tabs-wrap"),
+  pdfZoomBtn: el<HTMLButtonElement>("pdf-zoom-btn"),
+  pdfToolbar: el<HTMLElement>("pdf-toolbar"),
+  pdfZoomMenu: el<HTMLElement>("pdf-zoom-menu"),
+  pdfZoomIn: el<HTMLButtonElement>("pdf-zoom-in"),
+  pdfZoomOut: el<HTMLButtonElement>("pdf-zoom-out"),
+  pdfZoomInput: el<HTMLInputElement>("pdf-zoom-input"),
+  pdfInvert: el<HTMLInputElement>("pdf-invert"),
+};
+
+/** Edge/corner names accepted by Tauri's `startResizeDragging`. */
+type ResizeDir =
+  | "East"
+  | "North"
+  | "NorthEast"
+  | "NorthWest"
+  | "South"
+  | "SouthEast"
+  | "SouthWest"
+  | "West";
+
+interface Doc {
+  path: string;
+  name: string;
+  text: string;
+  dirty: boolean;
+  /** Whether the preview has been built once for this document. */
+  previewBuilt: boolean;
+}
+
+const state = {
+  root: null as string | null,
+  tree: [] as TreeEntry[],
+  expanded: new Set<string>(),
+  docs: [] as Doc[],
+  activePath: null as string | null,
+  words: [] as string[],
+  diagnostics: [] as Diagnostic[],
+  settings: loadSettings(),
+};
+
+let editor: Editor;
+let pdf: PdfPane;
+let menubar: ReturnType<typeof mountMenubar>;
+let sidebar: ReturnType<typeof mountSidebar>;
+let lintTimer = 0;
+let lintSeq = 0;
+/** True while the editor is being filled programmatically, so loading a file
+ *  does not look like the user typing (which would mark it dirty). */
+let applyingText = false;
+
+// ---------------------------------------------------------------- helpers
+
+const activeDoc = (): Doc | undefined => state.docs.find((d) => d.path === state.activePath);
+
+/** Last path segment, used for tab titles and status messages. */
+const baseName = (path: string): string => path.split(/[\\/]/).pop() ?? path;
+
+/** A file that can be compiled on its own (it declares a document class). */
+const isRootDocument = (text: string): boolean => text.includes("\\documentclass");
+
+/** Timer behind the compile-on-edit debounce. */
+let autoCompileTimer = 0;
+
+/**
+ * Rebuild the preview shortly after typing stops.
+ *
+ * Debounced rather than per keystroke, and skipped when nothing compilable is
+ * open, so typing in a `.bib` or a fragment never runs the engine.
+ */
+function scheduleAutoCompile(): void {
+  if (!state.settings.autoCompileOnSave) return;
+  window.clearTimeout(autoCompileTimer);
+  autoCompileTimer = window.setTimeout(() => {
+    const doc = activeDoc();
+    if (!doc || !isRootDocument(doc.text)) return;
+    void compile();
+  }, 900);
+}
+
+/** Left-hand status bar message: what just happened, or why nothing did. */
+function setStatus(message: string): void {
+  ui.status.textContent = message;
+}
+
+/** Re-render the sidebar from `state.tree` and `state.expanded`. */
+function renderTree(): void {
+  sidebar.render(state.tree, state.activePath, state.expanded);
+  ui.treeEmpty.hidden = state.tree.length > 0;
+  ui.sidebarTitle.textContent = state.root ? baseName(state.root) : "Files";
+}
+
+/** Re-render the open-document tabs and the fade on the tab strip. */
+function renderTabsUI(): void {
+  renderTabs(
+    ui.tabs,
+    state.docs.map((d) => ({ path: d.path, name: d.name, dirty: d.dirty })),
+    state.activePath,
+    {
+      select: (path) => void openDocument(path),
+      close: (path) => void closeDocument(path),
+    },
+  );
+  ui.tabs.hidden = !state.settings.showTabs || state.docs.length === 0;
+  // Keep the active tab reachable without a scrollbar to drag.
+  ui.tabs
+    .querySelector<HTMLElement>(".tab.active")
+    ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  updateTabsFade();
+}
+
+/**
+ * The strip hides its scrollbar, so a faint fade on the right edge is the only
+ * cue that more tabs exist. It is purely decorative (`pointer-events: none`)
+ * and disappears once the strip is scrolled to its end.
+ */
+function updateTabsFade(): void {
+  const overflowing = ui.tabs.scrollWidth > ui.tabs.clientWidth + 1;
+  const atEnd = ui.tabs.scrollLeft + ui.tabs.clientWidth >= ui.tabs.scrollWidth - 1;
+  ui.tabsWrap.dataset.fade = overflowing && !atEnd ? "right" : "";
+}
+
+/** Push `state.settings` into the DOM (tabs, panes, grammar panel). */
+function applySettings(): void {
+  ui.workspace.dataset.layout = state.settings.layout;
+  ui.sidebar.classList.toggle("collapsed", !state.settings.sidebarOpen);
+  ui.editorHost.style.setProperty("--editor-font-size", `${state.settings.fontSize}px`);
+  renderTabsUI();
+  // Equation preview is no longer a strip at the bottom of the window: it is a
+  // KaTeX tooltip shown while hovering math in the editor.
+  editor.setMathHover(state.settings.equationPreview);
+  saveSettings(state.settings);
+}
+
+// ---------------------------------------------------------------- documents
+
+async function openFolderFlow(): Promise<void> {
+  const picked = await open({ directory: true, multiple: false, title: "Open a LaTeX folder" });
+  if (typeof picked === "string") await loadProject(picked);
+}
+
+/** Open a folder: load its tree, pick a root document and show it. */
+async function loadProject(root: string): Promise<void> {
+  try {
+    state.root = root;
+    state.docs = [];
+    state.activePath = null;
+    state.expanded.clear();
+
+    state.tree = await projectTree(root);
+    for (const row of state.tree) {
+      if (row.is_dir && row.depth === 0) state.expanded.add(row.path);
+    }
+    renderTree();
+    renderTabsUI();
+
+    const texFiles = state.tree.filter((r) => !r.is_dir && r.name.endsWith(".tex"));
+    if (texFiles.length === 0) {
+      ui.emptyState.hidden = false;
+      ui.editorHost.hidden = true;
+      setStatus("No .tex files in that folder");
+      return;
+    }
+
+    // Prefer a document that actually compiles (contains \documentclass).
+    const preferred =
+      texFiles.find((r) => r.name === "main.tex") ??
+      (await firstRootDocument(texFiles)) ??
+      texFiles[0];
+    await openDocument(preferred.path);
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
+/** Prefer `main.tex`, then any other file that declares a document class. */
+async function firstRootDocument(files: TreeEntry[]): Promise<TreeEntry | null> {
+  for (const file of files.slice(0, 8)) {
+    try {
+      if (isRootDocument(await readDocument(file.path))) return file;
+    } catch {
+      // Unreadable file: ignore and keep looking.
+    }
+  }
+  return null;
+}
+
+/** Load a file into a new or existing tab and focus it. */
+async function openDocument(path: string): Promise<void> {
+  const existing = state.docs.find((d) => d.path === path);
+  if (existing) {
+    activate(path);
+    return;
+  }
+
+  try {
+    const text = await readDocument(path);
+    state.docs.push({ path, name: baseName(path), text, dirty: false, previewBuilt: false });
+    activate(path);
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
+/** Make an already-open document the active tab (no disk access). */
+function activate(path: string): void {
+  const doc = state.docs.find((d) => d.path === path);
+  if (!doc) return;
+
+  state.activePath = path;
+  ui.emptyState.hidden = true;
+  ui.editorHost.hidden = false;
+
+  applyingText = true;
+  editor.setText(doc.text);
+  applyingText = false;
+  editor.setTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
+  editor.showDiagnostics([]);
+  state.diagnostics = [];
+  renderGrammarPanel();
+  renderTabsUI();
+  renderTree();
+  setStatus(`Opened ${doc.name}`);
+  scheduleLint();
+
+  // The preview is never blank, but compiling on every tab switch was wasteful:
+  // build once when the document is opened, then only when it changes.
+  if (!doc.previewBuilt && isRootDocument(doc.text)) {
+    doc.previewBuilt = true;
+    void compile();
+  }
+}
+
+/** Close a tab, asking first when it has unsaved changes. */
+async function closeDocument(path: string): Promise<void> {
+  const index = state.docs.findIndex((d) => d.path === path);
+  if (index === -1) return;
+  const doc = state.docs[index];
+
+  const discard =
+    !doc.dirty ||
+    (await confirmAction("Close document", `Discard unsaved changes in ${doc.name}?`, "Discard"));
+  if (!discard) return;
+
+  state.docs.splice(index, 1);
+  if (state.activePath === path) {
+    const next = state.docs[Math.max(0, index - 1)];
+    if (next) activate(next.path);
+    else {
+      state.activePath = null;
+      editor.setText("");
+      ui.emptyState.hidden = false;
+      ui.editorHost.hidden = true;
+      renderTabsUI();
+      renderTree();
+    }
+  } else {
+    renderTabsUI();
+  }
+}
+
+/**
+ * Save the active document (with a history snapshot). Resolves false when
+ * there was nothing to save.
+ */
+async function saveActive(): Promise<boolean> {
+  const doc = activeDoc();
+  if (!doc) return false;
+
+  const text = editor.getText();
+  try {
+    // Snapshot first so "Version history" has the previous state on disk.
+    await saveDocumentVersioned(doc.path, text, 40);
+    doc.text = text;
+    doc.dirty = false;
+    renderTabsUI();
+    setStatus(`Saved ${doc.name}`);
+  } catch (error) {
+    setStatus(String(error));
+    return false;
+  }
+
+  if (state.settings.autoCompileOnSave && isRootDocument(text)) void compile();
+  return true;
+}
+
+// ---------------------------------------------------------------- compile
+
+async function compile(): Promise<void> {
+  const doc = activeDoc();
+  if (!doc) {
+    setStatus("Open a document first");
+    return;
+  }
+  if (doc.dirty) {
+    const saved = await saveActive();
+    if (!saved) return;
+  }
+
+  ui.compileBtn.disabled = true;
+  setStatus("Compiling…");
+  try {
+    const result: CompileResponse = await compileDocument(doc.path);
+    if (result.pdf) await pdf.load(result.pdf);
+
+    if (result.ok) {
+      ui.logPanel.hidden = true;
+      setStatus(`Compiled in ${result.duration_ms} ms`);
+    } else {
+      ui.logText.textContent = result.log;
+      ui.logPanel.hidden = false;
+      setStatus("Compile failed — see log");
+    }
+  } catch (error) {
+    setStatus(String(error));
+  } finally {
+    ui.compileBtn.disabled = false;
+  }
+}
+
+/** Forward SyncTeX: scroll the PDF to the line the caret is on. */
+async function locate(): Promise<void> {
+  const doc = activeDoc();
+  if (!doc) return;
+  const line = editor.view.state.doc.lineAt(editor.view.state.selection.main.head).number;
+  const hit = await syncForward(doc.path, line);
+  if (!hit) {
+    setStatus("No PDF position for this line — compile first");
+    return;
+  }
+  pdf.scrollTo(hit.page, hit.x, hit.y, hit.width, hit.height);
+  setStatus(`Line ${line} → page ${hit.page}`);
+}
+
+// ---------------------------------------------------------------- linting
+
+function setGrammarIndicator(kind: "checking" | "clean" | "count" | "off", count = 0): void {
+  ui.grammarIcon.classList.toggle("spinning", kind === "checking");
+  ui.grammarIcon.textContent =
+    kind === "checking" ? "" : kind === "clean" ? "✓" : kind === "count" ? "✎" : "";
+
+  if (kind === "checking") ui.grammarLabel.textContent = "Checking…";
+  else if (kind === "count") ui.grammarLabel.textContent = `${count} suggestion${count === 1 ? "" : "s"}`;
+  else ui.grammarLabel.textContent = "Grammar";
+}
+
+/** Debounce the grammar check so typing does not queue a run per keystroke. */
+function scheduleLint(): void {
+  if (!state.activePath) return;
+  clearTimeout(lintTimer);
+  setGrammarIndicator("checking");
+  lintTimer = window.setTimeout(() => void runLint(), 700);
+}
+
+/**
+ * Run the grammar/spelling check for the active document and update the
+ * indicator, panel and squiggles.
+ */
+async function runLint(): Promise<void> {
+  if (!state.activePath) return;
+  const seq = ++lintSeq;
+  const text = editor.getText();
+  setGrammarIndicator("checking");
+
+  try {
+    const diagnostics = await lintDocument(text);
+    if (seq !== lintSeq) return;
+    state.diagnostics = diagnostics;
+    editor.showDiagnostics(diagnostics);
+    renderGrammarPanel();
+  } catch (error) {
+    setGrammarIndicator("off");
+    setStatus(String(error));
+  }
+}
+
+/** Fill the suggestions panel from `state.diagnostics`. */
+function renderGrammarPanel(): void {
+  const count = state.diagnostics.length;
+  setGrammarIndicator(count > 0 ? "count" : "clean", count);
+  ui.grammarTitle.textContent =
+    count === 0 ? "Spelling & Grammar" : `Spelling & Grammar — ${count} suggestion(s)`;
+
+  ui.grammarList.replaceChildren(
+    ...state.diagnostics.map((diagnostic) => {
+      const item = document.createElement("li");
+      item.className = "grammar-item";
+      item.title = "Show this line in the editor";
+
+      const line = document.createElement("span");
+      line.className = "grammar-line";
+      line.textContent = `line ${diagnostic.line}`;
+
+      const message = document.createElement("span");
+      message.className = "grammar-msg";
+      message.textContent = diagnostic.message;
+
+      const kind = document.createElement("span");
+      kind.className = "grammar-kind";
+      kind.textContent = diagnostic.kind;
+
+      item.append(line, message, kind);
+
+      // One-click "this is a word I use" for spelling hits.
+      if (diagnostic.kind.toLowerCase() === "spelling") {
+        const add = document.createElement("button");
+        add.className = "grammar-add";
+        add.title = "Add this word to your personal dictionary";
+        add.textContent = "＋";
+        add.addEventListener("click", (event) => {
+          event.stopPropagation();
+          void addWord(editor.view.state.sliceDoc(diagnostic.start, diagnostic.end));
+        });
+        item.append(add);
+      }
+
+      item.addEventListener("click", () => {
+        editor.jumpToLine(diagnostic.line, diagnostic.start);
+      });
+      return item;
+    }),
+  );
+}
+
+// ---------------------------------------------------- personal dictionary
+
+async function loadWords(): Promise<void> {
+  try {
+    state.words = await personalWords();
+  } catch {
+    state.words = [];
+  }
+  renderDictionary();
+}
+
+/** Draw the personal-dictionary chips in the panel header. */
+function renderDictionary(): void {
+  ui.dictEmpty.hidden = state.words.length > 0;
+  ui.dictToggle.textContent =
+    state.words.length > 0 ? `Dictionary (${state.words.length})` : "Dictionary";
+
+  ui.dictList.replaceChildren(
+    ...state.words.map((word) => {
+      const item = document.createElement("li");
+      item.className = "dict-item";
+
+      const label = document.createElement("span");
+      label.className = "dict-word";
+      label.textContent = word;
+
+      const remove = document.createElement("button");
+      remove.className = "dict-remove";
+      remove.title = `Remove “${word}” from the dictionary`;
+      remove.textContent = "×";
+      remove.addEventListener("click", () => void removeWord(word));
+
+      item.append(label, remove);
+      return item;
+    }),
+  );
+}
+
+/** Add a word to the personal dictionary and re-check the document. */
+async function addWord(word: string): Promise<void> {
+  const cleaned = word.trim();
+  if (!cleaned) return;
+  try {
+    state.words = await addPersonalWord(cleaned);
+  } catch (error) {
+    setStatus(String(error));
+    return;
+  }
+  renderDictionary();
+  setStatus(`Added “${cleaned.toLowerCase()}” to the dictionary`);
+  scheduleLint();
+}
+
+/** Remove a word from the personal dictionary and re-check the document. */
+async function removeWord(word: string): Promise<void> {
+  try {
+    state.words = await removePersonalWord(word);
+  } catch (error) {
+    setStatus(String(error));
+    return;
+  }
+  renderDictionary();
+  scheduleLint();
+}
+
+/** Swap the suggestions list for the dictionary editor (and back). */
+function showDictionary(show: boolean): void {
+  ui.dictView.hidden = !show;
+  ui.grammarList.hidden = show;
+  ui.dictToggle.classList.toggle("active", show);
+  if (show) ui.dictInput.focus();
+}
+
+// ---------------------------------------------------------------- file menu
+
+async function newFile(): Promise<void> {
+  if (!state.root) return void openFolderFlow();
+  const name = await promptText("New file", "File name", "chapter.tex", "chapter.tex");
+  if (!name) return;
+
+  const fileName = name.endsWith(".tex") ? name : `${name}.tex`;
+  const path = `${state.root}/${fileName}`;
+  try {
+    await createDocument(path);
+    await refreshTree();
+    await openDocument(path);
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
+/** File ▸ New folder: create a folder inside the project. */
+async function newFolder(): Promise<void> {
+  if (!state.root) return void openFolderFlow();
+  const name = await promptText("New folder", "Folder name", "figures", "figures");
+  if (!name) return;
+  try {
+    await createFolder(`${state.root}/${name}`);
+    await refreshTree();
+    setStatus(`Created ${name}/`);
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
+/** File ▸ Upload file: copy an external file into the project. */
+async function uploadFile(): Promise<void> {
+  if (!state.root) return void openFolderFlow();
+  const picked = await open({ multiple: false, title: "Add a file to the project" });
+  if (typeof picked !== "string") return;
+  try {
+    const target = await importFile(state.root, picked);
+    await refreshTree();
+    setStatus(`Added ${baseName(target)}`);
+    if (target.endsWith(".tex")) await openDocument(target);
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
+/** File ▸ Make a copy: write `name-copy.tex` next to the active document. */
+async function duplicateActive(): Promise<void> {
+  const doc = activeDoc();
+  if (!doc) return;
+  if (doc.dirty) await saveActive();
+  try {
+    const copy = await duplicateDocument(doc.path);
+    await refreshTree();
+    await openDocument(copy);
+    setStatus(`Created ${baseName(copy)}`);
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
+/**
+ * File ▸ Version history: list snapshots of the active document with
+ * one-click restore.
+ */
+async function showHistory(): Promise<void> {
+  const doc = activeDoc();
+  if (!doc) return;
+
+  let entries: HistoryEntry[] = [];
+  try {
+    entries = await listHistory(doc.path);
+  } catch (error) {
+    setStatus(String(error));
+    return;
+  }
+
+  openModal(`Version history — ${doc.name}`, (body, close) => {
+    if (entries.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "modal-text";
+      empty.textContent = "No snapshots yet. Save the document to create one.";
+      body.append(empty);
+      return;
+    }
+
+    const list = document.createElement("div");
+    list.className = "history-list";
+    for (const entry of entries) {
+      const row = document.createElement("div");
+      row.className = "history-row";
+
+      const when = document.createElement("span");
+      when.className = "history-time";
+      when.textContent = new Date(entry.stamp_ms).toLocaleString();
+
+      const size = document.createElement("span");
+      size.className = "history-size";
+      size.textContent = `${Math.max(1, Math.round(entry.bytes / 1024))} KB`;
+
+      const restore = document.createElement("button");
+      restore.type = "button";
+      restore.className = "btn tiny";
+      restore.textContent = "Restore";
+      restore.addEventListener("click", async () => {
+        try {
+          const text = await restoreHistory(doc.path, entry.id);
+          editor.setText(text);
+          doc.text = text;
+          doc.dirty = false;
+          renderTabsUI();
+          close();
+          setStatus("Restored snapshot");
+          scheduleLint();
+        } catch (error) {
+          setStatus(String(error));
+        }
+      });
+
+      row.append(when, size, restore);
+      list.append(row);
+    }
+    body.append(list);
+  });
+}
+
+/** File ▸ Word count: a quick count of words, characters and lines. */
+function showWordCount(): void {
+  const text = editor.getText();
+  // Strip commands and their arguments so the count reflects prose.
+  const stripped = text.replace(/\\[a-zA-Z@]+\*?(\[[^\]]*\])?(\{[^}]*\})?/g, " ");
+  const words = stripped.split(/\s+/).filter(Boolean).length;
+  const lines = text.split("\n").length;
+
+  openModal("Word count", (body) => {
+    const table = document.createElement("div");
+    table.className = "stats";
+    for (const [label, value] of [
+      ["Words", words],
+      ["Characters", text.length],
+      ["Lines", lines],
+    ] as const) {
+      const row = document.createElement("div");
+      row.className = "stat";
+      const name = document.createElement("span");
+      name.className = "stat-label";
+      name.textContent = label;
+      const num = document.createElement("span");
+      num.className = "stat-value";
+      num.textContent = String(value);
+      row.append(name, num);
+      table.append(row);
+    }
+    body.append(table);
+  });
+}
+
+/** File ▸ Settings: a modal of toggles bound to `state.settings`. */
+function showSettings(): void {
+  openModal("Settings", (body) => {
+    const makeToggle = (label: string, key: "showTabs" | "equationPreview" | "autoCompileOnSave") => {
+      const row = document.createElement("label");
+      row.className = "setting-row";
+      const text = document.createElement("span");
+      text.textContent = label;
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = state.settings[key];
+      input.addEventListener("change", () => {
+        state.settings[key] = input.checked;
+        applySettings();
+      });
+      row.append(text, input);
+      return row;
+    };
+
+    body.append(
+      makeToggle("Show editor tabs", "showTabs"),
+      makeToggle("Equation preview on hover", "equationPreview"),
+      // Saving and edits both rebuild, so the label says what it does.
+      makeToggle("Compile automatically", "autoCompileOnSave"),
+    );
+
+    const sizeRow = document.createElement("label");
+    sizeRow.className = "setting-row";
+    const sizeText = document.createElement("span");
+    sizeText.textContent = "Editor font size";
+    const size = document.createElement("input");
+    size.type = "range";
+    size.min = "11";
+    size.max = "20";
+    size.value = String(state.settings.fontSize);
+    size.addEventListener("input", () => {
+      state.settings.fontSize = Number(size.value);
+      applySettings();
+    });
+    sizeRow.append(sizeText, size);
+    body.append(sizeRow);
+  });
+}
+
+// -------------------------------------------------------------- insert menu
+
+function insertMath(): void {
+  // Always wrap: with no selection this inserts `$x$` and selects the `x`.
+  editor.wrap("$", "$", "x");
+}
+
+/** Insert text at the caret and (optionally) select a placeholder inside it. */
+function insertSnippet(text: string, select?: string): void {
+  editor.insert(text, select);
+}
+
+/** Wrap the selected lines in a list environment. */
+function makeList(environment: "itemize" | "enumerate"): void {
+  const selected = editor.selectionText() || "item";
+  const body = selected
+    .split("\n")
+    .map((line) => `  \\item ${line.trim()}`)
+    .join("\n");
+  editor.insert(`\\begin{${environment}}\n${body}\n\\end{${environment}}`);
+}
+
+/**
+ * Format ▸ Section/Subsection/…: prefix the line with `command`, or strip
+ * any existing sectioning command when `command` is null ("Normal").
+ */
+function applyParagraphStyle(command: string | null): void {
+  if (!command) {
+    // "Normal": keep the prose, drop a section wrapper around the selection.
+    const text = editor.selectionText();
+    if (text) editor.insert(text.replace(/^\\(sub)*section\{|\}$/g, ""));
+    return;
+  }
+  editor.wrap(`\\${command}{`, "}", "Title");
+}
+
+const SYMBOLS: { glyph: string; latex: string }[] = [
+  { glyph: "α", latex: "\\alpha" },
+  { glyph: "β", latex: "\\beta" },
+  { glyph: "γ", latex: "\\gamma" },
+  { glyph: "δ", latex: "\\delta" },
+  { glyph: "ε", latex: "\\epsilon" },
+  { glyph: "θ", latex: "\\theta" },
+  { glyph: "λ", latex: "\\lambda" },
+  { glyph: "μ", latex: "\\mu" },
+  { glyph: "π", latex: "\\pi" },
+  { glyph: "σ", latex: "\\sigma" },
+  { glyph: "φ", latex: "\\phi" },
+  { glyph: "ω", latex: "\\omega" },
+  { glyph: "Δ", latex: "\\Delta" },
+  { glyph: "Σ", latex: "\\Sigma" },
+  { glyph: "Ω", latex: "\\Omega" },
+  { glyph: "∞", latex: "\\infty" },
+  { glyph: "≤", latex: "\\leq" },
+  { glyph: "≥", latex: "\\geq" },
+  { glyph: "≠", latex: "\\neq" },
+  { glyph: "≈", latex: "\\approx" },
+  { glyph: "±", latex: "\\pm" },
+  { glyph: "×", latex: "\\times" },
+  { glyph: "·", latex: "\\cdot" },
+  { glyph: "→", latex: "\\rightarrow" },
+  { glyph: "←", latex: "\\leftarrow" },
+  { glyph: "∂", latex: "\\partial" },
+  { glyph: "∇", latex: "\\nabla" },
+  { glyph: "∑", latex: "\\sum" },
+  { glyph: "∏", latex: "\\prod" },
+  { glyph: "∫", latex: "\\int" },
+  { glyph: "√", latex: "\\sqrt{}" },
+  { glyph: "∈", latex: "\\in" },
+];
+
+/** Insert ▸ Symbol picker: a grid of common LaTeX symbols. */
+function showSymbols(): void {
+  openModal("Insert symbol", (body, close) => {
+    const grid = document.createElement("div");
+    grid.className = "symbol-grid";
+    for (const symbol of SYMBOLS) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "symbol";
+      button.title = symbol.latex;
+      button.textContent = symbol.glyph;
+      button.addEventListener("click", () => {
+        editor.insert(`$${symbol.latex}$`);
+        close();
+      });
+      grid.append(button);
+    }
+    body.append(grid);
+  });
+}
+
+// ---------------------------------------------------------------- menu model
+
+function buildMenus(): Menu[] {
+  return [
+    {
+      label: "File",
+      items: () => [
+        { label: "New file…", run: () => void newFile() },
+        { label: "New folder…", run: () => void newFolder() },
+        { label: "Upload file…", run: () => void uploadFile() },
+        { label: "Make a copy", run: () => void duplicateActive() },
+        { separator: true },
+        { label: "Show version history…", run: () => void showHistory() },
+        { label: "Word count…", run: showWordCount },
+        { label: "Settings…", run: showSettings },
+        { separator: true },
+        { label: "Open folder…", hint: "Ctrl+O", run: () => void openFolderFlow() },
+      ],
+    },
+    {
+      label: "Edit",
+      items: () => [
+        { label: "Undo", hint: "Ctrl+Z", run: () => editor.undo() },
+        { label: "Redo", hint: "Ctrl+Y", run: () => editor.redo() },
+        { separator: true },
+        {
+          label: "Cut",
+          hint: "Ctrl+X",
+          run: () => {
+            const text = editor.selectionText();
+            if (!text) return;
+            void navigator.clipboard.writeText(text);
+            editor.insert("");
+          },
+        },
+        {
+          label: "Copy",
+          hint: "Ctrl+C",
+          run: () => {
+            const text = editor.selectionText();
+            if (text) void navigator.clipboard.writeText(text);
+          },
+        },
+        {
+          label: "Paste",
+          hint: "Ctrl+V",
+          run: () => {
+            void navigator.clipboard.readText().then((text) => {
+              if (text) editor.insert(text);
+            });
+          },
+        },
+        { separator: true },
+        { label: "Find…", hint: "Ctrl+F", run: () => editor.openSearch() },
+        { label: "Select all", hint: "Ctrl+A", run: () => editor.selectAll() },
+      ],
+    },
+    {
+      label: "Insert",
+      items: () => [
+        { label: "Math", hint: "$…$", run: insertMath },
+        { label: "Symbol…", run: showSymbols },
+        {
+          label: "Figure",
+          run: () =>
+            insertSnippet(
+              "\\begin{figure}[h]\n  \\centering\n  \\includegraphics[width=0.8\\textwidth]{image.png}\n  \\caption{Caption}\n  \\label{fig:label}\n\\end{figure}",
+              "image.png",
+            ),
+        },
+        {
+          label: "Table",
+          run: () =>
+            insertSnippet(
+              "\\begin{table}[h]\n  \\centering\n  \\begin{tabular}{ll}\n    A & B \\\\\n    \\hline\n    1 & 2 \\\\\n  \\end{tabular}\n  \\caption{Caption}\n  \\label{tab:label}\n\\end{table}",
+            ),
+        },
+        { label: "Citation", run: () => insertSnippet("\\cite{key}", "key") },
+        {
+          label: "Abstract",
+          run: () =>
+            insertSnippet(
+              "\\begin{abstract}\n  Summary of the paper.\n\\end{abstract}",
+              "Summary of the paper.",
+            ),
+        },
+        { label: "Keywords", run: () => insertSnippet("\\textbf{Keywords:} keyword one, keyword two") },
+        { label: "Title", run: () => editor.wrap("\\title{", "}", "Title") },
+      ],
+    },
+    {
+      label: "View",
+      items: () => [
+        {
+          label: "Split view",
+          checked: () => state.settings.layout === "split",
+          run: () => {
+            state.settings.layout = "split";
+            applySettings();
+          },
+        },
+        {
+          label: "Editor only",
+          checked: () => state.settings.layout === "editor",
+          run: () => {
+            state.settings.layout = "editor";
+            applySettings();
+          },
+        },
+        {
+          label: "PDF only",
+          checked: () => state.settings.layout === "pdf",
+          run: () => {
+            state.settings.layout = "pdf";
+            applySettings();
+          },
+        },
+        { separator: true },
+        {
+          label: "Show editor tabs",
+          checked: () => state.settings.showTabs,
+          run: () => {
+            state.settings.showTabs = !state.settings.showTabs;
+            applySettings();
+          },
+        },
+        {
+          label: "Equation preview on hover",
+          checked: () => state.settings.equationPreview,
+          run: () => {
+            state.settings.equationPreview = !state.settings.equationPreview;
+            applySettings();
+          },
+        },
+        { separator: true },
+        {
+          label: "Show file sidebar",
+          hint: "Ctrl+B",
+          checked: () => state.settings.sidebarOpen,
+          run: toggleSidebar,
+        },
+      ],
+    },
+    {
+      label: "Format",
+      items: () => [
+        { label: "Bold", run: () => editor.wrap("\\textbf{", "}", "text") },
+        { label: "Italics", run: () => editor.wrap("\\textit{", "}", "text") },
+        { separator: true },
+        { label: "Bullet list", run: () => makeList("itemize") },
+        { label: "Numbered list", run: () => makeList("enumerate") },
+        { separator: true },
+        { label: "Increase indentation", run: () => editor.indent("in") },
+        { label: "Decrease indentation", run: () => editor.indent("out") },
+        { separator: true },
+        { label: "Normal", run: () => applyParagraphStyle(null) },
+        { label: "Section", run: () => applyParagraphStyle("section") },
+        { label: "Subsection", run: () => applyParagraphStyle("subsection") },
+        { label: "Subsubsection", run: () => applyParagraphStyle("subsubsection") },
+        { label: "Paragraph", run: () => applyParagraphStyle("paragraph") },
+        { label: "Subparagraph", run: () => applyParagraphStyle("subparagraph") },
+      ],
+    },
+  ];
+}
+
+// ---------------------------------------------------------------- wiring
+
+function setTheme(mode: "light" | "dark"): void {
+  document.documentElement.dataset.theme = mode;
+  ui.themeBtn.textContent = mode === "dark" ? "Light" : "Dark";
+  editor.setTheme(mode);
+  localStorage.setItem("latexpad.theme", mode);
+}
+
+/** Flip between the light and dark palettes and remember the choice. */
+function toggleTheme(): void {
+  setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+}
+
+/** Apply the stored theme, if there is one; otherwise keep the system's. */
+function restoreTheme(): void {
+  const stored = localStorage.getItem("latexpad.theme");
+  // With no explicit choice, keep whatever the desktop theme pass selected.
+  const mode =
+    stored === "dark" || stored === "light"
+      ? stored
+      : (document.documentElement.dataset.theme as "light" | "dark") || "light";
+  document.documentElement.dataset.theme = mode;
+  ui.themeBtn.textContent = mode === "dark" ? "Light" : "Dark";
+  // The editor does not exist yet at this point in boot; it picks the theme up
+  // from data-theme when it is created (see createEditor call below).
+}
+
+/** The theme actually in effect, for places that need to re-apply it. */
+function currentTheme(): "light" | "dark" {
+  return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+}
+
+interface DesktopTheme {
+  dark: boolean;
+  accent: string;
+  font: string;
+  mono: string;
+}
+
+/**
+ * Shipping guard. A release build has no WebKit developer extras, but the
+ * webview still shows its stock context menu (reload, back, "Inspect Element"
+ * when extras are on) and F12/Ctrl+Shift+I can reach the inspector wherever it
+ * exists. Dev builds keep all of it — our debug flags depend on it.
+ */
+function lockDownWebview(): void {
+  if (import.meta.env.DEV) return;
+  document.addEventListener("contextmenu", (event) => event.preventDefault());
+  window.addEventListener("keydown", (event) => {
+    const isInspectorShortcut =
+      event.key === "F12" ||
+      (event.ctrlKey &&
+        event.shiftKey &&
+        ["i", "I", "j", "J", "c", "C"].includes(event.key));
+    if (isInspectorShortcut) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  });
+}
+
+/**
+ * Adopt the desktop's fonts and accent colour, so the window looks like the
+ * rest of the session instead of shipping its own palette. The stored theme
+ * choice still wins; only the default follows the system.
+ */
+async function applyDesktopTheme(): Promise<void> {
+  const theme = await invoke<DesktopTheme>("desktop_theme").catch(() => null);
+  if (!theme) return;
+
+  // gsettings reports "Adwaita Sans 11" — CSS wants the family and its own size.
+  const family = (value: string): string => value.replace(/\s+\d+(?:\.\d+)?$/, "").trim();
+  const style = document.documentElement.style;
+  style.setProperty("--font-ui", `"${family(theme.font)}", system-ui, sans-serif`);
+  style.setProperty("--font-mono", `"${family(theme.mono)}", ui-monospace, monospace`);
+  style.setProperty("--accent", theme.accent);
+  // Dark text on a light accent, white on a dark one — GNOME accents vary a lot.
+  const [r, g, b] = [1, 3, 5].map((index) =>
+    parseInt(theme.accent.replace("#", "").slice(index - 1, index + 1), 16),
+  );
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  style.setProperty("--accent-text", luminance > 0.6 ? "#10131a" : "#ffffff");
+  if (!localStorage.getItem("latexpad.theme")) {
+    document.documentElement.dataset.theme = theme.dark ? "dark" : "light";
+  }
+}
+
+/** Show or hide the file sidebar (and remember it in settings). */
+function toggleSidebar(): void {
+  state.settings.sidebarOpen = !state.settings.sidebarOpen;
+  applySettings();
+}
+
+/** Re-read the project tree from disk. */
+async function refreshTree(): Promise<void> {
+  if (!state.root) return;
+  try {
+    state.tree = await projectTree(state.root);
+    renderTree();
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
+/**
+ * The tab strip hides its scrollbar (GTK overlay scrollbars float on top of the
+ * tabs and steal their clicks), so a vertical wheel over the strip scrolls it
+ * sideways instead. Trackpad and shift+wheel horizontal deltas pass through.
+ */
+function wireTabScroll(): void {
+  ui.tabs.addEventListener(
+    "wheel",
+    (event) => {
+      if (event.deltaX !== 0) return;
+      if (ui.tabs.scrollWidth <= ui.tabs.clientWidth) return;
+      ui.tabs.scrollLeft += event.deltaY;
+      event.preventDefault();
+      updateTabsFade();
+    },
+    { passive: false },
+  );
+  ui.tabs.addEventListener("scroll", updateTabsFade, { passive: true });
+  window.addEventListener("resize", updateTabsFade);
+}
+
+/**
+ * Custom title bar (the window is undecorated): window controls, drag-to-move
+ * via `data-tauri-drag-region` in the markup, double-click to maximise, and
+ * eight invisible resize edges that hand resizing back to the window manager.
+ */
+function wireTitlebar(): void {
+  const appWindow = getCurrentWindow();
+
+  ui.winMin.addEventListener("click", () => void appWindow.minimize());
+  ui.winMax.addEventListener("click", () => void appWindow.toggleMaximize());
+  ui.winClose.addEventListener("click", () => void appWindow.close());
+  ui.titlebar.addEventListener("dblclick", () => void appWindow.toggleMaximize());
+
+  const syncMaximised = (maximised: boolean): void => {
+    document.body.classList.toggle("maximized", maximised);
+    ui.winMax.title = maximised ? "Restore" : "Maximise";
+    ui.winMax.setAttribute("aria-label", ui.winMax.title);
+    ui.winMax.dataset.restore = maximised ? "true" : "false";
+  };
+  void appWindow.isMaximized().then(syncMaximised);
+  void appWindow.onResized(() => void appWindow.isMaximized().then(syncMaximised));
+
+  for (const handle of document.querySelectorAll<HTMLElement>(".resize-handle")) {
+    handle.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      void appWindow.startResizeDragging(event.currentTarget instanceof HTMLElement
+        ? (event.currentTarget.dataset.resize as ResizeDir)
+        : "East");
+    });
+  }
+}
+
+/**
+ * Shows the floating zoom pill and fades it out after a short idle period. It
+ * stays put while the pointer is over it or the zoom menu is open, so the fade
+ * never takes the control away mid-interaction.
+ */
+const PDF_TOOLBAR_IDLE_MS = 2200;
+let pdfToolbarTimer = 0;
+/** Tracked explicitly rather than via :hover, which cannot be driven in tests. */
+let pointerOnPdfToolbar = false;
+
+/** Reveal the floating zoom pill and re-arm its idle fade. */
+function showPdfToolbar(): void {
+  ui.pdfToolbar.classList.add("is-visible");
+  window.clearTimeout(pdfToolbarTimer);
+  pdfToolbarTimer = window.setTimeout(() => {
+    const busy = ui.pdfZoomMenu.hidden === false || pointerOnPdfToolbar;
+    if (busy) {
+      showPdfToolbar(); // re-arm while the user is still interacting
+      return;
+    }
+    ui.pdfToolbar.classList.remove("is-visible");
+  }, PDF_TOOLBAR_IDLE_MS);
+}
+
+/**
+ * PDF zoom control: step buttons, a dropdown with explicit percentages and the
+ * two fit modes, plus the colour-inversion toggle. Zoom and inversion are pure
+ * UI preferences, so they live in settings and survive restarts.
+ */
+function jumpToPdfWord(page: number, hit: WordHit | null, point: { x: number; y: number }): void {
+  void (async () => {
+    const doc = activeDoc();
+    if (hit) pdf.flash(page, hit.rect);
+
+    // Where to ask SyncTeX about: the word/formula box, or the raw click for a
+    // picture, which has nothing in the text layer.
+    const reverse = await syncReverse(
+      page,
+      hit ? hit.rect.x + hit.rect.width / 2 : point.x,
+      hit ? hit.rect.y + hit.rect.height / 2 : point.y,
+    ).catch(() => null);
+    if (!doc || !reverse) {
+      setStatus(`No source line for this position`);
+      return;
+    }
+
+    // Figures, tables and listings: the click is inside a float, so the useful
+    // destination is the whole environment rather than one stray word.
+    const floatEnv = editor.enclosingFloat(reverse.line);
+
+    if (hit?.kind === "math") {
+      const result = editor.selectMathSpan(reverse.line);
+      setStatus(
+        result.selected
+          ? `Page ${page} → line ${result.line} · formula`
+          : `Page ${page} → line ${result.line}`,
+      );
+      return;
+    }
+
+    if (hit) {
+      const result = editor.selectWordInLine(
+        reverse.line,
+        hit.word,
+        hit.ratio,
+        hit.context,
+        floatEnv ? { fromLine: floatEnv.fromLine, toLine: floatEnv.toLine } : undefined,
+      );
+      if (result.selected) {
+        setStatus(`Page ${page} → line ${result.line} · "${hit.word}"`);
+        return;
+      }
+    }
+
+    if (floatEnv) {
+      const result = editor.selectEnvironment(floatEnv.fromLine);
+      // Mark the float's first typeset box so the page shows what was chosen.
+      const box = await syncForward(doc.path, floatEnv.fromLine).catch(() => null);
+      if (box) pdf.flash(box.page, box, "line");
+      setStatus(`Page ${page} → line ${result.line} · ${result.name ?? "float"}`);
+      return;
+    }
+
+    editor.jumpToLine(reverse.line);
+    setStatus(`Page ${page} → line ${reverse.line}`);
+  })();
+}
+
+function wirePdfZoom(): void {
+  const setZoom = (
+    mode: number | "fit-width" | "fit-height",
+    anchor?: { clientX: number; clientY: number },
+  ): void => {
+    pdf.setZoom(mode, anchor);
+    state.settings.pdfZoom = mode;
+    saveSettings(state.settings);
+    ui.pdfZoomInput.value = String(pdf.zoomPercent);
+    showPdfToolbar();
+  };
+  const step = (delta: number, anchor?: { clientX: number; clientY: number }): void =>
+    setZoom(pdf.zoomPercent + delta, anchor);
+
+  ui.pdfZoomIn.addEventListener("click", () => step(10));
+  ui.pdfZoomOut.addEventListener("click", () => step(-10));
+
+  ui.pdfToolbar.addEventListener("pointerenter", () => {
+    pointerOnPdfToolbar = true;
+    showPdfToolbar();
+  });
+  ui.pdfToolbar.addEventListener("pointerleave", () => {
+    pointerOnPdfToolbar = false;
+    showPdfToolbar();
+  });
+
+  // The pill appears whenever the pointer (or focus) is in the PDF view.
+  const pane = ui.pdfContainer.parentElement ?? ui.pdfContainer;
+  for (const target of [pane, ui.pdfToolbar]) {
+    target.addEventListener("pointermove", showPdfToolbar, { passive: true });
+    target.addEventListener("pointerdown", showPdfToolbar, { passive: true });
+    target.addEventListener("wheel", showPdfToolbar, { passive: true });
+    target.addEventListener("focusin", showPdfToolbar);
+  }
+
+  // Ctrl + wheel zooms (trackpad pinch arrives the same way). Deltas are
+  // accumulated over a short window so one gesture becomes one step instead of
+  // a re-render per wheel event.
+  let wheelAccum = 0;
+  let wheelTimer = 0;
+  pane.addEventListener(
+    "wheel",
+    (event) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      event.preventDefault();
+      wheelAccum += event.deltaY;
+      window.clearTimeout(wheelTimer);
+      const anchor = { clientX: event.clientX, clientY: event.clientY };
+      wheelTimer = window.setTimeout(() => {
+        const steps = Math.max(1, Math.min(4, Math.round(Math.abs(wheelAccum) / 50)));
+        const delta = wheelAccum < 0 ? 10 * steps : -10 * steps;
+        wheelAccum = 0;
+        step(delta, anchor);
+      }, 90);
+    },
+    { passive: false },
+  );
+
+
+  const openMenu = (open: boolean): void => {
+    ui.pdfZoomMenu.hidden = !open;
+    if (open) {
+      showPdfToolbar();
+      ui.pdfZoomInput.value = String(pdf.zoomPercent);
+      ui.pdfZoomInput.select();
+    }
+  };
+  ui.pdfZoomBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    // `hidden` is boolean | "until-found" in the DOM types, so compare to false.
+    openMenu(ui.pdfZoomMenu.hidden !== false);
+  });
+
+  ui.pdfZoomMenu.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    const preset = target.closest<HTMLElement>("[data-preset]");
+    if (preset?.dataset.preset) {
+      setZoom(Number(preset.dataset.preset));
+      openMenu(false);
+      return;
+    }
+    const action = target.closest<HTMLElement>("[data-zoom]")?.dataset.zoom;
+    if (action === "in") step(10);
+    else if (action === "out") step(-10);
+    else if (action === "fit-width" || action === "fit-height") setZoom(action);
+    if (action) openMenu(false);
+  });
+
+  const commitInput = (): void => {
+    const value = Number(ui.pdfZoomInput.value.replace(/[^\d.]/g, ""));
+    if (Number.isFinite(value) && value >= 25) {
+      setZoom(value);
+      openMenu(false);
+    } else {
+      openMenu(false);
+    }
+  };
+  ui.pdfZoomInput.addEventListener("keydown", (event) => {
+    // Keep typing here from reaching the editor's keymap.
+    event.stopPropagation();
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitInput();
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      openMenu(false);
+    }
+  });
+  // No blur handler on purpose: it fires whenever the window loses focus, which
+  // silently turned "fit to width" into a fixed percentage.
+
+  ui.pdfInvert.addEventListener("change", () => {
+    pdf.setInvert(ui.pdfInvert.checked);
+    state.settings.pdfInvert = ui.pdfInvert.checked;
+    saveSettings(state.settings);
+  });
+
+  // Click anywhere else to dismiss the menu.
+  window.addEventListener("click", (event) => {
+    if (ui.pdfZoomMenu.hidden) return;
+    const target = event.target;
+    if (target instanceof Node && ui.pdfZoomMenu.contains(target)) return;
+    if (target instanceof Node && ui.pdfZoomBtn.contains(target)) return;
+    openMenu(false);
+  });
+
+  // Shortcuts match the labels in the menu.
+  window.addEventListener("keydown", (event) => {
+    if (!(event.ctrlKey || event.metaKey)) return;
+    if (event.key === "=" || event.key === "+") {
+      event.preventDefault();
+      step(10);
+    } else if (event.key === "-" || event.key === "_") {
+      event.preventDefault();
+      step(-10);
+    } else if (event.key === "0") {
+      event.preventDefault();
+      setZoom("fit-width");
+    } else if (event.key === "9") {
+      event.preventDefault();
+      setZoom("fit-height");
+    }
+  });
+}
+
+/** Enable dragging the divider between the editor and the PDF. */
+/**
+ * Show a probe result where nothing else writes: the status bar is fair game
+ * for the user (a click overwrites it), the centred title is not.
+ */
+function reportProbe(text: string): void {
+  ui.status.textContent = text;
+  ui.titlebarTitle.textContent = text;
+}
+
+/**
+ * Double-click in the PDF: resolve the word under the pointer and put the caret
+ * on that exact word in the editor.
+ *
+ * Two lookups run: pdf.js's text layer gives the word and where it sits on its
+ * printed line, and SyncTeX gives the source line for that position. The editor
+ * then picks the same occurrence within the line (see `selectWordInLine`).
+ */
+function wireSplitter(): void {
+  let dragging = false;
+  ui.divider.addEventListener("pointerdown", (event) => {
+    dragging = true;
+    ui.divider.setPointerCapture(event.pointerId);
+  });
+  ui.divider.addEventListener("pointermove", (event) => {
+    if (!dragging) return;
+    const bounds = ui.workspace.getBoundingClientRect();
+    const ratio = Math.min(0.85, Math.max(0.15, (event.clientX - bounds.left) / bounds.width));
+    const left = ui.workspace.querySelector<HTMLElement>(".editor-pane");
+    const right = ui.workspace.querySelector<HTMLElement>(".pdf-pane");
+    if (!left || !right) return;
+    left.style.flex = `0 0 ${ratio * 100}%`;
+    right.style.flex = "1 1 auto";
+  });
+  ui.divider.addEventListener("pointerup", (event) => {
+    dragging = false;
+    ui.divider.releasePointerCapture(event.pointerId);
+  });
+}
+
+const GRAMMAR_MIN_HEIGHT = 80;
+const GRAMMAR_HEIGHT_KEY = "latexpad.grammarHeight";
+
+/** Clamp a number into `[min, max]`. */
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
+
+/** Resize the suggestions panel, respecting the minimum and remembering it. */
+function setGrammarHeight(pixels: number): void {
+  const max = Math.round(window.innerHeight * 0.85);
+  const height = Math.round(clampNumber(pixels, GRAMMAR_MIN_HEIGHT, max));
+  ui.grammarPanel.style.height = `${height}px`;
+  localStorage.setItem(GRAMMAR_HEIGHT_KEY, String(height));
+}
+
+/** Enable dragging (or arrow-keying) the grip above the suggestions panel. */
+function wireGrammarResize(): void {
+  const handle = ui.grammarResize;
+  let dragging = false;
+  let startY = 0;
+  let startHeight = 0;
+
+  handle.addEventListener("pointerdown", (event) => {
+    dragging = true;
+    startY = event.clientY;
+    const rect = ui.grammarPanel.getBoundingClientRect();
+    startHeight = rect.height;
+    ui.grammarPanel.style.height = `${Math.round(rect.height)}px`;
+    handle.classList.add("dragging");
+    try {
+      handle.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic events have no capturable pointer.
+    }
+    event.preventDefault();
+  });
+
+  handle.addEventListener("pointermove", (event) => {
+    if (!dragging) return;
+    setGrammarHeight(startHeight + (startY - event.clientY));
+  });
+
+  const stop = (event: PointerEvent) => {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove("dragging");
+    try {
+      handle.releasePointerCapture(event.pointerId);
+    } catch {
+      // Nothing captured.
+    }
+  };
+  handle.addEventListener("pointerup", stop);
+  handle.addEventListener("pointercancel", stop);
+
+  handle.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    const current = ui.grammarPanel.getBoundingClientRect().height;
+    setGrammarHeight(current + (event.key === "ArrowUp" ? 16 : -16));
+    event.preventDefault();
+  });
+}
+
+/**
+ * Start the app: theme, editor, PDF pane, chrome, wiring, then the first
+ * document. Every step is idempotent so a reload cannot duplicate state.
+ */
+async function boot(): Promise<void> {
+  // A boot failure used to be invisible in release builds (no inspector, and the
+  // menu bar simply never appeared). Surface it in the status bar, and in dev
+  // also as a box, since that is where the detail is wanted.
+  const reportBootError = (message: string): void => {
+    console.error("latexpad boot error:", message);
+    const status = document.getElementById("status");
+    if (status) status.textContent = "Startup error — see console";
+    if (import.meta.env.DEV) {
+      const box = document.createElement("pre");
+      box.style.cssText =
+        "position:fixed;left:8px;bottom:8px;z-index:9999;max-width:70ch;white-space:pre-wrap;" +
+        "background:#3a1d1d;color:#ffb4b4;padding:8px;font:12px monospace;border-radius:4px";
+      box.textContent = `boot error: ${message}`;
+      document.body.append(box);
+    }
+  };
+  window.addEventListener("error", (event) => reportBootError(event.message));
+  window.addEventListener("unhandledrejection", (event) => reportBootError(String(event.reason)));
+  lockDownWebview();
+  // Desktop fonts/accent must land before the first paint of the editor.
+  await applyDesktopTheme();
+  restoreTheme();
+
+  editor = createEditor(ui.editorHost, {
+    onChange: () => {
+      if (applyingText) return;
+      const doc = activeDoc();
+      if (doc) {
+        doc.text = editor.getText();
+        if (!doc.dirty) {
+          doc.dirty = true;
+          renderTabsUI();
+        }
+      }
+      editor.clearHighlight();
+      scheduleLint();
+      scheduleAutoCompile();
+    },
+    onCursor: (line) => {
+      ui.cursorStatus.textContent = `Ln ${line}`;
+    },
+    onCompile: () => void compile(),
+    onSave: () => void saveActive(),
+    onAddWord: (word) => void addWord(word),
+  });
+
+  // The editor is created after restoreTheme(), so it takes the resolved theme here.
+  editor.setTheme(currentTheme());
+
+  pdf = new PdfPane(
+    ui.pdfContainer,
+    (percent) => {
+      ui.pdfZoomBtn.textContent = `${percent}%`;
+      // Keep the field in step unless the user is typing in it.
+      if (document.activeElement !== ui.pdfZoomInput) {
+        ui.pdfZoomInput.value = String(percent);
+      }
+    },
+    (page, hit, point) => jumpToPdfWord(page, hit, point),
+  );
+
+  // Restore the reader's zoom and colour settings before the first compile.
+  ui.pdfInvert.checked = state.settings.pdfInvert;
+  pdf.setInvert(state.settings.pdfInvert);
+  pdf.setZoom(state.settings.pdfZoom);
+  wirePdfZoom();
+
+  sidebar = mountSidebar(ui.tree, {
+    onOpen: (path) => {
+      // Only types the editor and linter understand can be opened as documents.
+      if (!/\.(tex|bib|sty|cls)$/i.test(path)) {
+        setStatus("Only .tex, .bib, .sty and .cls files open in the editor");
+        return;
+      }
+      void openDocument(path);
+    },
+    onToggle: (path) => {
+      if (state.expanded.has(path)) state.expanded.delete(path);
+      else state.expanded.add(path);
+      renderTree();
+    },
+  });
+
+  menubar = mountMenubar(ui.menubar, buildMenus());
+
+  ui.sidebarToggle.addEventListener("click", toggleSidebar);
+  ui.sidebarRefresh.addEventListener("click", () => void refreshTree());
+  ui.themeBtn.addEventListener("click", toggleTheme);
+  ui.compileBtn.addEventListener("click", () => void compile());
+  ui.grammarStatus.addEventListener("click", () => {
+    const show = ui.grammarPanel.hidden;
+    ui.grammarPanel.hidden = !show;
+    if (show && state.diagnostics.length === 0 && state.activePath) scheduleLint();
+  });
+  ui.grammarClose.addEventListener("click", () => {
+    ui.grammarPanel.hidden = true;
+  });
+  ui.dictToggle.addEventListener("click", () => showDictionary(ui.dictView.hidden === true));
+  const submitWord = () => {
+    const word = ui.dictInput.value;
+    ui.dictInput.value = "";
+    void addWord(word);
+  };
+  ui.dictAddBtn.addEventListener("click", submitWord);
+  ui.dictInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      submitWord();
+    }
+  });
+  ui.logClose.addEventListener("click", () => {
+    ui.logPanel.hidden = true;
+  });
+
+  document.addEventListener("keydown", (event) => {
+    const mod = event.ctrlKey || event.metaKey;
+
+    if (event.key === "Escape") {
+      ui.grammarPanel.hidden = true;
+      ui.logPanel.hidden = true;
+      editor.clearHighlight();
+      menubar.close();
+      closeModal();
+    }
+    if (mod && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      void saveActive();
+    }
+    if (mod && event.key.toLowerCase() === "o") {
+      event.preventDefault();
+      void openFolderFlow();
+    }
+    if (mod && event.key.toLowerCase() === "b" && !event.shiftKey) {
+      event.preventDefault();
+      toggleSidebar();
+    }
+    if (mod && event.key.toLowerCase() === "l") {
+      event.preventDefault();
+      void locate();
+    }
+  });
+
+  wireSplitter();
+  wireTabScroll();
+  wireTitlebar();
+  wireGrammarResize();
+
+  const savedHeight = Number(localStorage.getItem(GRAMMAR_HEIGHT_KEY));
+  if (Number.isFinite(savedHeight) && savedHeight >= GRAMMAR_MIN_HEIGHT) {
+    ui.grammarPanel.style.height = `${savedHeight}px`;
+  }
+
+  await loadWords();
+  applySettings();
+
+  ui.engineStatus.textContent = await engineStatus().catch(() => "no engine found");
+
+  const folder = await invokeInitialFolder();
+  if (folder) await loadProject(folder);
+  else setStatus("Ready — open a folder");
+
+  await runDebugHarness();
+}
+
+
+/**
+ * Wait until pdf.js has a page rendered, so probes measure real geometry
+ * instead of racing the first compile. Gives up after ~18 s.
+ */
+async function waitForPdfPage(pageNumber: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (pdf.pagePoints(pageNumber)) return true;
+    await new Promise((resolve) => window.setTimeout(resolve, 300));
+  }
+  return false;
+}
+
+async function invokeInitialFolder(): Promise<string | null> {
+  try {
+    return await invoke<string | null>("initial_folder");
+  } catch {
+    return null;
+  }
+}
+
+void boot();
+
+/**
+ * The headless debug harness.
+ *
+ * Every `LATEXPAD_DEBUG=flag,...` behaviour lives here instead of inside
+ * `boot()`, so startup reads as a plain sequence of steps. Flags drive the UI
+ * the way a user would (open a menu, jump to a line, click in the PDF) and then
+ * print the result into the status bar, which is what lets visual checks run
+ * without synthesising mouse input on the desktop.
+ *
+ * The flags are read once, here, and are unset in normal use.
+ */
+async function runDebugHarness(): Promise<void> {
+  // Split on commas and match exactly: substring tests made `zoomprobe` also
+  // trigger `probe`, and `compile` matched anything containing it.
+  const flags = (await invoke<string>("debug_flags").catch(() => ""))
+    .split(",")
+    .map((f) => f.trim())
+    .filter(Boolean);
+  const has = (flag: string): boolean => flags.includes(flag);
+  const flagValue = (name: string): string | null => {
+    const hit = flags.find((f) => f.startsWith(`${name}:`));
+    return hit ? hit.slice(name.length + 1) : null;
+  };
+  if (has("compile")) void compile();
+  if (has("grammar")) ui.grammarPanel.hidden = false;
+  if (has("light")) setTheme("light");
+  if (has("dark")) setTheme("dark");
+  // Headless split check: `split:0.2` narrows the editor pane without dragging.
+  const splitValue = flagValue("split");
+  if (splitValue !== null) {
+    const ratio = Math.min(0.85, Math.max(0.15, Number(splitValue) || 0.5));
+    const left = ui.workspace.querySelector<HTMLElement>(".editor-pane");
+    if (left) left.style.flex = `0 0 ${ratio * 100}%`;
+  }
+  // Headless check that the window-control permission set actually works:
+  // maximise, read the state, then restore.
+  if (has("wincheck")) {
+    const appWindow = getCurrentWindow();
+    await appWindow.toggleMaximize();
+    const maximised = await appWindow.isMaximized();
+    await appWindow.toggleMaximize();
+    ui.engineStatus.textContent = `wincheck maximized=${maximised}`;
+  }
+  const jumpValue = flagValue("jump");
+  if (jumpValue !== null) {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    editor.jumpToLine(Number(jumpValue));
+  }
+
+  // Headless checks: open a menu or a dialog without synthetic clicks.
+  const menuValue = flagValue("menu");
+  if (menuValue !== null) {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    menubar.open(Number(menuValue));
+  }
+  if (has("modal:settings")) {
+    showSettings();
+    window.setTimeout(() => {
+      const m = document.getElementById("modal");
+      ui.engineStatus.textContent = `modal hidden=${m?.hidden} open=${m?.classList.contains("open")}`;
+    }, 500);
+  }
+  if (has("modal:symbols")) showSymbols();
+  if (has("modal:history")) void showHistory();
+  if (has("modal:words")) showWordCount();
+  if (has("format:bold")) {
+    // Exercises the same wrap() path the Format menu uses.
+    editor.wrap("\\textbf{", "}", "text");
+    ui.engineStatus.textContent = `wrap -> selected "${editor.selectionText()}"`;
+  }
+  if (has("searchdemo")) editor.openSearch();
+  // Headless PDF checks: `pdfzoom:150` / `pdfzoom:fit-height` / `pdfinvert`.
+  const pdfZoomValue = flagValue("pdfzoom");
+  if (pdfZoomValue !== null) {
+    const value = pdfZoomValue;
+    pdf.setZoom(
+      value === "fit-width" || value === "fit-height" ? value : Number(value) || 100,
+    );
+  }
+  if (has("pdfinvert")) {
+    ui.pdfInvert.checked = true;
+    pdf.setInvert(true);
+    state.settings.pdfInvert = true;
+  }
+  if (has("wheelzoom")) {
+    // Ctrl+wheel zoom, driven headlessly: one synthetic pinch-like event.
+    window.setTimeout(() => {
+      const before = pdf.zoomPercent;
+      const pane = ui.pdfContainer.parentElement ?? ui.pdfContainer;
+      pane.dispatchEvent(
+        new WheelEvent("wheel", { deltaY: -120, ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+      window.setTimeout(() => {
+        ui.engineStatus.textContent = `wheelzoom before=${before} after=${pdf.zoomPercent}`;
+      }, 600);
+    }, 2000);
+  }
+  const pdfProbeValue = flagValue("pdfprobe");
+  if (pdfProbeValue !== null) {
+    // Accuracy audit: for a grid of points on the page, reverse to a line and
+    // forward back, reporting the distance in PDF points. A constant offset
+    // means a coordinate convention bug; random spread means bad box matching.
+    const pageNumber = Number(pdfProbeValue) || 1;
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(pageNumber))) {
+          reportProbe("pdfprobe: no page");
+          return;
+        }
+        const base = pdf.pagePoints(pageNumber);
+        const doc = activeDoc();
+        if (!base || !doc) return;
+        const dys: number[] = [];
+        const dxs: number[] = [];
+        const lines = new Set<number>();
+        let misses = 0;
+        let worst = "";
+        for (const fy of [0.2, 0.35, 0.5, 0.65, 0.8]) {
+          for (const fx of [0.3, 0.5, 0.7]) {
+            const x = base.width * fx;
+            const y = base.height * fy;
+            const hit = await syncReverse(pageNumber, x, y);
+            if (!hit) {
+              misses += 1;
+              continue;
+            }
+            const fwd = await syncForward(doc.path, hit.line).catch(() => null);
+            if (!fwd) {
+              misses += 1;
+              continue;
+            }
+            // dy is the accuracy that matters: one line ≈ 12pt apart.
+            const dy = Math.abs(fwd.y - y);
+            const dx = Math.abs(fwd.x - x);
+            dys.push(dy);
+            dxs.push(dx);
+            lines.add(hit.line);
+            if (dy > 14) worst += ` (${fx},${fy})L${hit.line}dy=${dy.toFixed(0)}`;
+          }
+        }
+        const median = (v: number[]) => {
+          const s = [...v].sort((a, b) => a - b);
+          return s.length ? s[Math.floor(s.length / 2)] : -1;
+        };
+        reportProbe(
+          `pdfprobe n=${dys.length} miss=${misses} lines=${lines.size} ` +
+            `medDy=${median(dys).toFixed(1)} maxDy=${Math.max(...dys).toFixed(1)} ` +
+            `medDx=${median(dxs).toFixed(0)}${worst}`,
+        );
+      })();
+    }, 1500);
+  }
+  const pdfClickValue = flagValue("pdfclick");
+  if (pdfClickValue !== null) {
+    // Round-trip check for PDF→source jumps: click at a fraction of the page,
+    // ask SyncTeX for the line, then ask where that line lands and report the
+    // distance in PDF points. Written into the visible status bar.
+    const [pageArg, xArg, yArg] = pdfClickValue.split(":");
+    // SyncTeX and the DOM disagree on page numbering: records are 1-based,
+    // .pdf-page elements are not.
+    const pageNumber = Number(pageArg) || 1;
+    const domIndex = pageNumber - 1;
+    window.setTimeout(() => {
+      void (async () => {
+        let report = "";
+        try {
+          if (!(await waitForPdfPage(pageNumber))) {
+            report =
+              `pdfclick: not ready points=${Boolean(pdf.pagePoints(pageNumber))} ` +
+              `canvas=${Boolean(document.querySelector(".pdf-page canvas"))} ` +
+              `pages=${document.querySelectorAll(".pdf-page").length}`;
+          } else {
+            const base = pdf.pagePoints(pageNumber);
+            const canvas = document.querySelectorAll<HTMLElement>(".pdf-page")[domIndex]
+              ?.querySelector("canvas");
+            if (!base || !canvas) throw new Error("no canvas or page size");
+            const rect = canvas.getBoundingClientRect();
+            const x = base.width * Number(xArg);
+            const y = base.height * Number(yArg);
+            canvas.dispatchEvent(
+              new MouseEvent("click", {
+                clientX: rect.left + rect.width * Number(xArg),
+                clientY: rect.top + rect.height * Number(yArg),
+                bubbles: true,
+              }),
+            );
+            const hit = await syncReverse(pageNumber, x, y);
+            let roundTrip = "fwd=none";
+            if (hit) {
+              const doc = activeDoc();
+              const fwd = doc ? await syncForward(doc.path, hit.line).catch(() => null) : null;
+              if (fwd) {
+                roundTrip =
+                  `fwd=${fwd.x.toFixed(1)},${fwd.y.toFixed(1)} ` +
+                  `dx=${Math.abs(fwd.x - x).toFixed(1)} dy=${Math.abs(fwd.y - y).toFixed(1)}`;
+              }
+            }
+            report =
+              `pdfclick ${x.toFixed(1)},${y.toFixed(1)} → L${hit?.line ?? "?"}:${hit?.column ?? "-"} ` +
+              roundTrip;
+          }
+        } catch (error) {
+          report = `pdfclick ERR ${error instanceof Error ? error.message : String(error)}`;
+        }
+        // Late enough to land after the click handler's own status update.
+        window.setTimeout(() => setStatus(report), 1500);
+      })();
+    }, 1500);
+  }
+  if (has("switchprobe")) {
+    // Compile policy: switching back to an already-built document must not
+    // rebuild the PDF; only the first open does.
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(1))) {
+          reportProbe("switchprobe: no page");
+          return;
+        }
+        const files = state.tree.filter((r) => !r.is_dir && r.name.endsWith(".tex")).slice(0, 2);
+        for (const file of files) await openDocument(file.path);
+        await new Promise((resolve) => window.setTimeout(resolve, 1600));
+        const first = state.docs[0]?.path;
+        const second = state.docs[1]?.path;
+        if (!first || !second) {
+          reportProbe("switchprobe: need two documents");
+          return;
+        }
+        setStatus("switchprobe: baseline");
+        activate(second);
+        await new Promise((resolve) => window.setTimeout(resolve, 900));
+        const away = ui.status.textContent ?? "";
+        activate(first);
+        await new Promise((resolve) => window.setTimeout(resolve, 900));
+        const back = ui.status.textContent ?? "";
+        const compiles = [away, back].filter((text) => text.includes("Compiled")).length;
+        reportProbe(`switchprobe compiles=${compiles} away="${away}" back="${back}"`);
+      })();
+    }, 1200);
+  }
+  if (has("zoomprobe")) {
+    // Camera-zoom check: the page point under a fixed client coordinate must not
+    // drift while the zoom animates and then re-renders.
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(1))) {
+          reportProbe("zoomprobe: no page");
+          return;
+        }
+        const canvas = document.querySelector<HTMLCanvasElement>(".pdf-page canvas");
+        const stack = document.querySelector<HTMLElement>(".pdf-pages");
+        if (!canvas || !stack) {
+          reportProbe("zoomprobe: no canvas");
+          return;
+        }
+        // Start from a known zoom: the saved setting may already be the target,
+        // in which case setZoom() is a no-op and would measure nothing.
+        pdf.setZoom(100);
+        await new Promise((resolve) => window.setTimeout(resolve, 800));
+
+        const canvasNow = document.querySelector<HTMLCanvasElement>(".pdf-page canvas") ?? canvas;
+        const rect = canvasNow.getBoundingClientRect();
+        const anchorPoint = {
+          clientX: rect.left + rect.width * 0.45,
+          clientY: rect.top + rect.height * 0.4,
+        };
+        const before = pdf.pointAt(anchorPoint.clientX, anchorPoint.clientY);
+        const scrollBefore = ui.pdfContainer.scrollTop;
+        pdf.setZoom(150, anchorPoint);
+        await new Promise((resolve) => window.setTimeout(resolve, 80));
+        const midTransform = getComputedStyle(stack).transform;
+        await new Promise((resolve) => window.setTimeout(resolve, 900));
+        const after = pdf.pointAt(anchorPoint.clientX, anchorPoint.clientY);
+        const dx = before && after ? after.x - before.x : Number.NaN;
+        const dy = before && after ? after.y - before.y : Number.NaN;
+        reportProbe(
+          `zoomprobe ${pdf.zoomPercent}% dx=${dx.toFixed(1)} dy=${dy.toFixed(1)} ` +
+            `scroll=${scrollBefore.toFixed(0)}→${ui.pdfContainer.scrollTop.toFixed(0)} ` +
+            `anim=${midTransform !== "none"} settled=${getComputedStyle(stack).transform === "none"}`,
+        );
+      })();
+    }, 1200);
+  }
+  if (has("settleprobe")) {
+    // Samples the visible page width every frame across a zoom and its settle.
+    // A glitch shows up as a jump between consecutive frames (or a width that
+    // overshoots and comes back); a clean swap is monotonic and steady at the end.
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(1))) {
+          reportProbe("settleprobe: no page");
+          return;
+        }
+        pdf.setZoom(100);
+        await new Promise((resolve) => window.setTimeout(resolve, 800));
+        const page = document.querySelector<HTMLElement>(".pdf-page");
+        const canvas = page?.querySelector("canvas");
+        if (!page || !canvas) {
+          reportProbe("settleprobe: no page element");
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const anchorPoint = {
+          clientX: rect.left + rect.width * 0.45,
+          clientY: rect.top + rect.height * 0.4,
+        };
+        const widths: number[] = [];
+        // Re-query every frame: the settle swaps in fresh page elements, so a
+        // captured reference would measure a detached node (width 0).
+        const currentPage = (): HTMLElement | null =>
+          document.querySelector<HTMLElement>(".pdf-page");
+        const sample = (): void => {
+          widths.push(currentPage()?.getBoundingClientRect().width ?? 0);
+        };
+        const started = performance.now();
+        const loop = (): void => {
+          sample();
+          if (performance.now() - started < 600) window.requestAnimationFrame(loop);
+        };
+        pdf.setZoom(150, anchorPoint);
+        window.requestAnimationFrame(loop);
+        await new Promise((resolve) => window.setTimeout(resolve, 900));
+        const final = currentPage()?.getBoundingClientRect().width ?? 0;
+        // A snap-back shows up as width going *down* mid-zoom, or as a step much
+        // larger than the eased ones; a clean swap is monotonic and then flat.
+        let maxDown = 0;
+        const steps: number[] = [];
+        for (let i = 1; i < widths.length; i += 1) {
+          const delta = widths[i] - widths[i - 1];
+          steps.push(Math.abs(delta));
+          if (delta < maxDown) maxDown = delta;
+        }
+        const sorted = [...steps].sort((a, b) => a - b);
+        const medianStep = sorted[Math.floor(sorted.length / 2)] ?? 0;
+        const tail = widths.slice(-20);
+        const tailSpread = tail.length ? Math.max(...tail) - Math.min(...tail) : -1;
+        const overshoot = Math.max(...widths) - final;
+        // A blank frame at the swap would mean the panes were attached before
+        // their canvases were painted; count ink in the top-left region.
+        const swapped = currentPage()?.querySelector("canvas");
+        let ink = -1;
+        if (swapped instanceof HTMLCanvasElement) {
+          const ctx = swapped.getContext("2d");
+          // Sample the whole page on a coarse grid: the top-left corner of a
+          // title page is legitimately blank, so a corner probe proves nothing.
+          const image = ctx?.getImageData(0, 0, swapped.width, swapped.height);
+          if (image) {
+            let dark = 0;
+            let seen = 0;
+            const stepPx = 4 * 4; // 4 logical px between samples
+            for (let y = 0; y < swapped.height; y += stepPx) {
+              for (let x = 0; x < swapped.width; x += stepPx) {
+                const i = (y * swapped.width + x) * 4;
+                seen += 1;
+                if (
+                  image.data[i] < 235 ||
+                  image.data[i + 1] < 235 ||
+                  image.data[i + 2] < 235
+                ) {
+                  dark += 1;
+                }
+              }
+            }
+            ink = seen ? dark / seen : -1;
+          }
+        }
+        reportProbe(
+          `settleprobe frames=${widths.length} medianStep=${medianStep.toFixed(0)}px ` +
+            `maxDown=${maxDown.toFixed(0)}px overshoot=${overshoot.toFixed(0)}px ` +
+            `tailSpread=${tailSpread.toFixed(1)}px final=${final.toFixed(0)}px ` +
+            `ink=${ink.toFixed(3)}`,
+        );
+      })();
+    }, 1200);
+  }
+  if (has("textprobe")) {
+    // Geometry of the PDF text layer, for calibrating word picking.
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(1))) {
+          reportProbe("textprobe: no page");
+          return;
+        }
+        const info = await pdf.debugText(1).catch(() => null);
+        reportProbe(info ?? "textprobe: none");
+      })();
+    }, 1200);
+  }
+  if (has("wordcase")) {
+    // Matching checks for short words: "is" must never match inside "visual".
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(1))) {
+          reportProbe("wordcase: no page");
+          return;
+        }
+        const lineOf = (n: number): string => editor.view.state.doc.line(n).text;
+        const run = (
+          line: number,
+          word: string,
+          ratio?: number,
+          context?: string[],
+        ): string => {
+          const result = editor.selectWordInLine(line, word, ratio, context);
+          const main = editor.view.state.selection.main;
+          const at = editor.view.state.doc.lineAt(main.from);
+          const around = at.text.slice(Math.max(0, main.from - at.from - 8), main.to - at.from + 8);
+          return `${word}@${line}→L${result.line}:${result.selected ? "hit" : "miss"}[${around.trim()}]`;
+        };
+        const parts = [
+          // The real one: "Overleaf is the obvious comparison …"
+          run(42, "is", 0.06, ["Overleaf", "the"]),
+          // No standalone "is" on this line (only inside "visual").
+          run(37, "is"),
+          `L37="${lineOf(37).trim().slice(0, 24)}"`,
+        ];
+        reportProbe(`wordcase ${parts.join(" ; ")}`);
+      })();
+    }, 1200);
+  }
+  if (has("docscan")) {
+    // Sweeps a column of the page and reports, per row, what a double-click
+    // would resolve to: word/math/none, plus the float environment (if any).
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(1))) {
+          reportProbe("docscan: no page");
+          return;
+        }
+        const canvas = document.querySelector<HTMLCanvasElement>(".pdf-page canvas");
+        if (!canvas) {
+          reportProbe("docscan: no canvas");
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const rows: string[] = [];
+        for (let fy = 0.16; fy <= 0.94; fy += 0.04) {
+          const clientX = rect.left + rect.width * 0.5;
+          const clientY = rect.top + rect.height * fy;
+          const point = pdf.pointAt(clientX, clientY);
+          if (!point) continue;
+          const found = await pdf.wordAt(clientX, clientY).catch(() => null);
+          const target = found
+            ? { x: found.hit.rect.x + found.hit.rect.width / 2, y: found.hit.rect.y + found.hit.rect.height / 2 }
+            : point;
+          const reverse = await syncReverse(point.page, target.x, target.y).catch(() => null);
+          const env = reverse ? editor.enclosingFloat(reverse.line) : null;
+          rows.push(
+            `${fy.toFixed(2)}:${found?.hit.kind ?? "none"}:${env?.name ?? "-"}:L${reverse?.line ?? "?"}`,
+          );
+        }
+        reportProbe(`docscan ${rows.join(" ")}`);
+      })();
+    }, 1500);
+  }
+  if (has("mathscan")) {
+    // Finds where formulas sit on the page, so a probe can be aimed at one.
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(1))) {
+          reportProbe("mathscan: no page");
+          return;
+        }
+        const canvas = document.querySelector<HTMLCanvasElement>(".pdf-page canvas");
+        if (!canvas) {
+          reportProbe("mathscan: no canvas");
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const hits: string[] = [];
+        for (let fy = 0.15; fy <= 0.95 && hits.length < 4; fy += 0.02) {
+          for (let fx = 0.2; fx <= 0.82; fx += 0.04) {
+            const found = await pdf
+              .wordAt(rect.left + rect.width * fx, rect.top + rect.height * fy)
+              .catch(() => null);
+            if (!found || found.hit.kind !== "math") continue;
+            hits.push(`y=${fy.toFixed(2)}x=${fx}:"${found.hit.word.slice(0, 18)}"`);
+            break;
+          }
+        }
+        reportProbe(`mathscan hits=${hits.length} ${hits.join(" ; ")}`);
+      })();
+    }, 1200);
+  }
+  const mathValue = flagValue("mathprobe");
+  if (mathValue !== null) {
+    // Double-click on a formula: the PDF side must report kind=math with a run,
+    // and the editor must select the maths source, not one glyph.
+    const [pageArg, xArg, yArg] = mathValue.split(":");
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(Number(pageArg) || 1))) {
+          reportProbe("mathprobe: no page");
+          return;
+        }
+        const canvas = document.querySelector<HTMLCanvasElement>(".pdf-page canvas");
+        if (!canvas) {
+          reportProbe("mathprobe: no canvas");
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const clientY = rect.top + rect.height * Number(yArg);
+        let clientX = rect.left + rect.width * Number(xArg);
+        let direct = await pdf.wordAt(clientX, clientY).catch(() => null);
+        // `x=*` hunts along the row for a formula, so a probe need not guess
+        // exactly where the equation starts.
+        if (xArg === "*") {
+          for (let fx = 0.25; fx <= 0.78; fx += 0.03) {
+            const candidateX = rect.left + rect.width * fx;
+            const candidate = await pdf.wordAt(candidateX, clientY).catch(() => null);
+            if (candidate?.hit.kind === "math") {
+              clientX = candidateX;
+              direct = candidate;
+              break;
+            }
+          }
+        }
+        canvas.dispatchEvent(
+          new MouseEvent("dblclick", { clientX, clientY, bubbles: true }),
+        );
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        const selected = editor.selectionText().replace(/\s+/g, " ").trim().slice(0, 70);
+        const gutter = document.querySelector(".cm-activeLineGutter")?.textContent?.trim() ?? "?";
+        // Bring the marker into view before measuring: the page can be taller
+        // than the pane at high zoom.
+        document.querySelector<HTMLElement>(".pdf-hit")?.scrollIntoView({ block: "center" });
+        await new Promise((resolve) => window.setTimeout(resolve, 250));
+        const mark = document.querySelector<HTMLElement>(".pdf-hit");
+        const markRect = mark && !mark.hidden ? mark.getBoundingClientRect() : null;
+        reportProbe(
+          `mathprobe kind=${direct?.hit.kind ?? "-"} run="${direct?.hit.word ?? "-"}" ` +
+            `line=${gutter} sel="${selected}" ` +
+            (markRect
+              ? `mark=${Math.round(markRect.left)},${Math.round(markRect.top)} ` +
+                `${Math.round(markRect.width)}x${Math.round(markRect.height)}`
+              : "mark=none"),
+        );
+      })();
+    }, 1200);
+  }
+  const flashValue = flagValue("wordflash");
+  if (flashValue !== null) {
+    // Holds the word marker on screen (re-flashed) so a screenshot can judge it.
+    const [pageArg, xArg, yArg] = flashValue.split(":");
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(Number(pageArg) || 1))) {
+          reportProbe("wordflash: no page");
+          return;
+        }
+        const canvas = document.querySelector<HTMLCanvasElement>(".pdf-page canvas");
+        if (!canvas) {
+          reportProbe("wordflash: no canvas");
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const found = await pdf
+          .wordAt(rect.left + rect.width * Number(xArg), rect.top + rect.height * Number(yArg))
+          .catch(() => null);
+        if (!found) {
+          reportProbe("wordflash: no word");
+          return;
+        }
+        const paint = (): void => {
+          pdf.flash(found.page, found.hit.rect);
+          window.setTimeout(paint, 500);
+        };
+        paint();
+        reportProbe(`wordflash "${found.hit.word}"`);
+      })();
+    }, 1200);
+  }
+  const scanValue = flagValue("wordscan");
+  if (scanValue !== null) {
+    // Sweeps the page for one word and reports where the text layer finds it,
+    // with the printed neighbours, so a double-click probe can be aimed at it.
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(1))) {
+          reportProbe("wordscan: no page");
+          return;
+        }
+        const canvas = document.querySelector<HTMLCanvasElement>(".pdf-page canvas");
+        if (!canvas) {
+          reportProbe("wordscan: no canvas");
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const wanted = scanValue.toLowerCase();
+        const hits: string[] = [];
+        for (let fy = 0.15; fy <= 0.95 && hits.length < 4; fy += 0.02) {
+          for (const fx of [0.35, 0.55, 0.75]) {
+            const found = await pdf
+              .wordAt(rect.left + rect.width * fx, rect.top + rect.height * fy)
+              .catch(() => null);
+            if (!found || found.hit.word.toLowerCase() !== wanted) continue;
+            hits.push(`y=${fy.toFixed(2)} x=${fx} ctx=${found.hit.context.join("|")}`);
+            break;
+          }
+        }
+        reportProbe(`wordscan "${scanValue}" hits=${hits.length} ${hits.join(" ; ")}`);
+      })();
+    }, 1200);
+  }
+  const wordValue = flagValue("wordprobe");
+  if (wordValue !== null) {
+    // Double-click check: the word under the pointer must end up selected in the
+    // editor, with the status naming the line.
+    const [pageArg, xArg, yArg] = wordValue.split(":");
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(Number(pageArg) || 1))) {
+          reportProbe("wordprobe: no page");
+          return;
+        }
+        const canvas = document.querySelector<HTMLCanvasElement>(".pdf-page canvas");
+        if (!canvas) {
+          reportProbe("wordprobe: no canvas");
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const clientX = rect.left + rect.width * Number(xArg);
+        const clientY = rect.top + rect.height * Number(yArg);
+        // Direct lookup first: separates "text layer not found" from "the event
+        // never reached the page".
+        const direct = await pdf.wordAt(clientX, clientY).catch(() => null);
+        canvas.dispatchEvent(
+          new MouseEvent("dblclick", { clientX, clientY, bubbles: true }),
+        );
+        await new Promise((resolve) => window.setTimeout(resolve, 1200));
+        const selected = editor.selectionText().replace(/\s+/g, " ").trim();
+        const gutter = document.querySelector(".cm-activeLineGutter")?.textContent?.trim() ?? "?";
+        reportProbe(
+          `wordprobe direct="${direct?.hit.word ?? "-"}" sel="${selected}" ` +
+            `line=${gutter} status="${ui.status.textContent ?? ""}"`,
+        );
+      })();
+    }, 1200);
+  }
+  if (has("hscroll")) {
+    // Both ends of the horizontal scroll must leave the same gutter, otherwise
+    // the page looks flush-left when zoomed in and padded when scrolled right.
+    window.setTimeout(() => {
+      void (async () => {
+        if (!(await waitForPdfPage(1))) {
+          reportProbe("hscroll: no page");
+          return;
+        }
+        const pane = ui.pdfContainer;
+        const page = pane.querySelector<HTMLElement>(".pdf-page");
+        if (!page) {
+          reportProbe("hscroll: no page element");
+          return;
+        }
+        pane.scrollLeft = 0;
+        await new Promise((resolve) => window.requestAnimationFrame(resolve));
+        const leftGap = page.getBoundingClientRect().left - pane.getBoundingClientRect().left;
+        pane.scrollLeft = pane.scrollWidth;
+        await new Promise((resolve) => window.requestAnimationFrame(resolve));
+        const rightGap = pane.getBoundingClientRect().right - page.getBoundingClientRect().right;
+        reportProbe(
+          `hscroll left=${leftGap.toFixed(0)} right=${rightGap.toFixed(0)} ` +
+            `sw=${pane.scrollWidth} cw=${pane.clientWidth} max=${pane.scrollLeft.toFixed(0)}`,
+        );
+      })();
+    }, 1200);
+  }
+  if (has("pdfzoommenu")) {
+    ui.pdfZoomMenu.hidden = false;
+    ui.pdfZoomInput.value = String(pdf.zoomPercent);
+    showPdfToolbar(); // the pill fades, so the flag has to reveal it too
+  }
+  if (has("zoomfade")) {
+    // Verifies the idle fade without a mouse: shown now, gone after ~3 s.
+    showPdfToolbar();
+    window.setTimeout(() => {
+      const rect = ui.pdfToolbar.getBoundingClientRect();
+      const paneEl = ui.pdfContainer.parentElement as HTMLElement | null;
+      const paneRect = paneEl?.getBoundingClientRect();
+      const contRect = ui.pdfContainer.getBoundingClientRect();
+      ui.engineStatus.textContent =
+        `zoomfade vis=${ui.pdfToolbar.classList.contains("is-visible")} ` +
+        `tb=${Math.round(rect.left)},${Math.round(rect.top)} ` +
+        `pane=${Math.round(paneRect?.left ?? -1)}/${Math.round(paneRect?.width ?? -1)} ` +
+        `cont=${Math.round(contRect.left)}/${Math.round(contRect.width)} ` +
+        `ws=${Math.round(ui.workspace.getBoundingClientRect().width)} ` +
+        `pos=${paneEl ? getComputedStyle(paneEl).position : "?"}`;
+    }, 3000);
+  }
+  if (has("pdfinfo")) {
+    // Deferred so it reports the state after the first render, not before it.
+    window.setTimeout(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>(".pdf-page canvas");
+      ui.engineStatus.textContent =
+        `pdfinfo zoom=${pdf.zoomMode} pct=${pdf.zoomPercent} ` +
+        `menuHidden=${ui.pdfZoomMenu.hidden} settings=${state.settings.pdfZoom} ` +
+        `pages=${pdf.pageCount} canvasW=${Math.round(canvas?.getBoundingClientRect().width ?? -1)} ` +
+        `paneW=${ui.pdfContainer.clientWidth}`;
+    }, 2500);
+  }
+  if (has("lintdemo")) {
+    // Non-blocking on purpose: awaiting here would stall boot, the document
+    // would never open and the linter would never produce anything to hover.
+    let waited = 0;
+    const timer = window.setInterval(() => {
+      waited += 400;
+      const first = state.diagnostics[0];
+      if (first) {
+        window.clearInterval(timer);
+        editor.showHoverAt(first.start + 1);
+        window.setTimeout(() => {
+          const panel = document.querySelector(".cm-tooltip-lint");
+          ui.engineStatus.textContent = `lintdemo tip=${panel ? "shown" : "none"}`;
+        }, 400);
+      } else if (waited > 8000) {
+        window.clearInterval(timer);
+        ui.engineStatus.textContent = "lintdemo no-diagnostics";
+      }
+    }, 400);
+  }
+  if (has("searchinfo")) {
+    editor.openSearch();
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const panel = document.querySelector<HTMLElement>(".cm-panel.cm-search");
+    const input = panel?.querySelector<HTMLElement>('input[name="search"]');
+    const button = panel?.querySelector<HTMLElement>('.cm-button[name="next"]');
+    const label = panel?.querySelector<HTMLElement>("label");
+    const h = (el?: HTMLElement | null): number => Math.round(el?.getBoundingClientRect().height ?? -1);
+    ui.engineStatus.textContent =
+      `searchinfo w=${Math.round(panel?.getBoundingClientRect().width ?? -1)} ` +
+      `input=${h(input)} button=${h(button)} label=${h(label)} labels=${
+        panel?.querySelectorAll("label").length ?? 0
+      } blur=${panel ? getComputedStyle(panel).backdropFilter || "none" : "?"}`;
+  }
+  if (has("mathdemo")) {
+    // Opens the KaTeX tooltip through CodeMirror's own activateHover path, so
+    // the check exercises the same code the pointer hover uses.
+    const line = editor.view.state.doc.line(17);
+    const index = line.text.indexOf("$");
+    const opened = index >= 0 ? editor.showMathTooltipAt(line.from + index + 1) : false;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const tip = document.querySelector(".math-tooltip");
+    ui.engineStatus.textContent = `mathdemo opened=${opened} tooltip=${
+      tip ? "shown" : "none"
+    } katex=${tip ? tip.querySelectorAll(".katex").length : 0}`;
+  }
+  if (has("twotabs")) {
+    const files = state.tree.filter((r) => !r.is_dir && r.name.endsWith(".tex")).slice(0, 3);
+    for (const file of files) await openDocument(file.path);
+    ui.engineStatus.textContent = state.docs
+      .map((d) => `${d.name}:${d.dirty ? "DIRTY" : "clean"}`)
+      .join(" · ");
+  }
+  // Last-word probe: everything that other flags overwrite in the status bar.
+  if (has("probe")) {
+    const appWindow = getCurrentWindow();
+    await appWindow.toggleMaximize();
+    const maximised = await appWindow.isMaximized();
+    await appWindow.toggleMaximize();
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const appEl = document.getElementById("app");
+    ui.engineStatus.textContent =
+      `probe max=${maximised} fade=${ui.tabsWrap.dataset.fade || "none"} ` +
+      `tabs=${ui.tabs.scrollWidth}/${ui.tabs.clientWidth} ` +
+      `radius=${appEl ? getComputedStyle(appEl).borderRadius : "?"}`;
+  }
+  if (has("seldemo")) {
+    // Selects a word programmatically and scrolls to it: isolates rendering
+    // (is the highlight visible?) from the mouse gesture itself.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const view = editor.view;
+    const text = view.state.doc.toString();
+    const start = text.indexOf("Introduction");
+    if (start >= 0) {
+      const from = start;
+      const to = start + "Introduction".length;
+      view.dispatch({
+        selection: { anchor: from, head: to },
+        effects: EditorView.scrollIntoView(from, { y: "center" }),
+      });
+      view.focus();
+      const span = document.querySelector<HTMLElement>(".cm-selectedText");
+      const rect = span?.getBoundingClientRect();
+      const colour = span ? getComputedStyle(span).backgroundColor : "none";
+      const lineEl = span?.closest(".cm-line") as HTMLElement | null;
+      const lineHeight = lineEl ? getComputedStyle(lineEl).lineHeight : "?";
+      ui.engineStatus.textContent = `seldemo bg=${colour} sel=${Math.round(
+        rect?.height ?? -1,
+      )}px lh=${lineHeight}`;
+    }
+  }
+  if (has("hittest")) {
+    // Round-trips a coordinate through CodeMirror's hit-testing, which is what
+    // mouse selection uses: coordsAtPos(pos) → posAtCoords(...) must be pos.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const view = editor.view;
+    const doc = view.state.doc;
+    const text = doc.toString();
+    const start = text.indexOf("Introduction");
+    if (start >= 0) {
+      const coords = view.coordsAtPos(start + 2);
+      if (coords) {
+        const probe = {
+          x: coords.left + 2,
+          y: coords.top + Math.max(2, (coords.bottom - coords.top) / 2),
+        };
+        const got = view.posAtCoords(probe);
+        const dom = view.dom.getBoundingClientRect();
+        const content = view.contentDOM.getBoundingClientRect();
+        ui.engineStatus.textContent = `hittest want=${start + 2} got=${got} domx=${Math.round(
+          dom.left,
+        )} contentx=${Math.round(content.left)} probe=${Math.round(probe.x)},${Math.round(
+          probe.y,
+        )}`;
+      }
+    }
+  }
+  if (has("shifttest")) {
+    // Moving the caret must not change the editor height: an earlier build
+    // toggled the equation strip, which shifted text under an active drag.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const before = ui.editorHost.getBoundingClientRect().height;
+    const line = editor.view.state.doc.line(17);
+    const index = line.text.indexOf("$");
+    editor.view.dispatch({
+      selection: { anchor: line.from + (index >= 0 ? index + 1 : 1) },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const after = ui.editorHost.getBoundingClientRect().height;
+    ui.engineStatus.textContent = `shifttest before=${Math.round(before)} after=${Math.round(
+      after,
+    )} delta=${Math.round(after - before)}`;
+  }
+  if (has("dragtest")) {
+    // Simulates a mouse drag across a word and reports what got selected, so
+    // hit-testing can be checked without touching the real pointer.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const view = editor.view;
+    const text = view.state.doc.toString();
+    const start = text.indexOf("Introduction");
+    if (start >= 0) {
+      const a = view.coordsAtPos(start + 1);
+      const b = view.coordsAtPos(start + 9);
+      if (a && b) {
+        const content = view.contentDOM;
+        const base = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0,
+          buttons: 1,
+          clientY: a.top + 4,
+          clientX: a.left,
+        };
+        content.dispatchEvent(new MouseEvent("mousedown", base));
+        content.dispatchEvent(new MouseEvent("mousemove", { ...base, clientX: b.left }));
+        content.dispatchEvent(
+          new MouseEvent("mouseup", { ...base, clientX: b.left, buttons: 0 }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        ui.engineStatus.textContent = `dragtest sel="${editor.selectionText()}"`;
+      }
+    }
+  }
+  if (has("dump")) {
+    const sidebarEl = document.querySelector<HTMLElement>("#sidebar");
+    ui.engineStatus.textContent = `sb=${sidebarEl?.offsetWidth ?? -1} collapsed=${sidebarEl?.classList.contains("collapsed")} open=${state.settings.sidebarOpen} rows=${state.tree.length}`;
+  }
+}

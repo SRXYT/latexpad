@@ -1,0 +1,1804 @@
+/*
+ * Colours live in variables so one attribute on <html> switches the whole app.
+ * Every rule that sets a background also sets a matching text colour, which is
+ * what keeps text readable in both themes.
+ */
+
+:root,
+[data-theme="light"] {
+  /* Tells the webview to draw *native* widgets (select popups, scrollbars,
+     form controls) in the light palette. */
+  color-scheme: light;
+  --bg: #ffffff;
+  --panel: #f7f7f8;
+  --panel-2: #efeff1;
+  --text: #1d1d1f;
+  --muted: #6b6b73;
+  --border: #d9d9de;
+  --accent: #2f6fed;
+  --accent-text: #ffffff;
+  --selection: #ffe58a;
+  --error: #b3261e;
+  /* Tooltip surfaces sit above panels, so they need their own elevation. */
+  --tooltip-bg: #ffffff;
+  --tooltip-border: #b9b9c4;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark; /* native controls follow the theme, not the OS */
+  --bg: #1b1b1e;
+  --panel: #232327;
+  --panel-2: #2b2b31;
+  --text: #e7e7ea;
+  --muted: #9a9aa3;
+  --border: #3a3a42;
+  --accent: #6f9bff;
+  --accent-text: #10131a;
+  --selection: #6b5a1f;
+  --error: #ff8a80;
+  --tooltip-bg: #383844;
+  --tooltip-border: #616173;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Panels use `display: flex`, which outranks the browser's [hidden] rule —
+   without this, setting hidden = true leaves them visible. */
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  /* Transparent so the rounded corners below show the desktop through them. */
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-ui, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: 14px;
+  /* Greyscale antialiasing where the platform honours it; subpixel AA on
+     dark backgrounds is what produced the coloured fringes on button text. */
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+#app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  /* The window is undecorated and transparent, so the app paints its own
+     surface — and rounds it, like a GTK window with client-side decoration. */
+  background: var(--bg);
+  border-radius: 10px;
+  overflow: hidden;
+}
+body.maximized #app {
+  border-radius: 0;
+}
+
+/* ---------- toolbar ---------- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+}
+
+.btn {
+  font: inherit;
+  font-size: 13px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  cursor: pointer;
+}
+.btn:hover {
+  background: var(--panel-2);
+}
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+.btn.ghost {
+  /* Solid, not transparent: a transparent button on a dark bar is what made
+     the text look colour-fringed. */
+  background: var(--panel);
+}
+.btn.ghost:hover {
+  background: var(--panel-2);
+}
+.btn.tiny {
+  font-size: 12px;
+  padding: 2px 8px;
+}
+
+.file-slot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.file-select {
+  font: inherit;
+  font-size: 13px;
+  max-width: 260px;
+  padding: 5px 26px 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background-color: var(--bg);
+  color: var(--text);
+  /* Drop the native widget: WebKit paints it with the OS theme (white in dark
+     mode). The chevron is drawn as a background image instead. */
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath fill='%238a8a94' d='M0 0h10L5 6z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+}
+
+.file-select option {
+  background: var(--panel);
+  color: var(--text);
+}
+
+.dirty-dot {
+  color: var(--accent);
+  font-size: 18px;
+  line-height: 1;
+}
+
+.spacer {
+  flex: 1 1 auto;
+}
+
+/* ---------- workspace ---------- */
+
+.workspace {
+  flex: 1 1 auto;
+  display: flex;
+  min-height: 0;
+  background: var(--bg);
+}
+
+.pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.editor-pane {
+  /* Matches .pdf-pane: equal share of the row, content cannot widen it. */
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.pdf-pane {
+  /* Basis 0, not 50%: a percentage basis still lets min-content (the PDF canvas
+     at high zoom) widen the pane past the window. */
+  flex: 1 1 0;
+  min-width: 0;
+  background: var(--panel);
+}
+
+.divider {
+  width: 5px;
+  cursor: col-resize;
+  background: var(--border);
+  flex: 0 0 auto;
+}
+
+#editor {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* CodeMirror fills the pane and scrolls internally. */
+.cm-editor {
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+}
+.cm-scroller {
+  font-family: var(--font-mono, "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--editor-font-size, 14px);
+  line-height: 1.55;
+}
+.cm-gutters {
+  background: var(--panel);
+  color: var(--muted);
+  border-right: 1px solid var(--border);
+}
+.cm-activeLine {
+  background: var(--panel-2);
+}
+.cm-activeLineGutter {
+  background: var(--panel-2);
+  color: var(--text);
+}
+.cm-selectionBackground,
+.cm-focused .cm-selectionBackground {
+  background: var(--selection) !important;
+}
+.cm-line.HighlightedSourceLine {
+  background: var(--selection);
+}
+
+.empty-state {
+  margin: auto;
+  text-align: center;
+  color: var(--muted);
+  padding: 24px;
+}
+.empty-title {
+  font-size: 15px;
+  margin: 0 0 6px;
+  color: var(--text);
+}
+.empty-hint {
+  margin: 0;
+  font-size: 13px;
+}
+
+/* ---------- PDF ---------- */
+
+.pdf-container {
+  flex: 1 1 auto;
+  overflow: auto;
+  /* Reserve the scrollbar track: without it a scrollbar appearing mid-zoom
+     narrows clientWidth, which changes what "fit width" resolves to and makes
+     the settled page jump a few pixels. */
+  scrollbar-gutter: stable;
+  /* Padding lives on the page stack, so the stack can be scaled as one unit
+     during a zoom animation without shifting the scroll origin. */
+  padding: 0;
+}
+
+.pdf-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 16px;
+  /* Padding here (not on the scroll container) plus `fit-content` width: the
+     stack's own border box then carries the gutter, so the trailing margin is
+     part of the scrollable width in every engine. With a plain block stack the
+     end padding of overflowing content gets dropped and the last page ends
+     flush against the pane while the first one has its gutter. */
+  width: fit-content;
+  min-width: 100%;
+  padding: 16px;
+  /* pdf.ts sets the origin per gesture so zooming pivots on the pointer. */
+  transform-origin: 0 0;
+}
+
+/* Promoted to its own layer only while a zoom is animating. */
+.pdf-pages.is-zooming {
+  will-change: transform;
+}
+
+/* `align-items: flex-start` + auto margins: centred while the page fits, left
+   edge reachable once it is wider than the pane. */
+.pdf-pages > .pdf-page {
+  margin-inline: auto;
+}
+
+.pdf-page {
+  position: relative;
+  background: #ffffff;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.25);
+  line-height: 0;
+}
+
+.pdf-page canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* Marker drawn over the page: a word after a double-click, or a line after
+   "locate". Rounded, tinted and softly haloed so it reads as a highlight rather
+   than a debug box. */
+.pdf-hit {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 5px;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 80%, transparent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 10%, transparent);
+  transition: opacity 0.12s ease;
+}
+
+.pdf-hit.is-word {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 90%, transparent);
+  box-shadow:
+    0 0 0 2.5px color-mix(in srgb, var(--accent) 20%, transparent),
+    0 4px 14px rgba(0, 0, 0, 0.18);
+  animation: pdf-word-pop 180ms cubic-bezier(0.2, 0.9, 0.3, 1.15);
+}
+
+@keyframes pdf-word-pop {
+  from {
+    transform: scale(0.9);
+    opacity: 0.3;
+  }
+  60% {
+    transform: scale(1.04);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+/* ---------- bottom panels ---------- */
+
+.grammar-panel,
+.log-panel {
+  max-height: 26vh;
+  overflow: auto;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+}
+
+/* The grammar panel has a drag handle, so it scrolls internally instead of
+   growing: the header stays put and only the list scrolls. */
+.grammar-panel {
+  display: flex;
+  flex-direction: column;
+  /* flex: none so the height we set is the height that is drawn; a shrinkable
+     item made the handle slip below the pointer on the first move. */
+  flex: 0 0 auto;
+  height: 26vh;
+  min-height: 80px;
+  max-height: 85vh;
+  overflow: hidden;
+}
+
+.grammar-panel .grammar-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+}
+
+.panel-resize {
+  flex: 0 0 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 9px;
+  cursor: row-resize;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  touch-action: none;
+}
+
+/* Visible grip so the handle reads as draggable, not as a stray border. */
+.panel-resize::before {
+  content: "";
+  width: 48px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--muted);
+  opacity: 0.8;
+}
+
+.panel-resize:hover,
+.panel-resize:focus-visible,
+.panel-resize.dragging {
+  outline: none;
+}
+.panel-resize:hover::before,
+.panel-resize:focus-visible::before,
+.panel-resize.dragging::before {
+  background: var(--accent);
+  opacity: 1;
+}
+
+.panel-head {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  padding: 6px 10px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.grammar-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.grammar-item {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+}
+.grammar-item:hover {
+  background: var(--panel-2);
+}
+.grammar-line {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 44px;
+  font-size: 12px;
+}
+.grammar-msg {
+  flex: 1 1 auto;
+  font-size: 13px;
+}
+.grammar-kind {
+  font-size: 11px;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.log-panel pre {
+  margin: 0;
+  padding: 10px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  white-space: pre-wrap;
+  color: var(--text);
+}
+
+/* ---------- status bar ---------- */
+
+.statusbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.status-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Spelling & grammar lives in the status bar; it is a button so the panel can
+   be opened from there. */
+.status-grammar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: inherit;
+  font-size: 12px;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.status-grammar:hover {
+  color: var(--text);
+  border-color: var(--border);
+  background: var(--panel-2);
+}
+
+.grammar-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+/* Animated while Harper is running, so a slow first pass is visible. */
+.grammar-icon.spinning {
+  border: 2px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: grammar-spin 0.8s linear infinite;
+}
+
+@keyframes grammar-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.muted {
+  color: var(--muted);
+}
+
+/* ---------- CodeMirror lint popovers ---------- */
+
+/* Frosted-glass tooltips, matching the find island: a semi-transparent fill over
+   a blurred backdrop, a hairline border and a soft drop shadow. The inner layers
+   stay transparent so the blur is what separates the popover from the code. */
+.cm-editor .cm-tooltip {
+  background-color: color-mix(in srgb, var(--tooltip-bg) 58%, transparent) !important;
+  background-image: none !important;
+  -webkit-backdrop-filter: blur(12px) saturate(125%);
+  backdrop-filter: blur(12px) saturate(125%);
+  color: var(--text);
+  border: 1px solid color-mix(in srgb, var(--tooltip-border) 60%, transparent);
+  border-radius: 10px;
+  box-shadow:
+    0 12px 28px rgba(0, 0, 0, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  font-family: var(--font-ui, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: 12.5px;
+  line-height: 1.45;
+  opacity: 1 !important;
+  overflow: hidden;
+}
+
+/* Inner wrappers must not paint their own fill or the glass disappears. */
+.cm-editor .cm-tooltip > *,
+.cm-editor .cm-tooltip ul,
+.cm-editor .cm-tooltip li,
+.cm-editor .cm-tooltip .cm-tooltip-section {
+  background-color: transparent !important;
+  opacity: 1 !important;
+}
+
+.cm-editor .cm-tooltip-arrow {
+  display: none;
+}
+
+.cm-editor .cm-tooltip-lint {
+  padding: 3px;
+  max-width: 380px;
+}
+
+.cm-editor .cm-diagnostic {
+  padding: 7px 10px;
+  border-left: 3px solid var(--border);
+}
+
+/* The action buttons are `button.cm-diagnosticAction` siblings inside the
+   diagnostic, laid out inline by CodeMirror's own theme — which packs them
+   tight. Give each one real padding, a border and breathing room, and let them
+   wrap with a row gap instead of colliding. */
+.cm-editor .cm-diagnosticAction {
+  display: inline-flex;
+  align-items: center;
+  margin: 6px 6px 0 0;
+  padding: 3px 10px;
+  min-height: 24px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--panel-2) 88%, transparent);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+}
+.cm-editor .cm-diagnosticAction:last-child {
+  margin-right: 0;
+}
+.cm-editor .cm-diagnosticAction:hover {
+  background: var(--bg);
+  border-color: var(--accent);
+}
+
+.cm-editor .cm-diagnosticText {
+  display: block;
+  margin-bottom: 2px;
+}
+
+.cm-editor .cm-diagnostic-error {
+  border-left-color: #e5484d;
+}
+.cm-editor .cm-diagnostic-warning {
+  border-left-color: #d97706;
+}
+.cm-editor .cm-diagnostic-info {
+  border-left-color: var(--accent);
+}
+
+.cm-editor .cm-diagnosticSource {
+  color: var(--muted);
+}
+
+/* "Add to dictionary" is not a correction: give it its own full-width row, a
+   dashed outline and the accent colour, so it reads as a different action. */
+.cm-editor .cm-diagnosticAction.cm-diagnosticAction-dict {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  margin: 9px 0 1px;
+  padding: 4px 10px;
+  border: 1px dashed var(--tooltip-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent);
+  font-weight: 500;
+}
+.cm-editor .cm-diagnosticAction.cm-diagnosticAction-dict:hover {
+  background: transparent;
+  border-color: var(--accent);
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+/* ---------- spell-check underlines ---------- */
+
+/* Spelling = red wave, grammar = CodeMirror's amber default. */
+.cm-lintRange-error {
+  background-repeat: repeat-x;
+  background-position: left bottom;
+  background-size: 6px 3px;
+  padding-bottom: 1px;
+}
+
+[data-theme="light"] .cm-lintRange-error {
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='3' viewBox='0 0 6 3'%3E%3Cpath d='M0 2 Q1.5 0 3 2 T6 2' fill='none' stroke='%23d92b2b' stroke-width='1'/%3E%3C/svg%3E");
+}
+
+[data-theme="dark"] .cm-lintRange-error {
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='3' viewBox='0 0 6 3'%3E%3Cpath d='M0 2 Q1.5 0 3 2 T6 2' fill='none' stroke='%23ff6b6b' stroke-width='1'/%3E%3C/svg%3E");
+}
+
+/* ---------- personal dictionary ---------- */
+
+.dict-view {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 10px;
+}
+
+.dict-add {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.dict-input {
+  flex: 1 1 auto;
+  font: inherit;
+  font-size: 13px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+}
+.dict-input::placeholder {
+  color: var(--muted);
+}
+.dict-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.dict-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dict-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.dict-remove {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 4px;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.dict-remove:hover {
+  color: var(--error);
+  background: var(--bg);
+}
+
+.dict-empty {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* "+ dictionary" affordance on spelling rows. */
+.grammar-add {
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  padding: 1px 6px;
+  cursor: pointer;
+}
+.grammar-add:hover {
+  color: var(--text);
+  border-color: var(--accent);
+  background: var(--bg);
+}
+
+.btn.tiny.active {
+  border-color: var(--accent);
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* ================= shell: sidebar, menus, tabs, modal ================= */
+
+.body {
+  flex: 1 1 auto;
+  display: flex;
+  min-height: 0;
+}
+
+/* hamburger icon */
+.icon-bars {
+  display: block;
+  width: 14px;
+  height: 2px;
+  background: currentColor;
+  position: relative;
+}
+.icon-bars::before,
+.icon-bars::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  width: 14px;
+  height: 2px;
+  background: currentColor;
+}
+.icon-bars::before { top: -5px; }
+.icon-bars::after { top: 5px; }
+
+.btn.icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* Square icon button (was a pill): fixed box keeps the glyph centred whatever
+     the icon inside is. */
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 8px;
+}
+.btn.icon.small {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+/* ---------- menu bar ---------- */
+.menubar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  position: relative;
+}
+
+.menu-btn {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 4px 9px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.menu-btn:hover,
+.menu-btn.active {
+  background: var(--panel-2);
+}
+
+.menu-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  min-width: 235px;
+  padding: 6px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+  z-index: 60;
+  opacity: 0;
+  transform: translateY(-4px) scale(0.98);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.menu-dropdown.open {
+  opacity: 1;
+  transform: none;
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 6px 8px;
+  cursor: pointer;
+  text-align: left;
+}
+.menu-item:hover:not(:disabled) {
+  background: var(--panel-2);
+}
+.menu-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.menu-check {
+  width: 14px;
+  color: var(--accent);
+  font-size: 12px;
+}
+.menu-label {
+  flex: 1 1 auto;
+}
+.menu-hint {
+  color: var(--muted);
+  font-size: 11px;
+}
+.menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border);
+}
+
+/* ---------- sidebar ---------- */
+.sidebar {
+  width: 240px;
+  flex: 0 0 240px;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  overflow: hidden;
+  transition: flex-basis 0.18s ease, width 0.18s ease, opacity 0.18s ease;
+}
+.sidebar.collapsed {
+  flex-basis: 0;
+  width: 0;
+  opacity: 0;
+  border-right-width: 0;
+}
+
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.sidebar-title {
+  flex: 1 1 auto;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 4px 0;
+}
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: transparent;
+  border: none;
+  padding: 5px 8px;
+  cursor: pointer;
+  text-align: left;
+  animation: row-in 0.14s ease-out;
+}
+.tree-row:hover {
+  background: var(--panel-2);
+}
+.tree-row.active {
+  background: var(--panel-2);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.tree-row.other {
+  color: var(--muted);
+}
+.tree-marker {
+  width: 12px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.tree-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tree-empty {
+  margin: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+@keyframes row-in {
+  from {
+    opacity: 0;
+    transform: translateX(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---------- tabs ---------- */
+.tabs {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  /* Height grows with the scrollbar instead of clipping the tabs: WebKitGTK
+     scrollbars take layout space, so a hard height hid the tab whenever the
+     editor pane was narrowed and the strip started to overflow. */
+  min-height: 37px;
+  box-sizing: border-box;
+  padding: 4px 6px 0;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* No visible scrollbar: GTK uses overlay scrollbars here, so a 6px bar would
+     float on top of the lower edge of the tabs and steal their clicks. The
+     strip scrolls with the wheel instead (see wireTabScroll). */
+  scrollbar-width: none;
+}
+.tabs::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+.tab {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  /* Tabs share the strip: they shrink toward 72px before the strip starts to
+     scroll, so a narrow editor pane still shows its tab in full. */
+  flex: 0 1 150px;
+  min-width: 72px;
+  max-width: 150px;
+  /* Fixed height so every tab is the same size regardless of file name, dirty
+     dot or close button. */
+  height: 32px;
+  min-height: 32px;
+  max-height: 32px;
+  box-sizing: border-box;
+  overflow: hidden;
+  padding: 0 10px;
+  /* Every tab is drawn as its own chip: inactive tabs used to blend into the
+     strip, which made equal-width tabs look different sizes. */
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.tab:hover {
+  background: var(--bg);
+  color: var(--text);
+}
+.tab.active {
+  background: var(--bg);
+  color: var(--text);
+  border-color: var(--border);
+}
+.tab-dot {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+.tab-close {
+  flex: 0 0 auto;
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.tab-close:hover {
+  color: var(--text);
+  background: var(--panel-2);
+}
+
+.tab-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- layout modes ---------- */
+.workspace[data-layout="editor"] .pdf-pane,
+.workspace[data-layout="editor"] .divider {
+  display: none;
+}
+.workspace[data-layout="pdf"] .editor-pane,
+.workspace[data-layout="pdf"] .divider {
+  display: none;
+}
+
+/* ---------- equation preview ---------- */
+/* KaTeX tooltip shown while hovering math in the editor (replaces the old
+   always-reserved strip above the status bar). */
+.math-tooltip {
+  padding: 8px 12px;
+  font-size: 15px;
+  color: var(--text);
+  /* No surface of its own: the .cm-tooltip container is the frosted pane. */
+  background: transparent;
+}
+.math-tooltip .katex {
+  font-size: 1.05em;
+}
+
+/* ---------- modal ---------- */
+.modal {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.45);
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  z-index: 100;
+}
+.modal.open {
+  opacity: 1;
+}
+.modal-card {
+  width: min(460px, 90vw);
+  max-height: 80vh;
+  overflow: auto;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  transform: translateY(8px) scale(0.98);
+  transition: transform 0.16s ease;
+}
+.modal.open .modal-card {
+  transform: none;
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.modal-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+.modal-body {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.modal-text {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.field-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+.field-input {
+  font: inherit;
+  font-size: 13px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+}
+.field-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+/* stats, history, symbols, settings */
+.stats {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stat {
+  display: flex;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.stat-label {
+  color: var(--muted);
+  font-size: 13px;
+}
+.stat-value {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.history-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.history-time {
+  flex: 1 1 auto;
+  font-size: 12.5px;
+}
+.history-size {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.symbol-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 6px;
+}
+.symbol {
+  font-size: 17px;
+  padding: 6px 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--text);
+  cursor: pointer;
+  transition: background 0.1s ease, transform 0.1s ease;
+}
+.symbol:hover {
+  background: var(--bg);
+  transform: translateY(-1px);
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border);
+}
+.setting-row:last-child {
+  border-bottom: none;
+}
+.setting-row input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 16px;
+  height: 16px;
+}
+.setting-row input[type="range"] {
+  accent-color: var(--accent);
+  width: 150px;
+}
+
+/* Selection is painted as a text decoration (see selectionDecorations in
+   editor.ts): the browser's own selection is invisible in this webview.
+   The vertical padding makes the block fill the line box — an inline
+   background otherwise only covers the glyph box, which looks like a stripe. */
+.cm-selectedText {
+  background: var(--selection);
+  border-radius: 2px;
+  /* (line box − glyph box) / 2 ≈ 2.5px at 14px type, so the block lands on the
+     full 1.55 line pitch instead of stopping at the glyphs. */
+  padding: 0.18em 0;
+  margin: -0.18em 0;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/* CodeMirror sets its own line-height on .cm-line (1.3), which made the line
+   pitch shorter than the selection block. Keep one value so the highlight
+   fills the row exactly. */
+.cm-line {
+  line-height: 1.55;
+}
+
+/* ---------- custom title bar ---------- */
+.titlebar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  flex: 0 0 34px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.titlebar-title {
+  font-size: 12.5px;
+  color: var(--muted);
+  pointer-events: none; /* clicks fall through to the drag region */
+}
+.window-controls {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: flex;
+  height: 100%;
+}
+.window-btn {
+  width: 38px;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: default;
+}
+.window-btn svg {
+  width: 12px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.1;
+  stroke-linecap: round;
+}
+.window-btn:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+/* Close is the only destructive control, so it is the only one that turns red. */
+.window-btn.close:hover {
+  background: #c42b1c;
+  color: #ffffff;
+}
+
+/* The window has no native frame (decorations: false), so these invisible
+   strips provide resizing. They sit above content but are only 5px wide. */
+.resize-handle {
+  position: fixed;
+  z-index: 50;
+}
+.resize-handle.n { top: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+.resize-handle.s { bottom: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+.resize-handle.w { left: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+.resize-handle.e { right: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+.resize-handle.nw { top: 0; left: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+.resize-handle.ne { top: 0; right: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+.resize-handle.sw { bottom: 0; left: 0; width: 10px; height: 10px; cursor: nesw-resize; }
+.resize-handle.se { bottom: 0; right: 0; width: 10px; height: 10px; cursor: nwse-resize; }
+body.maximized .resize-handle { display: none; }
+
+/* Faint edge fade on the tab strip: shows there is more to the right without
+   covering the tabs (pointer-events: none keeps every tab clickable). */
+.tabs-wrap {
+  position: relative;
+}
+.tabs-wrap::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 1px;
+  width: 26px;
+  pointer-events: none;
+  z-index: 2;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  /* Fades into the app background rather than --panel: the strip itself is
+     --panel, so fading to the same colour was invisible. */
+  background: linear-gradient(to right, transparent, var(--bg) 72%);
+}
+.tabs-wrap[data-fade="right"]::after {
+  opacity: 1;
+}
+
+/* ---------- search panel (Edit ▸ Find) ---------- */
+/* The stock CodeMirror panel is a flat strip of native widgets. This makes it a
+   floating "island": compact, centred, translucent with a backdrop blur, so the
+   code stays visible through it. Rows are built with flex `order` plus two
+   pseudo row-breaks, because CodeMirror fixes the DOM order.
+
+   ⚠ Specificity: CodeMirror injects its own theme at runtime, after this
+   sheet, with rules like `.cm-panel.cm-search input`. Layout-critical
+   properties therefore use compound selectors (and `!important` where the
+   stock rule also wins) or they silently lose. */
+/* The panel strip must FLOAT over the code, not sit under it: CodeMirror makes
+   it a sticky sibling of the scroller, so in normal flow it shrinks the editor
+   and there is nothing behind the island to blur. Absolute positioning takes it
+   out of the flow (the code scrolls underneath) and `pointer-events` keeps the
+   strip click-through so only the island itself catches the mouse. */
+.cm-editor {
+  position: relative;
+}
+.cm-panels-bottom,
+/* CodeMirror's base theme paints the whole panel strip (#333338 in dark) with
+   a higher-specificity `&dark .cm-panels` rule, which is what put a grey band
+   around the island. Neutralise it so only the island itself is visible. */
+.cm-editor .cm-panels.cm-panels-bottom {
+  position: absolute !important;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  justify-content: center;
+  align-items: flex-end;
+  padding-bottom: 8px;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  pointer-events: none;
+  z-index: 20;
+}
+.cm-editor .cm-panels.cm-panels-bottom .cm-panel {
+  pointer-events: auto;
+}
+div.cm-panel.cm-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  /* An island: as wide as its content needs, never the full pane. */
+  width: min(520px, calc(100% - 24px));
+  margin: 10px auto !important;
+  padding: 10px 12px !important;
+  /* No fill at all: the island is only a blurred patch of whatever is behind
+     it, so the code stays visible through the gaps between the controls. */
+  background: transparent;
+  -webkit-backdrop-filter: blur(10px) saturate(115%);
+  backdrop-filter: blur(10px) saturate(115%);
+  border: 1px solid color-mix(in srgb, var(--border) 45%, transparent);
+  border-radius: 14px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  font: inherit;
+  color: var(--text);
+  position: relative;
+}
+
+/* Row breaks: the panel's own <br> is hidden, these are predictable. */
+.cm-panel.cm-search br {
+  display: none;
+}
+div.cm-panel.cm-search::before {
+  content: "";
+  order: 6;
+  flex-basis: 100%;
+  height: 0;
+}
+div.cm-panel.cm-search::after {
+  content: "";
+  order: 15;
+  flex-basis: 100%;
+  height: 0;
+}
+
+/* CodeMirror gives every control a right margin; the flex gap replaces it. */
+.cm-panel.cm-search input,
+.cm-panel.cm-search button,
+.cm-panel.cm-search label {
+  margin: 0 !important;
+}
+
+/* Labels are capitalised to match the menu bar's sentence case. */
+.cm-panel.cm-search .cm-button,
+.cm-panel.cm-search label {
+  text-transform: capitalize;
+}
+
+/* Row 1 — find field, navigation, close. */
+.cm-panel.cm-search input[name="search"] {
+  order: 1;
+  flex: 1 1 150px;
+}
+.cm-panel.cm-search .cm-button[name="next"] { order: 2; }
+.cm-panel.cm-search .cm-button[name="prev"] { order: 3; }
+.cm-panel.cm-search .cm-button[name="select"] { order: 4; }
+.cm-panel.cm-search button[name="close"] {
+  order: 5;
+  margin-left: auto !important;
+  position: static !important;
+  width: 26px !important;
+  height: 26px !important;
+  padding: 0 !important;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent !important;
+  border-radius: 7px;
+  background: transparent !important;
+  background-image: none !important;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.cm-panel.cm-search button[name="close"]:hover {
+  background: color-mix(in srgb, var(--bg) 70%, transparent) !important;
+  border-color: var(--border) !important;
+  color: var(--text);
+}
+
+/* Row 2 — the toggles, as quiet chips. */
+.cm-panel.cm-search label {
+  order: 10;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--bg) 80%, transparent);
+  font-size: 11.5px !important;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.cm-panel.cm-search label:has(input:checked) {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+/* Row 3 — replace field and its two actions. */
+.cm-panel.cm-search input[name="replace"] {
+  order: 20;
+  flex: 1 1 150px;
+}
+.cm-panel.cm-search .cm-button[name="replace"] { order: 21; }
+.cm-panel.cm-search .cm-button[name="replaceAll"] { order: 22; }
+
+/* Shared control styling — same tokens as the rest of the app. */
+.cm-panel.cm-search input:not([type="checkbox"]) {
+  height: 30px !important;
+  min-width: 110px;
+  padding: 0 10px !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 92%, transparent) !important;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+.cm-panel.cm-search input:not([type="checkbox"])::placeholder {
+  color: var(--muted);
+}
+.cm-panel.cm-search input:not([type="checkbox"]):focus {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.cm-panel.cm-search .cm-button {
+  height: 30px !important;
+  padding: 0 11px !important;
+  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent) !important;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--panel) 90%, transparent) !important;
+  background-image: none !important;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.cm-panel.cm-search .cm-button:hover {
+  background: var(--bg) !important;
+  border-color: var(--accent) !important;
+}
+.cm-panel.cm-search input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 13px;
+  height: 13px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--panel-2) 70%, transparent);
+  cursor: pointer;
+}
+.cm-panel.cm-search input[type="checkbox"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.cm-panel.cm-search input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 0;
+  width: 3px;
+  height: 7px;
+  border: solid #ffffff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+/* ---------- PDF zoom control ---------- */
+.pdf-pane {
+  position: relative;
+  /* Keeps the floating controls in their own paint layer, above the scrolled
+     page canvases at every zoom level. */
+  isolation: isolate;
+  min-width: 0;
+  overflow: hidden;
+}
+.pdf-container {
+  position: relative;
+  z-index: 0;
+  /* A page rendered wider than the pane must scroll INSIDE it, never widen the
+     pane: at high zoom the flex row used to stretch and push the floating zoom
+     pill off the window. */
+  min-width: 0;
+  max-width: 100%;
+}
+.pdf-toolbar {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--panel) 72%, transparent);
+  -webkit-backdrop-filter: blur(10px) saturate(120%);
+  backdrop-filter: blur(10px) saturate(120%);
+  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+}
+.pdf-toolbar.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+.pdf-toolbar .btn {
+  border-color: transparent;
+  background: transparent;
+}
+.pdf-toolbar .btn:hover {
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+  border-color: var(--border);
+}
+.pdf-toolbar #pdf-zoom-btn {
+  min-width: 54px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Dropdown: same frosted surface as the find island and the tooltips. */
+.zoom-menu {
+  position: absolute;
+  top: 52px;
+  right: 12px;
+  z-index: 41;
+  width: 244px;
+  padding: 8px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--panel-2) 72%, transparent);
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  backdrop-filter: blur(16px) saturate(135%);
+  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45);
+  color: var(--text);
+}
+.zoom-menu[hidden] {
+  display: none;
+}
+.zoom-entry {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.zoom-input {
+  flex: 1 1 auto;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+.zoom-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.zoom-unit {
+  font-size: 12px;
+  color: var(--muted);
+}
+.zoom-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.zoom-item span {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.zoom-item:hover {
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+}
+.zoom-item.toggle {
+  gap: 8px;
+  justify-content: flex-start;
+}
+.zoom-item.toggle input {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--bg) 80%, transparent);
+  cursor: pointer;
+}
+.zoom-item.toggle input:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.zoom-item.toggle input:checked::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 3px;
+  height: 7px;
+  border: solid #ffffff;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.zoom-sep {
+  height: 1px;
+  margin: 6px 4px;
+  background: color-mix(in srgb, var(--border) 70%, transparent);
+}
+.zoom-presets {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  padding: 2px 2px 4px;
+}
+.zoom-presets button {
+  padding: 6px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  color: var(--text);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.zoom-presets button:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+}
+
+/* Inverted pages: keep hues roughly intact while flipping lightness, which is
+   what makes a light PDF readable on a dark UI without turning images blue. */
+.pdf-invert .pdf-page canvas {
+  filter: invert(1) hue-rotate(180deg);
+}
+.pdf-invert .pdf-page {
+  background: #111114;
+}
+
+/* A page wider than the pane must never widen the layout chain. Every flex
+   ancestor needs min-width: 0 or its min-content (the PDF canvas at high zoom)
+   propagates up and pushes the pane — and the floating zoom pill — off-screen. */
+#app,
+.body,
+.workspace {
+  min-width: 0;
+}
+.workspace {
+  overflow: hidden;
+}

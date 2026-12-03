@@ -1,0 +1,361 @@
+# latexpad
+
+A local LaTeX editor: open a folder of `.tex` files, write in CodeMirror, compile
+with Tectonic, read the PDF beside it, and move between source and page in both
+directions. No account, no queue, no upload.
+
+The UI is **Tauri 2 + CodeMirror 6** (`tauri/`); all behaviour lives in
+**`crates/core`**, which has no GUI dependency, so compile, lint and SyncTeX code
+is testable on its own and the frontend only deals with state and messages.
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ ☰   File  Edit  Insert  View  Format         ─  □  ×    Light Compile │
+├──────────────┬───────────────────────────────────────────────────────┤
+│ LATEXPAD     │  main.tex ×   intro.tex ×                             │
+│ ▾ sections   │   1 \documentclass{article}    ┌───────────────────┐  │
+│     intro.tex│   2                            │  −  119%  +       │  │
+│ ▸ figures    │   3 \section{Introduction}     │                   │  │
+│   main.tex   │   4 This is a short paper …    │   PDF page        │  │
+├──────────────┴───────────────────────────────────────────────────────┤
+│ Compiled in 664 ms    ✎ 5    tectonic    Ln 17                       │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+## Layout
+
+```
+Cargo.toml              workspace (core only)
+crates/core/            no UI: compile, lint, SyncTeX, project files
+  compiler.rs           engine discovery (Tectonic → latexmk) + process invocation
+  latex_lint.rs         LaTeX masking + Harper, offsets converted to UTF-16
+  synctex.rs            SyncTeX reader: boxes, point records, forward/reverse search
+  project.rs            find/read/save .tex files
+tauri/                  the app (self-contained Cargo project)
+  src/main.ts           app state, documents, compile, lint, menus, wiring, and the
+                        headless debug harness (`runDebugHarness`)
+  src/editor.ts         CodeMirror 6 setup, jump/highlight, diagnostics, selection paint
+  src/pdf.ts            pdf.js rendering, animated zoom, invert, point mapping
+  src/settings.ts       UI preferences (localStorage, versioned key)
+  src/api.ts            typed wrappers around the Tauri commands
+  src/ui/menubar.ts     File / Edit / Insert / View / Format menus
+  src/ui/sidebar.ts     collapsible project tree
+  src/ui/tabs.ts        open-document tabs
+  src/ui/dialogs.ts     modal host (prompt, confirm, settings, history, symbols)
+  src/styles.css        theme tokens and every surface recipe (island, tooltips, chrome)
+  index.html            static skeleton: chrome, panes, zoom menu, panels
+  src-tauri/src/lib.rs  thin command surface over latexpad-core + file ops
+```
+
+## Requirements
+
+| | Needs |
+| --- | --- |
+| Build | Rust 1.88+, Node 20+ and `pnpm` |
+| Runtime (Linux) | `webkit2gtk-4.1`, `librsvg2`, `libayatana-appindicator3` |
+| LaTeX | **Tectonic** (recommended) or `latexmk` from TeX Live / MiKTeX |
+
+Engine lookup order: `LATEXPAD_TECTONIC` / `LATEXPAD_LATEXMK` env var → `PATH` →
+common install locations. The status bar shows what was found.
+
+## Run
+
+```sh
+cd tauri
+pnpm install
+pnpm tauri dev                       # hot-reloading dev build (inspector available)
+pnpm tauri build --debug --no-bundle # debug binary, no installer
+./src-tauri/target/debug/latexpad ~/papers/thesis
+```
+
+`pnpm tauri build` produces the release bundles in `target/release/bundle/`
+(deb, rpm, AppImage, pacman) — see *Shipping* for what those builds disable.
+
+The app takes an optional folder argument; without one it opens an empty
+workspace with **Open folder** in the File menu.
+
+## Reading the PDF
+
+A floating pill in the top-right corner of the PDF pane carries `−`, the current
+percentage and `+`. It fades out after ~2 s idle and comes back on pointer
+movement, scroll, wheel or focus anywhere in the pane, and it stays put while its
+menu is open.
+
+- Clicking the percentage opens the zoom menu: a typeable percentage, zoom in /
+  out, **Fit to width** (`Ctrl 0`), **Fit to height** (`Ctrl 9`), presets from
+  50 % to 400 %, and **Invert PDF colours** for dark-mode reading.
+- `Ctrl` + `+` / `Ctrl` + `−` zoom in 10 % steps; `Ctrl` + wheel does the same,
+  and trackpad pinch arrives as `Ctrl` + wheel. One gesture is one step.
+- Zoom animates like a camera: the rendered pages are scaled with a short
+  transform (~190 ms, ease-out) and re-rendered sharp once the gesture settles.
+  The pivot is the pointer for wheel zooms and the pane centre otherwise, and
+  the page point under it is nudged back to the same screen position, so the
+  view does not drift. `prefers-reduced-motion` turns the animation off.
+- The settled re-render is atomic: pages are built off-screen, then the swap,
+  the transform reset and the scroll correction all happen in one task, so no
+  frame shows the old bitmap snapping back or a half-drawn page. The scroll
+  container reserves its scrollbar track (`scrollbar-gutter: stable`) so a
+  scrollbar appearing mid-zoom cannot change what "fit width" resolves to.
+- Zoom is clamped to 25–400 % and remembered across restarts, including the fit
+  modes.
+- A zoomed-in page scrolls with an equal gutter at both ends: the page stack is
+  sized to its content (`width: fit-content`) so the trailing margin counts as
+  scrollable width, instead of the last page ending flush against the pane.
+- Fit modes are recomputed when the pane is resized, so the page stays fitted to
+  the window.
+- **Double-click a word** to jump to that exact word in the editor: the word is
+  highlighted in the page for a moment — a rounded, softly tinted box sized from
+  the text metrics so it covers ascenders and descenders — and selected in the
+  source. A single click
+  does nothing — one gesture, one behaviour, and no race between a line jump and
+  a word jump. See *SyncTeX* below.
+
+## Menus
+
+The menu bar mirrors a familiar LaTeX editor, minus anything that needs a cloud
+account or an AI service (and no Download — files are already local).
+
+| Menu | Items |
+| --- | --- |
+| **File** | New file · New folder · Upload file · Make a copy · Version history · Word count · Settings · Open folder |
+| **Edit** | Undo · Redo · Cut · Copy · Paste · Find · Select all |
+| **Insert** | Math · Symbol picker · Figure · Table · Citation · Abstract · Keywords · Title |
+| **View** | Split view · Editor only · PDF only · Show editor tabs · Equation preview on hover · Show file sidebar |
+| **Format** | Bold · Italics · Bullet list · Numbered list · Increase/Decrease indentation · Normal · Section · Subsection · Subsubsection · Paragraph · Subparagraph |
+
+File operations are real: New file/folder create on disk, Upload copies a file
+into the project, Make a copy writes `name-copy.tex`, and **Version history**
+lists timestamped snapshots taken on every save (kept per document under
+`.latexpad/history/`, newest 40) with one-click restore.
+
+The sidebar is a collapsible tree of the opened folder (folders first, hidden
+directories and `node_modules`/`target` skipped). Tabs track every open document
+with a dirty dot; the status bar keeps one cursor position, the grammar control
+and the engine path.
+
+## Shortcuts
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl/Cmd+S` | Save (writes a history snapshot first) |
+| `Ctrl/Cmd+Enter` | Compile (consumes the key, no stray newline) |
+| `Ctrl/Cmd+O` | Open folder |
+| `Ctrl/Cmd+B` | Show/hide the file sidebar |
+| `Ctrl/Cmd+L` | Locate: scroll the PDF to the cursor line |
+| `Ctrl/Cmd+F` | Search in the document |
+| `Ctrl` + `+` / `−` | Zoom the PDF in / out |
+| `Ctrl+0` / `Ctrl+9` | Fit to width / fit to height |
+| Double-click a word in the PDF | Select that exact word in the editor |
+| Click a suggestion | Jump to that line, highlighted in yellow |
+| `＋` on a spelling row | Add that word to your personal dictionary |
+| “Add to dictionary” in the tooltip | Same, without leaving the editor |
+| Click in the editor | Clear the yellow jump highlight |
+| Dictionary (panel header) | Add or remove personal words |
+| Drag the grip above the suggestions panel | Resize it (↑/↓ when the grip is focused; height is remembered) |
+| `Esc` | Close panels, menus and dialogs |
+| Click the grammar control in the status bar | Open the suggestions panel (spinner while checking, ✓ when clean, ✎ N when there are N) |
+
+## How it works
+
+**Compile.** `compiler.rs` runs Tectonic (`-X compile --synctex --keep-logs`) or
+`latexmk` directly — never through a shell — and reads the PDF plus
+`.synctex.gz` from `.latexpad/`. A warm compile of the demo is ~0.6 s.
+
+The preview is built **once when a document is opened**, then again after edits
+stop (900 ms debounce) and on save — all behind **Compile automatically**. It is
+deliberately *not* rebuilt when switching back to a tab: an unchanged preview is
+already correct, and recompiling on every tab switch made flicking between files
+feel sluggish. `Ctrl+Enter` always compiles on demand.
+
+**Preview.** Pages are rendered with pdf.js into canvases, keeping each page's
+size in PDF points, which is what turns a click into a SyncTeX query:
+CSS pixels → PDF points → `synctex.reverse` → editor line. The pill, the zoom
+menu and `Ctrl` + wheel all go through the same `setZoom` path, so the value,
+the label and the stored setting never drift apart.
+
+**SyncTeX.** `synctex.rs` parses the box records *and* the point records. That
+matters: Tectonic emits only a handful of boxes per page but hundreds of point
+records — one per word and kern — so reverse search prefers, in order:
+
+1. a line-sized box containing the click (word hbox, then line hbox);
+2. the nearest point record, preferring one on the same baseline, which is what
+   actually makes clicks land on the right line;
+3. the nearest box, so a click in the margin still goes somewhere sensible.
+
+**Word-level jumps.** A double-click needs more than the line: pdf.js's text
+layer gives the word itself and its printed neighbours, and the editor then has
+to find *that* occurrence. Two rules make it reliable: matches must be whole
+words (so `is` never matches inside `visual`), and when a word appears more than
+once on the line, the occurrence whose surrounding words match the printed
+neighbours wins, with position along the line breaking the remaining ties. If
+the word is not on the SyncTeX line at all — a title or caption is typeset on
+the `\maketitle`/`\caption` line — the nearest line containing it is used.
+
+**Formulas.** Clicking anywhere in an equation selects the whole maths source
+(`$…$`, `\[…\]`, or the `equation`/`align`/… environment), and the marker covers
+the whole formula. Two things make that work:
+
+- Font names are useless as a classifier — Tectonic writes synthetic names like
+  `g_d1_f3` — so maths is recognised by *shape*: TeX sets each symbol of
+  `E = mc^2` as its own item, so a formula is a run of short glyphs (≤ 3 chars)
+  sharing one font, and it must contain at least one operator (`=`, `+`, `^`, …).
+  A word is never short, so prose stops the run, and brackets do not count as
+  operators or `[1]` would pass for maths.
+- The run is grown across the line with a ~2.5 em gap tolerance, because TeX
+  spaces operators far more loosely than letters. Its box takes the vertical
+  extent of the glyphs it covers, capped to one line band: a superscript is
+  enclosed, the lines above and below are not.
+
+**Floats.** A click on a table cell, a caption or a picture resolves to the
+innermost `figure` / `table` / `tabular` / `algorithm` / listing environment and
+selects the whole thing. Pictures have no text layer at all, so the click
+position itself is handed to SyncTeX; that is what makes a click on a bare image
+work. Inside a float, a word is looked up within the float's own lines so a
+short cell like `A` cannot match somewhere else in the document.
+
+Boxes carry a depth as well as a height, so clicks on descenders (g, p, y) stay
+inside their own line. When the record carries a column the caret is placed at
+that column instead of the start of the line. Measured on the demo document, a
+grid of clicks lands within ~6 pt vertically — about half a line.
+
+**Grammar.** `latex_lint.rs` blanks LaTeX syntax character-for-character (so
+offsets survive), runs Harper on the remaining prose, drops diagnostics that
+touch masked regions, and converts character offsets to UTF-16 units for
+CodeMirror.
+
+Only prose is checked — LaTeX layout must never raise a squiggle. Three rules
+keep Harper off the markup:
+
+- Commands, their key arguments (`\cite`, `\label`, `\ref`, `\includegraphics`…),
+  maths, comments and opaque environments (`verbatim`, `equation`, `align`…) are
+  blanked, so they never reach the checker.
+- A diagnostic whose span is *nothing but whitespace* is dropped. Table rows are
+  indented four spaces and aligned with `&`, and Harper reads that indentation
+  as "there are 4 spaces where there should be only one".
+- `--` and `---` are blanked, because they are LaTeX's en and em dashes; Harper
+  would otherwise ask to replace them with Unicode dashes. Spelling hits get a red wave underline and grammar rules an amber
+one; both spell/grammar and math popovers are frosted glass (semi-transparent
+fill over a blurred backdrop, hairline border, soft shadow), matching the find
+island rather than the default grey CodeMirror tooltip. The check debounces
+700 ms after the last keystroke.
+
+**Personal dictionary.** Words the user adds are accepted as correct by the
+linter (`lint_latex_with_words`), stored one per line in `dictionary.txt` under
+the platform config directory (`~/.config/dev.suam.latexpad/dictionary.txt` on
+Linux). Add a word with the `＋` on a spelling row, or from **Dictionary** in the
+panel header; remove it with the `×` chip. Adding or removing re-runs the check
+immediately.
+
+**Threading.** Compilation and linting run on `spawn_blocking` threads; the UI
+only receives finished results. Harper's dictionary is warmed on a background
+thread at startup, so the first check is already fast.
+
+**Editor.** CodeMirror 6 supplies the document, line numbers, search and undo.
+Two details are deliberate:
+
+- The selection is painted as a `cm-selectedText` text decoration instead of
+  CodeMirror's `drawSelection()` layer, which painted nothing under WebKitGTK
+  while also suppressing the native selection.
+- `.cm-line` sets `line-height: 1.55` so the selection block and the line pitch
+  agree; without it the highlight stopped short of the row.
+
+The Find panel is an overlay rather than a strip: the editor does not shrink
+when it opens, so the frosted island has real code behind it to blur.
+
+**Window chrome.** The window is undecorated and transparent, with its own 34 px
+title bar: drag to move, double-click to maximise, and Zed-style minimise /
+maximise / close controls on the right. Eight invisible handles around the edge
+resize the window, and the rounded corners drop while maximised.
+
+**Desktop theming.** A `desktop_theme` command reads GNOME's `font-name`,
+`monospace-font-name`, `accent-color` and `color-scheme` from gsettings, so the
+app follows the session's font and accent. An explicit theme toggle still wins
+and is remembered in `localStorage`.
+
+**Settings** live under one versioned key (`latexpad.settings.v3`): layout,
+editor tabs, equation preview, auto-compile on save, font size, sidebar
+visibility, PDF zoom and PDF invert. Defaults are merged over whatever was
+stored, so an older or truncated object still yields a complete record.
+
+## Checks
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets
+cargo test --workspace          # 10 tests: compiler, lint, project, synctex
+cd tauri && pnpm exec tsc --noEmit
+cd tauri && pnpm tauri build --debug --no-bundle
+```
+
+UI behaviour is checked with the dev hooks below rather than by driving the
+pointer: each flag performs a real interaction (open a menu, jump to a line,
+click in the PDF) and prints the result into the status bar.
+
+## Dev hooks
+
+`LATEXPAD_DEBUG=flag,flag,…` makes the app exercise itself on startup. Every
+flag is handled by `runDebugHarness()` in `src/main.ts`; unset in normal use.
+Flags are matched as whole comma-separated items (`zoomprobe` does not trigger
+`probe`), and probe output is written to the title bar as well as the status
+bar, because a click overwrites the status bar.
+
+| Flag | Does |
+| --- | --- |
+| `compile` | Compile and render on startup |
+| `dark` / `light` | Force a theme |
+| `jump:N` | Put the caret on line `N` |
+| `menu:N` | Open the `N`-th top-level menu |
+| `modal:settings\|symbols\|history\|words` | Open that dialog |
+| `format:bold` | Exercise the wrap path behind Format ▸ Bold |
+| `grammar` | Open the suggestions panel |
+| `lintdemo` | Hover the first diagnostic and report whether the tooltip rendered |
+| `mathdemo` | Open the KaTeX hover through CodeMirror's own hover path |
+| `searchdemo` / `searchinfo` | Open Find / report its geometry and backdrop |
+| `seldemo` | Select a word and report the painted highlight |
+| `hittest` / `dragtest` | Round-trip `coordsAtPos` ↔ `posAtCoords`, then drag-select a word |
+| `shifttest` | Check the editor height does not change when the caret moves |
+| `split:R` | Set the editor pane to `R` of the width (0.15–0.85) |
+| `twotabs` | Open the first three `.tex` files |
+| `pdfzoom:P\|fit-width\|fit-height` | Set the zoom |
+| `pdfinvert` | Invert the PDF colours |
+| `pdfzoommenu` | Open the zoom menu (and reveal the pill) |
+| `zoomfade` | Report pill geometry and whether it faded after the idle delay |
+| `pdfinfo` | Report zoom mode, page count, canvas and pane widths |
+| `hscroll` | Scroll to both ends and report the gutter on each side (must match) |
+| `wheelzoom` | Send one `Ctrl` + wheel event and report the zoom change |
+| `pdfclick:P:X:Y` | Click at a fraction of page `P` and report the line plus the SyncTeX round-trip error |
+| `pdfprobe:P` | Grid of clicks on page `P`: distinct lines, median/max vertical error |
+| `zoomprobe` | Zoom 100 %→150 % about a fixed point and report pivot drift and that the animation ran and settled |
+| `wordprobe:P:X:Y` | Double-click at a fraction of page `P`, report the word found and what got selected in the editor |
+| `wordscan:<word>` | Sweep the page for one word and report where the text layer finds it, with its printed neighbours |
+| `wordcase` | Matching checks for short words: `is` on its own line vs. `is` inside `visual` |
+| `wordflash:P:X:Y` | Hold the word marker on screen (re-flashed) so a screenshot can judge it |
+| `mathprobe:P:X:Y` | Double-click a formula (`X` may be `*` to hunt along the row) and report the run, the selected source and the marker box |
+| `mathscan` | Sweep the page for formula runs |
+| `docscan` | Sweep a column and report, per row, what a double-click resolves to (word/maths/none and the enclosing float) |
+| `textprobe` | Dump the geometry of the first text item (for calibrating word picks) |
+| `switchprobe` | Open two documents, switch between them and report how many recompiles that caused |
+| `probe` / `dump` | Report window, tab-strip and sidebar geometry |
+| `wincheck` | Maximise, read the state, restore |
+
+## Shipping
+
+`pnpm tauri build` produces release bundles. Inspection is disabled in three
+layers, because this is a webview app:
+
+1. `"devtools": false` on the window, and no `devtools` cargo feature.
+2. `withGlobalTauri: false`, so `window.__TAURI__` is never exposed.
+3. A production-only guard that cancels `contextmenu` and the inspector
+   shortcuts (F12, Ctrl+Shift+I/J/C). Dev builds keep all of it.
+
+That stops casual inspection, not a determined one — `gdb` and the ELF are still
+there. Nothing secret belongs in the frontend; compile, lint and file IO all run
+in Rust.
+
+## Limitations
+
+- No WYSIWYM: math, citations and headings are shown as source.
+- The grammar check debounces 700 ms.
+- No collaboration and no live multi-cursor editing.
+- Reverse search is only as good as the engine's SyncTeX output: documents that
+  put a whole paragraph on one source line can only ever report that line.
