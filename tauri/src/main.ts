@@ -1504,7 +1504,40 @@ function wireTitlebar(): void {
   ui.winMin.addEventListener("click", () => void appWindow.minimize());
   ui.winMax.addEventListener("click", () => void appWindow.toggleMaximize());
   ui.winClose.addEventListener("click", () => void appWindow.close());
-  ui.titlebar.addEventListener("dblclick", () => void appWindow.toggleMaximize());
+  /**
+   * Title bar: drag to move, double-click to maximise.
+   *
+   * Both gestures start with the same press, so the drag must not begin until
+   * the pointer actually moves. Starting an interactive move on the press
+   * hands the pointer to the window manager, and the second press of a
+   * double-click is then delivered to it instead of the page — which is why
+   * double-clicking a `data-tauri-drag-region` title bar does nothing on
+   * GNOME. Waiting for 3 px of movement keeps the whole double-click ours.
+   */
+  ui.titlebar.addEventListener("mousedown", (event) => {
+    if (event.button !== 0) return;
+    if ((event.target as HTMLElement).closest(".window-controls")) return;
+
+    if (event.detail === 2) {
+      event.preventDefault();
+      void appWindow.toggleMaximize();
+      return;
+    }
+
+    const fromX = event.clientX;
+    const fromY = event.clientY;
+    const stop = (): void => {
+      window.removeEventListener("mousemove", onMove, true);
+      window.removeEventListener("mouseup", stop, true);
+    };
+    const onMove = (move: MouseEvent): void => {
+      if (Math.abs(move.clientX - fromX) < 3 && Math.abs(move.clientY - fromY) < 3) return;
+      stop();
+      void appWindow.startDragging();
+    };
+    window.addEventListener("mousemove", onMove, true);
+    window.addEventListener("mouseup", stop, true);
+  });
 
   const syncMaximised = (maximised: boolean): void => {
     document.body.classList.toggle("maximized", maximised);
@@ -2739,6 +2772,75 @@ async function runDebugHarness(): Promise<void> {
   }
   // Headless check that the window-control permission set actually works:
   // maximise, read the state, then restore.
+  // Title bar gestures: `wintoggle:<file>` replays a double-click and a drag
+  // through the same handlers a pointer would hit, and reads the window state
+  // back after each.
+  const toggleValue = flagValue("wintoggle");
+  if (toggleValue !== null) {
+    const appWindow = getCurrentWindow();
+    const target = ui.titlebar;
+    const box = target.getBoundingClientRect();
+    const at = { clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
+    const fire = (kind: string, detail: number, extra: MouseEventInit = {}): void => {
+      target.dispatchEvent(
+        new MouseEvent(kind, {
+          ...at,
+          bubbles: true,
+          cancelable: true,
+          detail,
+          button: 0,
+          buttons: 1,
+          ...extra,
+        }),
+      );
+    };
+    const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 450));
+    const report: Record<string, unknown> = {};
+
+    report.startedMaximized = await appWindow.isMaximized();
+    if (report.startedMaximized) {
+      await appWindow.toggleMaximize();
+      await settle();
+    }
+
+    // A double-click: press, release, click, press, release, click, dblclick.
+    fire("mousedown", 1);
+    fire("mouseup", 1);
+    fire("click", 1);
+    fire("mousedown", 2);
+    fire("mouseup", 2);
+    fire("click", 2);
+    fire("dblclick", 2);
+    await settle();
+    report.doubleClick = await appWindow.isMaximized();
+    if (report.doubleClick) {
+      await appWindow.toggleMaximize();
+      await settle();
+    }
+
+    // A drag: press, move well past the threshold, release. Must not maximise.
+    fire("mousedown", 1);
+    window.dispatchEvent(
+      new MouseEvent("mousemove", { ...at, clientX: at.clientX + 40, bubbles: true }),
+    );
+    fire("mouseup", 1);
+    await settle();
+    report.afterDrag = await appWindow.isMaximized();
+
+    // And the button, which shares the same call.
+    ui.winMax.click();
+    await settle();
+    report.afterButton = await appWindow.isMaximized();
+    if (report.afterButton) {
+      await appWindow.toggleMaximize();
+      await settle();
+    }
+    report.restored = await appWindow.isMaximized();
+
+    await saveDocument(toggleValue, JSON.stringify(report, null, 2));
+    ui.engineStatus.textContent = `wintoggle dbl=${report.doubleClick} drag=${report.afterDrag}`;
+  }
+
   if (has("wincheck")) {
     const appWindow = getCurrentWindow();
     await appWindow.toggleMaximize();

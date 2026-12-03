@@ -384,6 +384,14 @@ title bar: drag to move, double-click to maximise, and Zed-style minimise /
 maximise / close controls on the right. Eight invisible handles around the edge
 resize the window, and the rounded corners drop while maximised.
 
+Dragging waits for the pointer to move 3 px instead of starting on the press.
+An interactive move hands the pointer to the window manager, and the second
+press of a double-click then goes to *it* rather than the page — which is why a
+`data-tauri-drag-region` title bar does nothing on double-click under GNOME.
+The title bar therefore carries no drag-region attribute: the move, the 3 px
+threshold and the double-click are all handled in one place, so the press the
+maximise depends on is never taken away.
+
 **Desktop theming.** A `desktop_theme` command reads GNOME's `font-name`,
 `monospace-font-name`, `accent-color` and `color-scheme` from gsettings, so the
 app always follows the session's fonts — themes change colour, not type. The
@@ -466,6 +474,7 @@ bar, because a click overwrites the status bar.
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |
 | `probe` / `dump` | Report window, tab-strip and sidebar geometry |
 | `wincheck` | Maximise, read the state, restore |
+| `wintoggle:<file>` | Replay a title-bar double-click and then a drag through the real handlers, recording the window state after each (double-click maximises, drag must not) |
 
 ## Shipping
 
