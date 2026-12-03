@@ -519,7 +519,10 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       const doc = view.state.doc;
       const targetLine = clamp(line, 1, doc.lines);
       const needle = word.trim();
-      if (needle.length < 2) {
+      // A single character is a perfectly good word ("I", "a", "6"): it used to
+      // be refused here, which left the caret at the line but never at the word
+      // that was clicked. Whole-word matching keeps it honest.
+      if (!needle || !/[\p{L}\p{N}]/u.test(needle)) {
         this.jumpToLine(targetLine);
         return { line: targetLine, selected: false };
       }

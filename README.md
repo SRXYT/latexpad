@@ -257,7 +257,9 @@ records — one per word and kern — so reverse search prefers, in order:
 layer gives the word itself and its printed neighbours, and the editor then has
 to find *that* occurrence. Two rules make it reliable: matches must be whole
 words (so `is` never matches inside `visual`), and when a word appears more than
-once on the line, the occurrence whose neighbours match the printed ones wins. If
+once on the line, the occurrence whose neighbours match the printed ones wins.
+Single-character words are selected like any other — `I` and `a` used to be
+refused, which left the caret on the line but never on the word. If
 the word is not on the SyncTeX line at all — a title or caption is typeset on
 the `\maketitle`/`\caption` line — the nearest line containing it is used.
 
