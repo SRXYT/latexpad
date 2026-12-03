@@ -108,9 +108,21 @@ body.maximized #app {
   background: var(--panel-2);
 }
 .btn.primary {
-  background: var(--accent);
+  /* Tinted with the theme's accent instead of filled with it. A solid accent
+     block is the loudest thing on the bar, and the pale accents (Gruvbox
+     yellow, Solarized cyan) force dark text that fights the hue; a tint keeps
+     the palette's colour while still reading as the primary action. */
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  color: var(--text);
+}
+.btn.primary:hover {
+  background: color-mix(in srgb, var(--accent) 28%, var(--panel));
   border-color: var(--accent);
-  color: var(--accent-text);
+}
+.btn.primary:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 .btn.ghost {
   /* Solid, not transparent: a transparent button on a dark bar is what made
@@ -457,6 +469,17 @@ body.maximized #app {
   font-size: 11px;
   text-transform: uppercase;
   color: var(--muted);
+}
+
+/* Problem rows are suggestion rows with a severity: only the label and the
+   line number take the colour, so the message stays readable. */
+.problem-kind.error,
+.problem-item[data-severity="error"] .grammar-line {
+  color: var(--error);
+}
+.problem-kind.warning,
+.problem-item[data-severity="warning"] .grammar-line {
+  color: var(--warn);
 }
 
 /* A read-only status: it reports, it does not open anything, so it must not

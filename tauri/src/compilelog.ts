@@ -30,7 +30,8 @@ export interface CompileIssue {
 
 export interface CompileSummary {
   errors: CompileIssue[];
-  warnings: number;
+  /** Warnings are problems too: the panel lists them next to the errors. */
+  warnings: CompileIssue[];
 }
 
 /** `error: main.tex:12: Undefined control sequence` (Tectonic's summary). */
@@ -40,15 +41,18 @@ const BANNER = /^!\s+(.+)$/;
 /** `l.3 Hello \undefinedmacro` — the source line for the banner above it. */
 const CONTEXT = /^l\.(\d+)\b/;
 /** `LaTeX Warning: …`, `Package babel Warning: …`. */
-const WARNING = /^(?:LaTeX|Package|Class|pdfTeX)\b[^:]*Warning:/;
+const WARNING = /^(?:LaTeX|Package|Class|pdfTeX)\b[^:]*Warning:\s*(.+)$/;
+/** `… on input line 12.` / `… on line 12.` — where the warning points. */
+const WARNING_LINE = /\b(?:on input line|on line) (\d+)/;
 
 /** Upper bound: a runaway document should not build an unbounded message. */
 const MAX_ERRORS = 50;
 
 export function parseCompileLog(log: string): CompileSummary {
   const errors: CompileIssue[] = [];
+  const warnings: CompileIssue[] = [];
   const seen = new Set<string>();
-  let warnings = 0;
+  const seenWarnings = new Set<string>();
 
   const add = (issue: CompileIssue): void => {
     if (errors.length >= MAX_ERRORS) return;
@@ -91,7 +95,16 @@ export function parseCompileLog(log: string): CompileSummary {
       continue;
     }
 
-    if (WARNING.test(line)) warnings += 1;
+    const warning = WARNING.exec(line);
+    if (warning) {
+      const message = warning[1].trim();
+      const lineNumber = Number(WARNING_LINE.exec(message)?.[1] ?? 0) || null;
+      const key = `${message.replace(/\.$/, "").toLowerCase()}#${lineNumber ?? ""}`;
+      if (!seenWarnings.has(key) && warnings.length < MAX_ERRORS) {
+        seenWarnings.add(key);
+        warnings.push({ file: null, line: lineNumber, message });
+      }
+    }
   }
 
   return { errors, warnings };
@@ -104,7 +117,7 @@ export function describeCompile(summary: CompileSummary, ok: boolean): string {
     return count === 1 ? "1 error" : `${count} errors`;
   }
   // Warnings are not errors, so the wording keeps both facts visible.
-  const warnings = summary.warnings;
+  const warnings = summary.warnings.length;
   if (!warnings) return "No errors";
   return `No errors · ${warnings} warning${warnings === 1 ? "" : "s"}`;
 }

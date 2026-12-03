@@ -209,6 +209,7 @@ the compile result and the engine path.
 | Drag the grip above the suggestions panel | Resize it (↑/↓ when the grip is focused; height is remembered) |
 | `Esc` | Close panels, menus and dialogs |
 | Click the grammar control in the status bar | Open the suggestions panel (spinner while checking, ✓ when clean, ✎ N when there are N) |
+| Click the compile readout in the status bar | Open the problems panel (errors and warnings; click a row to jump to its line) |
 
 ## How it works
 
@@ -216,15 +217,20 @@ the compile result and the engine path.
 `latexmk` directly — never through a shell — and reads the PDF plus
 `.synctex.gz` from `.latexpad/`. A warm compile of the demo is ~0.6 s.
 
-**Compile errors** are reported in the status bar next to the grammar control, not in a log
-pane: the readout shows `1 error` / `3 errors` with a page-and-bang icon (red, with the first
-five messages and their lines in the tooltip), `2 warnings` when TeX only grumbled, and
-`No errors` with a page-and-tick when it was clean. `parseCompileLog` reads the engines'
-`file.tex:12: message` summary lines and the classic `! …` banners, and de-duplicates the two
-views of the same problem — Tectonic prints the error, then dumps the transcript that contains
-it again, plus wrapper lines (`error: something bad happened inside XeTeX`) that are not
-document errors. Warnings live only in the `.log` transcript, which `compiler.rs` appends
-(tail, 200 kB cap): stdout never carries them.
+**Compile errors** land in a problems panel under the editor, built like the suggestions panel: one
+row per problem, `line 3` on the left, the message, and the severity on the right in red
+(`error`) or amber (`warning`); clicking a row jumps to that line. A failed compile opens the
+panel, a clean one leaves it closed but still lists any warnings in it, and the grip above it
+resizes and remembers — same handle as the suggestions panel. The status bar keeps the summary
+next to the grammar control (`1 error`, `No errors`, `No errors · 2 warnings`) and the chip
+toggles the panel.
+
+`parseCompileLog` reads the engines' `file.tex:12: message` summary lines and the classic `! …`
+banners, and de-duplicates the two views of the same problem — Tectonic prints the error, then
+dumps a transcript containing it again, plus wrapper lines (`error: something bad happened
+inside XeTeX`) that are not document errors. Warnings only exist in the `.log` transcript, which
+`compiler.rs` appends (tail, 200 kB cap): stdout never carries them, and their line number comes
+from `on input line 12`.
 
 The preview is built **once when a document is opened**, then again after edits
 stop (900 ms debounce) and on save — all behind **Compile automatically**. It is
@@ -373,7 +379,7 @@ bar, because a click overwrites the status bar.
 | `theme:<id>` | Apply a palette by id (`theme:dracula`), for screenshots |
 | `modal:themes` | Open the theme gallery |
 | `themeprobe:<file>` | Apply all 12 choices, read the painted colours, click through the gallery; write the report to `<file>` |
-| `compileprobe:<file>` | Compile a broken, a clean and a warning-only document through the real engine; report the parsed counts and the status-bar readout |
+| `compileprobe:<file>` | Compile a broken, a clean and a warning-only document; report the parsed problems, the panel rows, the row-jump and the status readout |
 | `jump:N` | Put the caret on line `N` |
 | `menu:N` | Open the `N`-th top-level menu |
 | `modal:settings\|symbols\|history\|words` | Open that dialog |

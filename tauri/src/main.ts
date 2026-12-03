@@ -48,7 +48,7 @@ import { mountMenubar, type Menu } from "./ui/menubar";
 import { mountSidebar } from "./ui/sidebar";
 import { renderTabs } from "./ui/tabs";
 import { loadSettings, saveSettings } from "./settings";
-import { describeCompile, parseCompileLog, type CompileIssue } from "./compilelog";
+import { describeCompile, parseCompileLog, type CompileIssue, type CompileSummary } from "./compilelog";
 
 const el = <T extends HTMLElement>(id: string): T => {
   const node = document.getElementById(id);
@@ -59,6 +59,7 @@ const el = <T extends HTMLElement>(id: string): T => {
 const ui = {
   sidebarToggle: el<HTMLButtonElement>("sidebar-toggle"),
   menubar: el<HTMLElement>("menubar"),
+  compileBtn: el<HTMLButtonElement>("compile-btn"),
   sidebar: el<HTMLElement>("sidebar"),
   sidebarTitle: el<HTMLElement>("sidebar-title"),
   sidebarRefresh: el<HTMLButtonElement>("sidebar-refresh"),
@@ -77,9 +78,14 @@ const ui = {
   grammarStatus: el<HTMLButtonElement>("grammar-status"),
   grammarIcon: el<HTMLElement>("grammar-icon"),
   grammarLabel: el<HTMLElement>("grammar-label"),
-  compileStatus: el<HTMLElement>("compile-status"),
+  compileStatus: el<HTMLButtonElement>("compile-status"),
   compileIcon: el<HTMLElement>("compile-icon"),
   compileLabel: el<HTMLElement>("compile-label"),
+  problemsPanel: el<HTMLElement>("problems-panel"),
+  problemsResize: el<HTMLElement>("problems-resize"),
+  problemsTitle: el<HTMLElement>("problems-title"),
+  problemsList: el<HTMLUListElement>("problems-list"),
+  problemsClose: el<HTMLButtonElement>("problems-close"),
   dictToggle: el<HTMLButtonElement>("dict-toggle"),
   dictView: el<HTMLDivElement>("dict-view"),
   dictInput: el<HTMLInputElement>("dict-input"),
@@ -246,6 +252,9 @@ async function loadProject(root: string): Promise<void> {
     state.expanded.clear();
     // A different folder has never been compiled: drop the previous result
     // rather than showing errors from a document the user no longer has open.
+    lastCompile = null;
+    renderProblems();
+    ui.problemsPanel.hidden = true;
     setCompileIndicator("idle");
 
     state.tree = await projectTree(root);
@@ -427,14 +436,72 @@ function setCompileIndicator(
         .join("\n")
     : kind === "idle"
       ? "Nothing compiled yet — Ctrl+Enter compiles"
+      : kind === "compiling"
+        ? "Compiling…"
       : kind === "clean"
         ? "The last compile reported no errors"
         : "Compile failed";
 }
 
+/** Last compile's parsed problems: the panel and the tooltip both read this. */
+let lastCompile: CompileSummary | null = null;
+
+/**
+ * Fill the problems panel.
+ *
+ * Same rows as the suggestions panel (line, message, kind) so the two read as
+ * one family, with the severity on the right and a click that jumps to the
+ * line. Rows without a line are still listed — "There were undefined
+ * references" is a real warning with nothing to jump to.
+ */
+function renderProblems(): void {
+  const errors = lastCompile?.errors ?? [];
+  const warnings = lastCompile?.warnings ?? [];
+  const parts: string[] = [];
+  if (errors.length) parts.push(`${errors.length} error${errors.length === 1 ? "" : "s"}`);
+  if (warnings.length) parts.push(`${warnings.length} warning${warnings.length === 1 ? "" : "s"}`);
+  ui.problemsTitle.textContent = parts.length ? `Problems — ${parts.join(", ")}` : "Problems — none";
+
+  const rows = [
+    ...errors.map((issue) => ({ issue, severity: "error" as const })),
+    ...warnings.map((issue) => ({ issue, severity: "warning" as const })),
+  ];
+
+  ui.problemsList.replaceChildren(
+    ...rows.map(({ issue, severity }) => {
+      const item = document.createElement("li");
+      item.className = "grammar-item problem-item";
+      item.dataset.severity = severity;
+      item.title = issue.line ? "Show this line in the editor" : issue.message;
+
+      const line = document.createElement("span");
+      line.className = "grammar-line";
+      line.textContent = issue.line ? `line ${issue.line}` : "—";
+
+      const message = document.createElement("span");
+      message.className = "grammar-msg";
+      message.textContent = issue.message;
+
+      const kind = document.createElement("span");
+      kind.className = `grammar-kind problem-kind ${severity}`;
+      kind.textContent = severity;
+
+      item.append(line, message, kind);
+      const target = issue.line;
+      if (target) item.addEventListener("click", () => editor.jumpToLine(target));
+      return item;
+    }),
+  );
+}
+
 /** Update the readout from a finished compile (also used by the dev probe). */
 function showCompileResult(result: CompileResponse): void {
   const summary = parseCompileLog(result.log);
+  lastCompile = summary;
+  renderProblems();
+  // A failure is worth interrupting for; warnings are not. Every path that
+  // shows a result gets this, including auto-compile on save.
+  if (!result.ok) ui.problemsPanel.hidden = false;
   if (result.ok) {
     const label = describeCompile(summary, true);
     setCompileIndicator("clean", label);
@@ -460,6 +527,8 @@ async function compile(): Promise<void> {
 
   setStatus("Compiling…");
   setCompileIndicator("compiling");
+  // One compile at a time: the button is also the obvious double-click target.
+  ui.compileBtn.disabled = true;
   try {
     const result: CompileResponse = await compileDocument(doc.path);
     if (result.pdf) await pdf.load(result.pdf);
@@ -470,6 +539,8 @@ async function compile(): Promise<void> {
   } catch (error) {
     setStatus(String(error));
     setCompileIndicator("error", "Compile failed");
+  } finally {
+    ui.compileBtn.disabled = false;
   }
 }
 
@@ -1632,6 +1703,8 @@ function wireSplitter(): void {
 
 const GRAMMAR_MIN_HEIGHT = 80;
 const GRAMMAR_HEIGHT_KEY = "latexpad.grammarHeight";
+const PROBLEMS_MIN_HEIGHT = 80;
+const PROBLEMS_HEIGHT_KEY = "latexpad.problemsHeight";
 
 /** Clamp a number into `[min, max]`. */
 function clampNumber(value: number, min: number, max: number): number {
@@ -1706,6 +1779,7 @@ function wirePanelResize(panel: HTMLElement, handle: HTMLElement, key: string, m
 /** Wire both bottom panels' grips. */
 function wirePanelResizes(): void {
   wirePanelResize(ui.grammarPanel, ui.grammarResize, GRAMMAR_HEIGHT_KEY, GRAMMAR_MIN_HEIGHT);
+  wirePanelResize(ui.problemsPanel, ui.problemsResize, PROBLEMS_HEIGHT_KEY, PROBLEMS_MIN_HEIGHT);
 }
 
 /**
@@ -1800,6 +1874,7 @@ async function boot(): Promise<void> {
 
   ui.sidebarToggle.addEventListener("click", toggleSidebar);
   ui.sidebarRefresh.addEventListener("click", () => void refreshTree());
+  ui.compileBtn.addEventListener("click", () => void compile());
   ui.grammarStatus.addEventListener("click", () => {
     const show = ui.grammarPanel.hidden;
     ui.grammarPanel.hidden = !show;
@@ -1807,6 +1882,13 @@ async function boot(): Promise<void> {
   });
   ui.grammarClose.addEventListener("click", () => {
     ui.grammarPanel.hidden = true;
+  });
+  // The readout is the way into the problems list, like the grammar chip.
+  ui.compileStatus.addEventListener("click", () => {
+    ui.problemsPanel.hidden = !ui.problemsPanel.hidden;
+  });
+  ui.problemsClose.addEventListener("click", () => {
+    ui.problemsPanel.hidden = true;
   });
   ui.dictToggle.addEventListener("click", () => showDictionary(ui.dictView.hidden === true));
   const submitWord = () => {
@@ -1827,6 +1909,7 @@ async function boot(): Promise<void> {
 
     if (event.key === "Escape") {
       ui.grammarPanel.hidden = true;
+      ui.problemsPanel.hidden = true;
       editor.clearHighlight();
       menubar.close();
       closeModal();
@@ -1855,6 +1938,8 @@ async function boot(): Promise<void> {
   wirePanelResizes();
 
   restorePanelHeight(ui.grammarPanel, GRAMMAR_HEIGHT_KEY, GRAMMAR_MIN_HEIGHT);
+  restorePanelHeight(ui.problemsPanel, PROBLEMS_HEIGHT_KEY, PROBLEMS_MIN_HEIGHT);
+  setCompileIndicator("idle");
 
   await loadWords();
   applySettings();
@@ -2223,7 +2308,10 @@ async function runThemeProbe(outputPath: string): Promise<void> {
       appBackground: app ? getComputedStyle(app).backgroundColor : null,
       panel: status ? getComputedStyle(status).backgroundColor : null,
       text: getComputedStyle(editor.view.contentDOM).color,
-      accent: button ? getComputedStyle(button).backgroundColor : null,
+      accent: getComputedStyle(root).getPropertyValue("--accent").trim(),
+      buttonFill: button ? getComputedStyle(button).backgroundColor : null,
+      buttonBorder: button ? getComputedStyle(button).borderColor : null,
+      buttonText: button ? getComputedStyle(button).color : null,
       editorBackground: getComputedStyle(editor.view.dom).backgroundColor,
       syntax: syntaxOf(),
     };
@@ -2337,6 +2425,9 @@ async function runCompileProbe(outputPath: string): Promise<void> {
   });
 
   try {
+    // Let the compile that opening a project kicks off finish first: its result
+    // would otherwise land in the middle of these assertions.
+    await wait(2500);
     await saveDocument(
       brokenPath,
       "\\documentclass{article}\n\\begin{document}\nHello \\undefinedmacro world\n\\end{document}\n",
@@ -2358,12 +2449,64 @@ async function runCompileProbe(outputPath: string): Promise<void> {
     report.ui = {
       compileButton: document.getElementById("compile-btn") !== null,
       logPanel: document.getElementById("log-panel") !== null,
-      tag: ui.compileStatus.tagName,
-      iconKind: ui.compileIcon.querySelector("svg path")?.getAttribute("d")?.slice(0, 12) ?? null,
+      chipTag: ui.compileStatus.tagName,
     };
 
-    // Clean and warning-only documents, written by the probe so the check does
-    // not depend on whatever the sample project happens to contain.
+    // The panel must list what Tectonic said, one row per problem.
+    const rows = () =>
+      [...ui.problemsList.querySelectorAll<HTMLElement>(".problem-item")].map((row) => ({
+        line: row.querySelector(".grammar-line")?.textContent ?? null,
+        message: row.querySelector(".grammar-msg")?.textContent ?? null,
+        kind: row.querySelector(".grammar-kind")?.textContent ?? null,
+        severity: row.dataset.severity ?? null,
+      }));
+    report.panel = {
+      openedByFailure: ui.problemsPanel.hidden === false,
+      panelTitle: ui.problemsTitle.textContent,
+      rows: rows(),
+    };
+
+    // A row click must put the caret on the line it reports.
+    ui.problemsList.querySelector<HTMLElement>(".problem-item")?.click();
+    await wait(40);
+    report.jump = {
+      caretLine: editor.view.state.doc.lineAt(editor.view.state.selection.main.head).number,
+      expected: parsed.errors[0]?.line ?? null,
+    };
+
+    // Chip toggles the panel; Close closes it; the grip resizes and remembers.
+    const hiddenBefore = ui.problemsPanel.hidden;
+    ui.compileStatus.click();
+    await wait(20);
+    const hiddenAfterChip = ui.problemsPanel.hidden;
+    ui.problemsPanel.hidden = false;
+    ui.problemsClose.click();
+    await wait(20);
+    const hiddenAfterClose = ui.problemsPanel.hidden;
+    // Reopen for the resize check.
+    ui.problemsPanel.hidden = false;
+
+    const grip = (type: string, clientY: number) =>
+      ui.problemsResize.dispatchEvent(
+        new PointerEvent(type, { clientY, bubbles: true, cancelable: true, pointerId: 1 }),
+      );
+    const heightBefore = ui.problemsPanel.getBoundingClientRect().height;
+    grip("pointerdown", 700);
+    grip("pointermove", 650);
+    grip("pointerup", 650);
+    await wait(40);
+    const heightAfter = ui.problemsPanel.getBoundingClientRect().height;
+    report.toggle = {
+      hiddenBefore,
+      hiddenAfterChip,
+      hiddenAfterClose,
+      heightBefore: Math.round(heightBefore),
+      heightAfter: Math.round(heightAfter),
+      storedHeight: Number(localStorage.getItem("latexpad.problemsHeight")),
+    };
+
+    // Clean document: rows empty, and a clean result must not pop the panel.
+    ui.problemsPanel.hidden = true;
     const goodPath = `${outputPath}.good.tex`;
     await saveDocument(
       goodPath,
@@ -2372,8 +2515,15 @@ async function runCompileProbe(outputPath: string): Promise<void> {
     const fine = await compileDocument(goodPath);
     showCompileResult(fine);
     await wait(40);
-    report.good = { ok: fine.ok, errorCount: parseCompileLog(fine.log).errors.length, ...inspect() };
+    report.good = {
+      ok: fine.ok,
+      errorCount: parseCompileLog(fine.log).errors.length,
+      rows: rows(),
+      panelStayedClosed: ui.problemsPanel.hidden,
+      ...inspect(),
+    };
 
+    // Warning-only document: listed as warnings, panel not forced open.
     const warnPath = `${outputPath}.warn.tex`;
     await saveDocument(
       warnPath,
@@ -2386,7 +2536,9 @@ async function runCompileProbe(outputPath: string): Promise<void> {
     report.warning = {
       ok: warned.ok,
       errorCount: warnedSummary.errors.length,
-      warnings: warnedSummary.warnings,
+      warnings: warnedSummary.warnings.length,
+      panelTitle: ui.problemsTitle.textContent,
+      rows: rows(),
       ...inspect(),
     };
   } catch (error) {
