@@ -4305,7 +4305,47 @@ async function runDebugHarness(): Promise<void> {
         wrappedUp,
         wrappedDown,
       };
-      palette.close();
+
+      // The reported bug: hover a row, let focus drift onto it, press Tab.
+      const rowEls = [...ui.paletteList.querySelectorAll<HTMLElement>(".palette-row")];
+      const hoveredIndex = Math.min(3, rowEls.length - 1);
+      rowEls[hoveredIndex]?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+      await wait(60);
+      const afterHover = palette.snapshot().selected;
+      rowEls[hoveredIndex]?.focus();
+      const focusOnRow = document.activeElement === rowEls[hoveredIndex];
+      rowEls[hoveredIndex]?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }),
+      );
+      await wait(80);
+      report.focusDrift = {
+        hoveredIndex,
+        afterHover,
+        focusOnRow,
+        selectedAfterTab: palette.snapshot().selected,
+        focusBackInInput: document.activeElement === ui.paletteInput,
+      };
+
+      // The same Tab, but starting inside the editor: it must move the palette
+      // selection and leave the document alone.
+      const beforeText = editor.view.state.doc.toString();
+      editor.view.dispatch({ selection: { anchor: 0 } });
+      const caretLineBefore = editor.view.state.doc.lineAt(editor.view.state.selection.main.head).number;
+      editor.view.contentDOM.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }),
+      );
+      await wait(100);
+      report.tabFromEditor = {
+        selected: palette.snapshot().selected,
+        indentInserted: editor.view.state.doc.toString() !== beforeText,
+        caretLine: caretLineBefore,
+        docLines: editor.view.state.doc.lines,
+      };
+
+      // A press outside the card dismisses, like every other overlay.
+      ui.editorHost.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      await wait(150);
+      report.clickOutside = { open: palette.isOpen(), hidden: ui.palette.hidden };
 
       // And Escape, from a fresh open.
       void showPalette();

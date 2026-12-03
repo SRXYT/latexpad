@@ -221,7 +221,10 @@ above scattered hits. The backdrop blurs and dims the app, the only surface that
 does, so it reads as a layer above everything rather than a dialog in the middle
 of it. ↑/↓ or `Tab`/`Shift+Tab` move (wrapping at both ends), Enter runs, Esc
 (or `Ctrl+P` again) closes; the list leads with the File menu when the box is
-empty, because that is where people start.
+empty, because that is where people start. While it is open the palette owns its
+keys at document level — hovering a row cannot hand them back to the editor,
+where a stray `Tab` would indent a line — and a press outside the card dismisses
+it.
 
 **Figures** go through Insert ▸ Figure… or a paste: the image is copied into
 `figures/` with a sanitised, collision-free name and the skeleton is inserted
@@ -505,7 +508,7 @@ bar, because a click overwrites the status bar.
 | `tabprobe:<file>` | Open the completion list for a command, a math symbol, an environment and a reference; accept with a real Tab keydown; write the report to `<file>` |
 | `perfprobe:<file>` | Time the completion source, the open path and Tab acceptance on a small and a 492 kB document; write the numbers to `<file>` |
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
-| `paletteprobe:<file>` | Send the real `Ctrl+P`, then record the blur and veil, the first rows, and what a command, a symbol, a theme, a file and Escape each do |
+| `paletteprobe:<file>` | Send the real `Ctrl+P`, record the blur and veil, then quiz a command, a symbol, a theme and a file; check `Tab`/`Shift+Tab` walk and wrap, that a `Tab` pressed inside the editor moves the palette instead of indenting, and that a press outside dismisses it |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |
 | `probe` / `dump` | Report window, tab-strip and sidebar geometry |

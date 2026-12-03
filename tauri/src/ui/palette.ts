@@ -222,6 +222,8 @@ export function mountPalette(handles: PaletteHandles) {
 
   const close = (): void => {
     isOpen = false;
+    document.removeEventListener("keydown", onKeyDown, true);
+    document.removeEventListener("mousedown", onMouseDown, true);
     handles.backdrop.hidden = true;
     handles.backdrop.classList.remove("is-open");
     handles.input.value = "";
@@ -249,6 +251,8 @@ export function mountPalette(handles: PaletteHandles) {
     // A frame between `hidden` and the class, so the fade and the blur animate in.
     requestAnimationFrame(() => handles.backdrop.classList.add("is-open"));
     isOpen = true;
+    document.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("mousedown", onMouseDown, true);
     handles.input.focus();
   };
 
@@ -260,57 +264,95 @@ export function mountPalette(handles: PaletteHandles) {
   };
 
   handles.input.addEventListener("input", () => setQuery(handles.input.value));
-  handles.input.addEventListener("keydown", (event) => {
+  /**
+   * One key handler for the whole document while the palette is open.
+   *
+   * It has to be document-level, not input-level: hovering or clicking a row
+   * can move focus off the input, and a Tab that reaches the editor indents a
+   * line instead of moving the selection. Capture phase, so CodeMirror never
+   * sees the key first.
+   */
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (!isOpen) return;
+
+    // Keys the palette owns. Claiming them for the whole document is the point:
+    // with focus anywhere at all, a Tab that reaches the editor indents a line.
+    const owned =
+      event.key === "Escape" ||
+      event.key === "Enter" ||
+      event.key === "Tab" ||
+      event.key === "ArrowDown" ||
+      event.key === "ArrowUp" ||
+      event.key === "PageDown" ||
+      event.key === "PageUp" ||
+      (event.ctrlKey && (event.key === "n" || event.key === "p"));
+    if (!owned) {
+      // Anything else is typing: make sure it is the box that receives it.
+      if (document.activeElement !== handles.input) handles.input.focus();
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+
     if (event.key === "Escape") {
-      event.preventDefault();
       close();
       return;
     }
     if (event.key === "Enter") {
-      event.preventDefault();
       run(selected);
       return;
     }
     // Tab is the second pair of arrows: the focus never leaves the box, so the
     // browser's default (moving focus out of the palette) is never what is meant.
     if (event.key === "Tab") {
-      event.preventDefault();
       if (rows.length) {
         selected = (selected + (event.shiftKey ? -1 : 1) + rows.length) % rows.length;
         paintSelection(true);
       }
+      handles.input.focus();
       return;
     }
     if (event.key === "ArrowDown" || (event.key === "n" && event.ctrlKey)) {
-      event.preventDefault();
       selected = rows.length ? (selected + 1) % rows.length : 0;
       paintSelection(true);
       return;
     }
     if (event.key === "ArrowUp" || (event.key === "p" && event.ctrlKey)) {
-      event.preventDefault();
       selected = rows.length ? (selected - 1 + rows.length) % rows.length : 0;
       paintSelection(true);
       return;
     }
     if (event.key === "PageDown") {
-      event.preventDefault();
       selected = Math.min(rows.length - 1, selected + 8);
       paintSelection(true);
       return;
     }
     if (event.key === "PageUp") {
-      event.preventDefault();
       selected = Math.max(0, selected - 8);
       paintSelection(true);
+    }
+  };
+
+  const card = (): HTMLElement | null =>
+    handles.backdrop.querySelector<HTMLElement>(".palette-card");
+
+  /**
+   * A press anywhere outside the card closes the palette, and a press on a row
+   * never takes focus from the input — a focused button would send the next
+   * keystroke to the page rather than to the list.
+   */
+  const onMouseDown = (event: MouseEvent): void => {
+    if (!isOpen) return;
+    const target = event.target as Node | null;
+    const box = card();
+    if (target && box && box.contains(target)) {
+      if ((target as HTMLElement).closest(".palette-row")) event.preventDefault();
       return;
     }
-  });
+    close();
+  };
 
-  // Clicking the veil, not the card, dismisses.
-  handles.backdrop.addEventListener("mousedown", (event) => {
-    if (event.target === handles.backdrop) close();
-  });
+  handles.input.addEventListener("input", () => setQuery(handles.input.value));
 
   return {
     open,
