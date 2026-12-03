@@ -108,17 +108,17 @@ body.maximized #app {
   background: var(--panel-2);
 }
 .btn.primary {
-  /* Tinted with the theme's accent instead of filled with it. A solid accent
-     block is the loudest thing on the bar, and the pale accents (Gruvbox
-     yellow, Solarized cyan) force dark text that fights the hue; a tint keeps
-     the palette's colour while still reading as the primary action. */
-  background: color-mix(in srgb, var(--accent) 18%, var(--panel));
-  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
-  color: var(--text);
-}
-.btn.primary:hover {
-  background: color-mix(in srgb, var(--accent) 28%, var(--panel));
+  /* Solid accent fill, taken from the active theme: `--accent` is the palette's
+     own accent (the default pair borrows the desktop's) and `--accent-text` is
+     the contrast colour that palette pairs with it. */
+  background: var(--accent);
   border-color: var(--accent);
+  color: var(--accent-text);
+}
+.btn.primary:hover:not(:disabled) {
+  /* Brightness rather than a mixed colour: it works for pale accents (Gruvbox
+     yellow) and deep ones (Solarized blue) without recomputing text contrast. */
+  filter: brightness(1.08);
 }
 .btn.primary:disabled {
   opacity: 0.55;
