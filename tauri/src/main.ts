@@ -4665,16 +4665,26 @@ async function runUiProbe(outputPath: string): Promise<void> {
       const doc = activeDoc();
       if (!doc) throw new Error("no active document");
       const marker = `% autosave ${Date.now()}`;
+      const healthy = editor.getText();
       // Put the caret at the end: the step is about saving, not about where the
       // cursor happened to be after a reorder.
       editor.view.dispatch({ selection: { anchor: editor.view.state.doc.length } });
       editor.insert(`\n${marker}`);
       await wait(AUTOSAVE_MS + 700);
       const onDisk = await readDocument(doc.path);
+      const wrote = onDisk.includes(marker);
+      const dirty = doc.dirty;
+
+      // Prove the autosave wrote, then take the marker back out: a probe that
+      // leaves its own text in the document is a bug in the probe.
+      editor.setText(healthy);
+      await savePath(doc.path, { autoCompile: false });
+      const afterRestore = await readDocument(doc.path);
       state.settings.autoSave = false;
       report.autosave = {
-        wrote: onDisk.includes(marker),
-        dirty: doc.dirty,
+        wrote,
+        dirty,
+        restored: !afterRestore.includes(marker) && afterRestore === healthy,
         savedAt: doc.path.split("/").pop(),
       };
     });

@@ -609,6 +609,13 @@ click in the PDF) and prints the result into the status bar.
 
 ## Dev hooks
 
+Every probe drives the running app, so it writes into the project it is given:
+`uiprobe` edits and compiles, the drop step copies files in, and autosave is
+proven by actually saving. Point them at a scratch copy — the fixtures under
+`~/.hermes/cache/scratch` — never at a document you care about. `uiprobe` puts
+back the text it edits (`autosave.restored` in its report), but the history
+snapshots it creates stay in `.latexpad/`.
+
 `LATEXPAD_DEBUG=flag,flag,…` makes the app exercise itself on startup. Every
 flag is handled by `runDebugHarness()` in `src/main.ts`; unset in normal use.
 Flags are matched as whole comma-separated items (`zoomprobe` does not trigger
