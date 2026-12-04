@@ -235,7 +235,6 @@ export function mountPalette(handles: PaletteHandles) {
     document.removeEventListener("keydown", onKeyDown, true);
     document.removeEventListener("mousedown", onMouseDown, true);
     handles.backdrop.hidden = true;
-    handles.backdrop.classList.remove("is-open");
     handles.input.value = "";
     query = "";
     rows = [];
@@ -265,10 +264,8 @@ export function mountPalette(handles: PaletteHandles) {
     handles.input.value = "";
     handles.backdrop.hidden = false;
     render();
-    // A frame between `hidden` and the class, so the fade and the blur animate in.
-    requestAnimationFrame(() => {
-      if (isOpen) handles.backdrop.classList.add("is-open");
-    });
+    // No entrance animation: the palette appears at once, like a menu. The blur
+    // is a surface treatment, not a transition.
     isOpen = true;
     document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("mousedown", onMouseDown, true);

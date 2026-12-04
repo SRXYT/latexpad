@@ -337,6 +337,38 @@ The raw log is no longer inert text: `error: main.tex:12: …` and the classic
 `l.12` points into the document that was compiled, which is the only file it
 can mean. Error banners are coloured; everything else stays selectable.
 
+### Desktop feel
+
+Four things separate this from a web page in a window, and they are the reason
+the app does not read as a browser:
+
+- **Context menus** everywhere the pointer is: a tab (close, close others, close
+  to the right, copy path, reveal, compile that file), a tree row (open,
+  compile, copy, reveal), the editor (cut/copy/paste, select all, go to line,
+  toggle comment) and the preview (find, zoom presets, invert, save, print).
+  The webview's own menu never appears — the event is cancelled on every
+  surface except text fields, where the platform editing menu is what people
+  expect.
+- **Instant surfaces.** Dialogs, menus and the palette appear in one frame (2 ms
+  measured); only the dialog's *dismissal* fades, for 90 ms. A fade-in is the
+  loudest "web app" tell in a dialog, and Adwaita does not have one.
+- **Overlay scrollbars.** A 10 px thumb on a transparent track, brightening on
+  hover. WebKitGTK cannot auto-hide, so the bar is made thin and trackless to
+  read as an overlay rather than a widget.
+- **No overscroll.** `overscroll-behavior: none` on the document and `contain`
+  inside every pane: on macOS a webview rubber-bands the whole page, which no
+  native window does.
+
+Alongside those: one accent focus ring (2 px, offset) instead of the browser
+halo, and chrome-wide `user-select: none` with an explicit allow-list (editor,
+PDF text layer, log, dialog bodies).
+
+The window is created hidden and revealed from Rust on page load — after the
+theme and layout are applied, so there is no white flash — with its remembered
+size, position and maximised state restored while it is still hidden. Geometry
+is saved 400 ms after a move or resize and again on close, atomically, so a crash
+mid-write cannot lose it.
+
 ### Chrome is not selectable
 
 Menus, the rail, the file tree, tabs, the status bar and the palette are
@@ -630,7 +662,7 @@ bar, because a click overwrites the status bar.
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
 | `stressprobe:<file>` | On a hostile project (322 files, a 3 MB document, a 5 000-entry `.bib`, a book that compiles to ~150 pages): time the tree, outline, search, palette build and query, opening the big file, a citation completion inside it, switching documents, the compile and `wordAt` on the rendered pages. Measured on this machine: tree 32 ms, outline 319 ms, search 727 ms (200 lines in 60 files), palette 78 ms for 1 057 entries, 3.1 M-character file open 352 ms, citation completion 96 ms for 5 000 keys, tab switch 52 ms, compile 4.0 s for a 167-page PDF |
 | `paletteprobe:<file>` | Send the real `Ctrl+P`, record the blur and veil, then quiz a command, a symbol, a theme and a file; check `Tab`/`Shift+Tab` walk and wrap, that a `Tab` pressed inside the editor moves the palette instead of indenting, and that a press outside dismisses it |
-| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, a backwards selection, and that chrome is not selectable while the editor and log are |
+| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, the four context menus (tab, tree, keyboard navigation, cancelled native menu), instant surfaces and overscroll/scrollbar measurements, window geometry persistence, a backwards selection, and that chrome is not selectable while the editor and log are |
 | `modalprobe:<file>` | Close a dialog and open another in the same task (the File/View menu pattern), then dismiss by Escape: proves the first dialog's fade cannot blank the second and that a dismissed promise settles |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |

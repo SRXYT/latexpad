@@ -9,6 +9,8 @@
 //! Windows.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+pub mod windowstate;
+
 use latexpad_core::compiler;
 use latexpad_core::latex_lint::{self, Diagnostic};
 use latexpad_core::assets::{self, ImportedAsset};
@@ -684,6 +686,21 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        // The window is created hidden so nothing is painted until the theme and
+        // layout are in place. It is revealed from here, on page load, not from
+        // JavaScript: WebKit suspends a hidden page, so a script that had to run
+        // to reveal the window would never get the chance.
+        .on_page_load(|webview, payload| {
+            if !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+                return;
+            }
+            let app = webview.app_handle().clone();
+            // Restoring also reveals: size and position are applied while the
+            // window is still hidden, so there is no visible jump.
+            if windowstate::window_state_restore(app).is_err() {
+                let _ = webview.window().show();
+            }
+        })
         // Personal dictionary and the Harper warm-up both happen before the
         // first lint request arrives.
         .setup(|app| {
@@ -694,6 +711,7 @@ pub fn run() {
             std::thread::spawn(|| {
                 let _ = latexpad_core::latex_lint::lint_latex("Warm the dictionary up.");
             });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -728,6 +746,10 @@ pub fn run() {
             save_pdf_copy,
             path_size,
             import_zip,
+            windowstate::window_state_load,
+            windowstate::window_state_restore,
+            windowstate::window_state_save,
+            windowstate::window_state_persist,
             desktop_theme
         ])
         .run(tauri::generate_context!())

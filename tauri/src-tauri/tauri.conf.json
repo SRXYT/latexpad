@@ -20,7 +20,8 @@
         "minHeight": 480,
         "devtools": false,
         "decorations": false,
-        "transparent": true
+        "transparent": true,
+        "visible": false
       }
     ],
     "security": {

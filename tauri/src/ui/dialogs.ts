@@ -27,7 +27,7 @@ export function openModal(
   closeModal();
 
   // A hide scheduled by the dialog being replaced must not blank this one:
-  // `close()` waits 140 ms for the fade, and dialogs are often opened back to
+  // `close()` waits 90 ms for the fade, and dialogs are often opened back to
   // back (`closeModal(); showSettings();`).
   const mine = ++generation;
   window.clearTimeout(hideTimer);
@@ -72,7 +72,7 @@ export function openModal(
       if (mine !== generation) return; // a newer dialog owns the card now
       host.hidden = true;
       box.replaceChildren();
-    }, 140);
+    }, 90);
   };
   cancelCurrent = () => close(true);
 

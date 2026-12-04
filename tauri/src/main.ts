@@ -63,6 +63,12 @@ import { CompletionContext } from "@codemirror/autocomplete";
 import { PdfPane } from "./pdf";
 import type { WordHit } from "./pdf";
 import { closeModal, confirmAction, openModal, promptText } from "./ui/dialogs";
+import {
+  closeContextMenu,
+  contextMenuOpen,
+  showContextMenu,
+  type MenuEntry,
+} from "./ui/contextmenu";
 import { openRecentDialog, recentProjects, rememberProject } from "./ui/recent";
 import { openTableWizard } from "./ui/tablewizard";
 import { countWords, sectionSpan, statsFor } from "./ui/wordstats";
@@ -402,10 +408,216 @@ function scheduleSecondAutosave(): void {
   }, AUTOSAVE_MS);
 }
 
+/**
+ * Bring the window back and start remembering its geometry.
+ *
+ * The window is created hidden, so nothing is painted until the app has applied
+ * its theme and layout: a visible window at that point shows a white (or
+ * transparent-but-empty) frame for a beat, which no native app does.
+ */
+async function restoreWindowState(): Promise<void> {
+  const appWindow = getCurrentWindow();
+  // The window is revealed by Rust on page load — a hidden page's scripts are
+  // suspended, so the show cannot wait on this function. The geometry was
+  // applied there too; all that is left is to keep it up to date.
+  let timer = 0;
+  const persist = (): void => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => void invoke("window_state_persist").catch(() => {}), 400);
+  };
+  await appWindow.onResized(persist);
+  await appWindow.onMoved(persist);
+  await appWindow.onCloseRequested(async () => {
+    window.clearTimeout(timer);
+    await invoke("window_state_persist").catch(() => {});
+  });
+}
+
 /** Where the last successful compile wrote its PDF, for "Save PDF as…". */
 let lastPdfPath: string | null = null;
 /** The document that was compiled, so a bare `l.12` in the log has a target. */
 let lastCompilePath: string | null = null;
+
+/** Close several documents with a single confirmation for their unsaved work. */
+async function closeMany(paths: string[]): Promise<void> {
+  const dirty = paths
+    .map((path) => docFor(path))
+    .filter((doc): doc is Doc => Boolean(doc && doc.dirty));
+  if (dirty.length) {
+    const ok = await confirmAction(
+      "Close documents",
+      `Discard unsaved changes in ${dirty.length} ${dirty.length === 1 ? "document" : "documents"}?`,
+      "Discard",
+    );
+    if (!ok) return;
+    // Cleared so `closeDocument` does not ask again, once per document.
+    for (const doc of dirty) doc.dirty = false;
+  }
+  for (const path of [...paths]) await closeDocument(path);
+}
+
+/** Open the file's folder in the tree and scroll its row into view. */
+function revealInTree(path: string): void {
+  const ancestors: string[] = [];
+  for (let index = 0; index < path.length; index += 1) {
+    if (path[index] === "/" || path[index] === "\\") ancestors.push(path.slice(0, index));
+  }
+  for (const ancestor of ancestors) state.expanded.add(ancestor);
+  showSidebarPanel("files");
+  renderTree();
+  const row = [...ui.tree.querySelectorAll<HTMLElement>(".tree-row")].find(
+    (candidate) => candidate.title === path,
+  );
+  row?.scrollIntoView({ block: "nearest" });
+}
+
+function copyPath(path: string): void {
+  void navigator.clipboard.writeText(path).then(
+    () => setStatus("Path copied"),
+    () => setStatus("Could not copy the path"),
+  );
+}
+
+/** The tab strip's menu: closing in bulk, copying, compiling that file. */
+function tabMenu(path: string): MenuEntry[] {
+  const index = state.docs.findIndex((doc) => doc.path === path);
+  const after = state.docs.slice(index + 1).map((doc) => doc.path);
+  const others = state.docs.filter((doc) => doc.path !== path).map((doc) => doc.path);
+  return [
+    { label: "Close", hint: "Ctrl+W", run: () => void closeDocument(path) },
+    { label: "Close others", disabled: others.length === 0, run: () => void closeMany(others) },
+    { label: "Close to the right", disabled: after.length === 0, run: () => void closeMany(after) },
+    { separator: true },
+    { label: "Copy path", run: () => copyPath(path) },
+    { label: "Reveal in Files", run: () => revealInTree(path) },
+    { separator: true },
+    {
+      label: "Compile this file",
+      disabled: !path.endsWith(".tex"),
+      run: () => {
+        void openDocument(path).then(() => compile());
+      },
+    },
+  ];
+}
+
+/** A file row in the tree: open, compile, copy, reveal. */
+function treeMenu(path: string): MenuEntry[] {
+  const isTex = /\.tex$/i.test(path);
+  return [
+    { label: "Open", run: () => void openDocument(path) },
+    { label: "Compile this file", disabled: !isTex, run: () => void openDocument(path).then(() => compile()) },
+    { separator: true },
+    { label: "Copy path", run: () => copyPath(path) },
+    { label: "Reveal in Files", run: () => revealInTree(path) },
+  ];
+}
+
+/** The editor's menu: the clipboard actions people expect, then navigation. */
+function editorMenu(): MenuEntry[] {
+  const view = activeEditor();
+  const hasSelection = view.view.state.selection.ranges.some((range) => !range.empty);
+  return [
+    {
+      label: "Cut",
+      hint: "Ctrl+X",
+      disabled: !hasSelection,
+      run: () => {
+        void navigator.clipboard.writeText(view.selectionText());
+        view.insert("");
+      },
+    },
+    {
+      label: "Copy",
+      hint: "Ctrl+C",
+      disabled: !hasSelection,
+      run: () => void navigator.clipboard.writeText(view.selectionText()),
+    },
+    {
+      label: "Paste",
+      hint: "Ctrl+V",
+      run: () => {
+        void navigator.clipboard.readText().then((text) => {
+          if (text) view.insert(text);
+        });
+      },
+    },
+    { label: "Select all", hint: "Ctrl+A", run: () => view.selectAll() },
+    { separator: true },
+    { label: "Go to line…", hint: "Ctrl+G", run: () => void goToLineDialog() },
+    { label: "Toggle comment", hint: "Ctrl+/", run: () => view.toggleComments() },
+  ];
+}
+
+/** The preview's menu: find, zoom presets, output actions. */
+function pdfMenu(): MenuEntry[] {
+  return [
+    { label: "Find in PDF…", hint: "Ctrl+F", run: openPdfFind },
+    { separator: true },
+    { label: "Zoom to 100%", run: () => pdf.setZoom(100) },
+    { label: "Fit width", run: () => pdf.setZoom("fit-width") },
+    { label: "Fit height", run: () => pdf.setZoom("fit-height") },
+    {
+      label: "Invert pages",
+      checked: state.settings.pdfInvert,
+      run: () => {
+        state.settings.pdfInvert = !state.settings.pdfInvert;
+        pdf.setInvert(state.settings.pdfInvert);
+        ui.pdfInvert.checked = state.settings.pdfInvert;
+        applySettings();
+      },
+    },
+    { separator: true },
+    { label: "Save PDF as…", disabled: !lastPdfPath, run: () => void savePdfAs() },
+    { label: "Print…", disabled: !lastPdfPath, run: () => void printPdf() },
+  ];
+}
+
+/**
+ * One right-click handler for the whole window.
+ *
+ * The webview's own menu (Reload, Back, "Inspect Element") is the loudest
+ * browser tell left, so every surface either has its own menu or none. Fields
+ * keep their native editing menu — cutting and pasting inside a text input is
+ * the one place where the platform menu is what people expect.
+ */
+document.addEventListener(
+  "contextmenu",
+  (event) => {
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+
+    const tab = target.closest<HTMLElement>(".tab");
+    const row = target.closest<HTMLElement>(".tree-row");
+    const inEditor = target.closest(".cm-editor");
+    const inPdf = target.closest("#pdf-pane");
+
+    if (tab?.dataset.path) {
+      event.preventDefault();
+      showContextMenu({ x: event.clientX, y: event.clientY, items: tabMenu(tab.dataset.path), ariaLabel: "Tab" });
+      return;
+    }
+    if (row?.title) {
+      event.preventDefault();
+      showContextMenu({ x: event.clientX, y: event.clientY, items: treeMenu(row.title), ariaLabel: "File" });
+      return;
+    }
+    if (inEditor) {
+      event.preventDefault();
+      showContextMenu({ x: event.clientX, y: event.clientY, items: editorMenu(), ariaLabel: "Editor" });
+      return;
+    }
+    if (inPdf) {
+      event.preventDefault();
+      showContextMenu({ x: event.clientX, y: event.clientY, items: pdfMenu(), ariaLabel: "Preview" });
+      return;
+    }
+    // A text field keeps the platform menu; anything else gets none at all.
+    if (target.closest("input, textarea")) return;
+    event.preventDefault();
+  },
+  true,
+);
 
 /** Timer behind the compile-on-edit debounce. */
 let autoCompileTimer = 0;
@@ -3196,8 +3408,12 @@ async function boot(): Promise<void> {
     const mod = event.ctrlKey || event.metaKey;
 
     if (event.key === "Escape") {
-      // The find bar is the innermost surface: Escape closes it before it
-      // starts closing panels behind it.
+      // Innermost surface first: a context menu, then the find bar, then the
+      // panels behind them.
+      if (contextMenuOpen()) {
+        closeContextMenu();
+        return;
+      }
       if (!ui.pdfFind.hidden) {
         closePdfFind();
         return;
@@ -3282,6 +3498,13 @@ async function boot(): Promise<void> {
   const folder = await invokeInitialFolder();
   if (folder) await loadProject(folder);
   else setStatus("Ready — open a folder");
+
+  // Two frames after the first paint: the content is there, the theme is
+  // applied, and only now is the window shown and its saved geometry restored.
+  await new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+  );
+  await restoreWindowState();
 
   await runDebugHarness();
 }
@@ -4288,6 +4511,151 @@ async function runUiProbe(outputPath: string): Promise<void> {
         // The places a user copies from must stay selectable.
         editor: userSelectOf(editor.view.contentDOM),
         log: none(".compile-log"),
+      };
+    });
+
+    // ---- 11d. context menus
+    await guard("contextMenu", async () => {
+      const tab = ui.tabs.querySelector<HTMLElement>(".tab");
+      const row = ui.tree.querySelector<HTMLElement>(".tree-row");
+      if (!tab || !row) throw new Error("no tab or tree row to right-click");
+
+      const rect = tab.getBoundingClientRect();
+      tab.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX: rect.left + 12,
+          clientY: rect.top + 10,
+        }),
+      );
+      await wait(60);
+      const menu = document.querySelector<HTMLElement>(".ctx-menu");
+      const items = menu ? menu.querySelectorAll(".ctx-item").length : 0;
+      const focused = document.activeElement?.className ?? "";
+      const firstActive = menu?.querySelector(".ctx-item.is-active")?.textContent ?? null;
+
+      // Arrow keys move the highlight.
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }),
+      );
+      await wait(40);
+      const afterArrow = menu?.querySelector(".ctx-item.is-active")?.textContent ?? null;
+
+      document.activeElement?.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+      );
+      await wait(60);
+      const closedByEscape = !contextMenuOpen();
+
+      // A tree row opens its own menu, and running an item closes it.
+      const rowRect = row.getBoundingClientRect();
+      row.dispatchEvent(
+        new MouseEvent("contextmenu", {
+          bubbles: true,
+          cancelable: true,
+          clientX: rowRect.left + 12,
+          clientY: rowRect.top + 8,
+        }),
+      );
+      await wait(60);
+      const treeItems = [...document.querySelectorAll<HTMLElement>(".ctx-menu .ctx-item")].map(
+        (item) => item.textContent?.trim() ?? "",
+      );
+      const copyItem = [...document.querySelectorAll<HTMLElement>(".ctx-menu .ctx-item")].find(
+        (item) => item.textContent?.includes("Copy path"),
+      );
+      copyItem?.click();
+      await wait(60);
+      const ranAndClosed = !contextMenuOpen();
+
+      // The webview's own menu never appears: the event is cancelled.
+      const plain = ui.tabs;
+      const plainEvent = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+      plain.dispatchEvent(plainEvent);
+      await wait(30);
+      const suppressed = plainEvent.defaultPrevented;
+      closeContextMenu();
+
+      report.contextMenu = {
+        items,
+        focusIsRow: focused.includes("ctx-item"),
+        firstActive,
+        movedByArrow: afterArrow !== firstActive,
+        closedByEscape,
+        treeItems,
+        ranAndClosed,
+        suppressed,
+      };
+    });
+
+    // ---- 11e. surfaces open instantly, and there is no page overscroll
+    await guard("nativeFeel", async () => {
+      const modal = document.querySelector<HTMLElement>(".modal");
+      const paletteBackdrop = ui.palette;
+      menubar.open(0);
+      await wait(60);
+      const dropdown = document.querySelector<HTMLElement>(".menu-dropdown");
+      const dropdownTransition = dropdown ? getComputedStyle(dropdown).transitionDuration : "missing";
+      menubar.close();
+      await wait(40);
+
+      // A menu appears in the same frame: measure it rather than trusting CSS.
+      const started = performance.now();
+      showContextMenu({ x: 40, y: 40, items: [{ label: "Probe" }] });
+      const menuNode = document.querySelector<HTMLElement>(".ctx-menu");
+      const visibleAt = performance.now() - started;
+      const menuVisible = menuNode ? getComputedStyle(menuNode).opacity === "1" : false;
+      closeContextMenu();
+
+      // The scrollbar rule exists and is thin: an overflowing box tells us the
+      // width the engine actually reserves.
+      const box = document.createElement("div");
+      box.style.cssText = "position:absolute;left:-9999px;top:0;width:120px;height:80px;overflow:auto";
+      const inner = document.createElement("div");
+      inner.style.height = "400px";
+      box.append(inner);
+      document.body.append(box);
+      const scrollbar = box.offsetWidth - box.clientWidth;
+      box.remove();
+
+      const sheetHasScrollbarRule = [...document.styleSheets].some((sheet) => {
+        try {
+          return [...sheet.cssRules].some((rule) => rule.cssText.includes("::-webkit-scrollbar"));
+        } catch {
+          return false;
+        }
+      });
+
+      report.nativeFeel = {
+        modalTransition: modal ? getComputedStyle(modal).transitionDuration : null,
+        paletteTransition: getComputedStyle(paletteBackdrop).transitionDuration,
+        dropdownTransition,
+        menuVisibleAt: Math.round(visibleAt),
+        menuVisible,
+        overscroll: getComputedStyle(document.documentElement).overscrollBehavior,
+        paneOverscroll: getComputedStyle(
+          ui.editorHost.querySelector(".cm-scroller") ?? editor.view.contentDOM,
+        ).overscrollBehavior,
+        scrollbarWidth: scrollbar,
+        sheetHasScrollbarRule,
+      };
+    });
+
+    // ---- 11f. window geometry is remembered
+    await guard("windowState", async () => {
+      await invoke("window_state_persist");
+      const saved = await invoke<{ width: number; height: number; maximized: boolean } | null>(
+        "window_state_load",
+      );
+      report.windowState = {
+        saved: saved !== null,
+        width: saved?.width ?? 0,
+        height: saved?.height ?? 0,
+        closeToWindow:
+          saved !== null &&
+          Math.abs(saved.width - window.innerWidth) <= 2 &&
+          Math.abs(saved.height - window.innerHeight) <= 2,
       };
     });
 
