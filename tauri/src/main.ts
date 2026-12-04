@@ -4297,6 +4297,21 @@ async function runDebugHarness(): Promise<void> {
       press("Tab");
       await wait(60);
       const wrappedDown = palette.snapshot().selected;
+      // Shift+Tab in the two shapes a GTK/WebKit keydown can arrive in: with
+      // `shiftKey`, and as the `ISO_Left_Tab` key GDK maps it to.
+      press("Tab");
+      await wait(50);
+      press("Tab");
+      await wait(50);
+      const beforeShift = palette.snapshot().selected;
+      press("ISO_Left_Tab");
+      await wait(50);
+      const viaIso = palette.snapshot().selected;
+      press("ISO_Left_Tab", true);
+      await wait(50);
+      const viaIsoShift = palette.snapshot().selected;
+      report.shiftTab = { beforeShift, viaIso, viaIsoShift };
+
       report.tab = {
         rows: rowsAfterWrap,
         start: startIndex,

@@ -277,10 +277,14 @@ export function mountPalette(handles: PaletteHandles) {
 
     // Keys the palette owns. Claiming them for the whole document is the point:
     // with focus anywhere at all, a Tab that reaches the editor indents a line.
+    // GTK reports Shift+Tab as `ISO_Left_Tab` rather than `Tab` + shiftKey, and
+    // WebKitGTK passes that through — so both spellings are the same key here.
+    const isTab = event.key === "Tab" || event.key === "ISO_Left_Tab" || event.code === "Tab";
+    const backwards = event.shiftKey || event.key === "ISO_Left_Tab";
     const owned =
       event.key === "Escape" ||
       event.key === "Enter" ||
-      event.key === "Tab" ||
+      isTab ||
       event.key === "ArrowDown" ||
       event.key === "ArrowUp" ||
       event.key === "PageDown" ||
@@ -304,9 +308,9 @@ export function mountPalette(handles: PaletteHandles) {
     }
     // Tab is the second pair of arrows: the focus never leaves the box, so the
     // browser's default (moving focus out of the palette) is never what is meant.
-    if (event.key === "Tab") {
+    if (isTab) {
       if (rows.length) {
-        selected = (selected + (event.shiftKey ? -1 : 1) + rows.length) % rows.length;
+        selected = (selected + (backwards ? -1 : 1) + rows.length) % rows.length;
         paintSelection(true);
       }
       handles.input.focus();
