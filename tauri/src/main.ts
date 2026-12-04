@@ -573,14 +573,24 @@ function renderProblems(): void {
 /** Update the readout from a finished compile (also used by the dev probe). */
 function showCompileResult(result: CompileResponse): void {
   const summary = parseCompileLog(result.log);
+  // Whether there was anything to fix before this compile: that is what makes
+  // closing the panel a response to fixing rather than a surprise.
+  const hadErrors = (lastCompile?.errors.length ?? 0) > 0;
   lastCompile = summary;
   lastCompileLog = result.log;
   renderProblems();
   // Keep the open tab honest: if the log is showing, replace it.
   if (panelTab === "log") showPanelTab("log");
+
   // A failure is worth interrupting for; warnings are not. Every path that
   // shows a result gets this, including auto-compile on save.
-  if (!result.ok) ui.problemsPanel.hidden = false;
+  if (!result.ok || summary.errors.length > 0) {
+    ui.problemsPanel.hidden = false;
+  } else if (hadErrors) {
+    // Nothing left to fix: the list has done its job and gets out of the way,
+    // warnings or no warnings. A panel opened by hand for the log stays open.
+    ui.problemsPanel.hidden = true;
+  }
   if (result.ok) {
     const label = describeCompile(summary, true);
     setCompileIndicator("clean", label);
@@ -3126,7 +3136,8 @@ async function runCompileProbe(outputPath: string): Promise<void> {
       ok: fine.ok,
       errorCount: parseCompileLog(fine.log).errors.length,
       rows: rows(),
-      panelStayedClosed: ui.problemsPanel.hidden,
+      // The panel was open from the broken compile; a clean one must close it.
+      panelClosedAfterFix: ui.problemsPanel.hidden,
       ...inspect(),
     };
 
@@ -3145,6 +3156,8 @@ async function runCompileProbe(outputPath: string): Promise<void> {
       errorCount: warnedSummary.errors.length,
       warnings: warnedSummary.warnings.length,
       panelTitle: ui.problemsTitle.textContent,
+      // Warnings alone must not reopen a panel that closed when errors went away.
+      panelHiddenAfterWarnings: ui.problemsPanel.hidden,
       rows: rows(),
       ...inspect(),
     };

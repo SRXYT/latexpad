@@ -273,8 +273,9 @@ the compile result and the engine path.
 **Compile errors** land in a problems panel under the editor, built like the suggestions panel: one
 row per problem, `line 3` on the left, the message, and the severity on the right in red
 (`error`) or amber (`warning`); clicking a row jumps to that line. A failed compile opens the
-panel, a clean one leaves it closed but still lists any warnings in it, and the grip above it
-resizes and remembers — same handle as the suggestions panel. The status bar keeps the summary
+panel; a compile that no longer has errors closes it again, warnings or none, because the list
+has done its job once there is nothing to fix — a panel opened by hand to read the log is left
+alone. The grip above it resizes and remembers — same handle as the suggestions panel. The status bar keeps the summary
 next to the grammar control (`1 error`, `No errors`, `No errors · 2 warnings`) and the chip
 toggles the panel.
 
@@ -471,7 +472,7 @@ bar, because a click overwrites the status bar.
 | `theme:<id>` | Apply a palette by id (`theme:dracula`), for screenshots |
 | `modal:themes` | Open the theme gallery |
 | `themeprobe:<file>` | Apply all 12 choices, read the painted colours, click through the gallery; write the report to `<file>` |
-| `compileprobe:<file>` | Compile a broken, a clean and a warning-only document; report the parsed problems, the panel rows, the row-jump and the status readout |
+| `compileprobe:<file>` | Compile a broken, a clean and a warning-only document; report the parsed problems, the panel rows, the row-jump, that a clean compile closes the panel the failure opened, that warnings do not reopen it, and the status readout |
 | `jump:N` | Put the caret on line `N` |
 | `menu:N` | Open the `N`-th top-level menu |
 | `modal:settings\|symbols\|history\|words` | Open that dialog |
