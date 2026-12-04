@@ -33,6 +33,9 @@ pub struct CompileResponse {
     /// Base64-encoded PDF. Small documents only (a few MB), which avoids
     /// registering a custom protocol just to hand the webview a byte array.
     pub pdf: Option<String>,
+    /// Where the engine wrote the PDF inside the project, for "Save PDF as…"
+    /// and printing — copying the file avoids a second base64 round-trip.
+    pub pdf_path: Option<String>,
     pub has_synctex: bool,
 }
 
@@ -188,14 +191,55 @@ async fn compile_document(
         *guard = output.synctex;
     }
 
+    let pdf_path = output
+        .pdf_path
+        .as_ref()
+        .map(|path| path.to_string_lossy().into_owned());
     Ok(CompileResponse {
         ok: output.ok,
         log: output.log,
         engine: output.engine,
         duration_ms: output.duration_ms as u64,
         pdf: output.pdf.map(|bytes| B64.encode(bytes)),
+        pdf_path,
         has_synctex,
     })
+}
+
+/// Extract an Overleaf-style archive into the project root.
+///
+/// The archive is read here rather than in the webview: a 20 MB `.zip` does not
+/// belong in a JSON bridge, and the extractor rejects paths that escape the
+/// project (see `archive::extract_zip`).
+#[tauri::command]
+fn import_zip(root: String, archive: String) -> Result<latexpad_core::archive::ZipReport, String> {
+    let bytes = std::fs::read(&archive).map_err(|e| format!("read {archive}: {e}"))?;
+    latexpad_core::archive::extract_zip(&bytes, Path::new(&root))
+}
+
+/// Size of a file on disk, for the headless checks ("did the copy land?").
+#[tauri::command]
+fn path_size(path: String) -> Result<u64, String> {
+    std::fs::metadata(&path)
+        .map(|meta| meta.len())
+        .map_err(|e| format!("stat {path}: {e}"))
+}
+
+/// Copy the compiled PDF to `dest` ("Save PDF as…").
+///
+/// The webview never needs the bytes: the engine already wrote them next to the
+/// project, so this is one copy instead of base64 in and base64 out.
+#[tauri::command]
+fn save_pdf_copy(source: String, dest: String) -> Result<u64, String> {
+    let from = Path::new(&source);
+    if !from.is_file() {
+        return Err(format!("No compiled PDF at {source}"));
+    }
+    let to = Path::new(&dest);
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    std::fs::copy(from, to).map_err(|e| format!("copy to {dest}: {e}"))
 }
 
 /// Source line -> page and rectangle (PDF points, origin top-left).
@@ -681,6 +725,9 @@ pub fn run() {
             list_history,
             read_history,
             restore_history,
+            save_pdf_copy,
+            path_size,
+            import_zip,
             desktop_theme
         ])
         .run(tauri::generate_context!())

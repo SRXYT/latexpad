@@ -2,6 +2,7 @@
 //! The Tauri frontend only deals with state and messages; nothing here depends
 //! on a GUI toolkit.
 
+pub mod archive;
 pub mod assets;
 pub mod bib;
 pub mod compiler;

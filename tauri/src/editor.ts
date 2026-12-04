@@ -263,6 +263,14 @@ export interface Editor {
   wrap: (before: string, after: string, placeholder: string) => void;
   /** Toggle a line prefix (used by list formatting). */
   prefixLines: (prefix: string) => void;
+  /**
+   * Comment or uncomment every line the selection touches (Ctrl+/).
+   *
+   * The direction is decided from all of them, not per line: a mixed selection
+   * is commented as a block, then uncommented as a block, which is what the
+   * keyboard shortcut promises. Blank lines are left alone.
+   */
+  toggleComments: () => void;
   indent: (direction: "in" | "out") => void;
   /** Enable/disable the Tab completion list. */
   setAutocomplete: (enabled: boolean) => void;
@@ -371,6 +379,52 @@ const mathTooltip = hoverTooltip(
  * Build the editor instance: extensions, keymap, hooks into the app, and the
  * handle the rest of the UI drives.
  */
+/**
+ * Comment or uncomment every line the selection touches.
+ *
+ * The direction is decided from all of them, not per line: a mixed selection is
+ * commented as a block, then uncommented as a block, which is what the
+ * keyboard shortcut promises. Blank lines are left alone.
+ */
+function toggleComments(view: EditorView): void {
+  const lines = new Set<number>();
+  for (const range of view.state.selection.ranges) {
+    const first = view.state.doc.lineAt(range.from).number;
+    const last = view.state.doc.lineAt(range.to).number;
+    for (let number = first; number <= last; number += 1) lines.add(number);
+  }
+
+  let uncomment = true;
+  for (const number of lines) {
+    const text = view.state.doc.line(number).text;
+    if (!text.trim()) continue;
+    if (!/^\s*%/.test(text)) uncomment = false;
+  }
+
+  const changes: { from: number; to: number; insert: string }[] = [];
+  for (const number of [...lines].sort((a, b) => a - b)) {
+    const line = view.state.doc.line(number);
+    if (!line.text.trim()) continue;
+    if (uncomment) {
+      // Drop the marker and the single space we add, so `% text` and
+      // `%text` both come back as the original line.
+      const match = /^(\s*)% ?/.exec(line.text);
+      if (!match) continue;
+      changes.push({
+        from: line.from + match[1].length,
+        to: line.from + match[0].length,
+        insert: "",
+      });
+    } else {
+      const indent = /^\s*/.exec(line.text)?.[0].length ?? 0;
+      changes.push({ from: line.from + indent, to: line.from + indent, insert: "% " });
+    }
+  }
+  if (!changes.length) return;
+  view.dispatch({ changes });
+  view.focus();
+}
+
 export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
   const themeCompartment = new Compartment();
   const syntaxCompartment = new Compartment();
@@ -432,6 +486,16 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       preventDefault: true,
       run: () => {
         hooks.onSave();
+        return true;
+      },
+    },
+    {
+      // Comment is per-view, like every other editing primitive: the pane with
+      // the caret is the one that changes.
+      key: "Mod-/",
+      preventDefault: true,
+      run: () => {
+        toggleComments(view);
         return true;
       },
     },
@@ -880,6 +944,7 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       });
       view.focus();
     },
+    toggleComments: () => toggleComments(view),
     prefixLines: (prefix: string) => {
       const { from, to } = view.state.selection.main;
       const startLine = view.state.doc.lineAt(from).number;

@@ -65,6 +65,8 @@ interface PageView {
   /** Page size in PDF points (the scale-1 viewport). */
   points: { width: number; height: number };
   overlay: HTMLDivElement;
+  /** Holds every "find in PDF" box for this page (rebuilt on zoom). */
+  findLayer: HTMLDivElement;
   /** Text items, loaded the first time a word is picked. */
   text: PdfTextItem[] | null;
   /**
@@ -76,6 +78,77 @@ interface PageView {
    * PDF's own font, so the browser can answer where a word really is.
    */
   textLayer: HTMLElement | null;
+}
+
+/** A box in PDF points, measured from the top of the page. */
+interface PdfBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface PdfLine {
+  text: string;
+  /** Which item each character came from, so a match can be turned into boxes. */
+  spans: { index: number; start: number; end: number }[];
+}
+
+/**
+ * Lower-case `text` while remembering which original character each lower-case
+ * character came from. `İ` lower-cases to two characters, so a match found in
+ * the folded text is only accepted when both ends land on a character boundary
+ * — the same rule as `Folded` on the Rust side.
+ */
+function foldedChars(text: string): { lower: string; origin: number[] } {
+  const origin: number[] = [];
+  const parts: string[] = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const lower = text[index].toLowerCase();
+    for (let k = 0; k < lower.length; k += 1) origin.push(index);
+    parts.push(lower);
+  }
+  return { lower: parts.join(""), origin };
+}
+
+/**
+ * Rebuild the page's text as lines: pdf.js hands back one item per run, so a
+ * phrase split across a font change ("5.4" + " million") would never be found
+ * by searching the items one by one.
+ *
+ * Items are grouped by baseline within a third of an em (superscripts sit
+ * slightly off it), ordered left to right, and a single space is inserted where
+ * the gap between two items is wide enough to be a word space rather than
+ * kerning.
+ */
+function pdfLines(items: PdfTextItem[]): PdfLine[] {
+  const groups: { y: number; parts: { item: PdfTextItem; index: number }[] }[] = [];
+  items.forEach((item, index) => {
+    if (!item.str) return;
+    const y = item.transform[5];
+    const tolerance = Math.max(1.5, (item.height || 10) * 0.35);
+    const group = groups.find((candidate) => Math.abs(candidate.y - y) <= tolerance);
+    if (group) group.parts.push({ item, index });
+    else groups.push({ y, parts: [{ item, index }] });
+  });
+
+  return groups.map((group) => {
+    const parts = [...group.parts].sort((a, b) => a.item.transform[4] - b.item.transform[4]);
+    let text = "";
+    const spans: PdfLine["spans"] = [];
+    let previousEnd = Number.NEGATIVE_INFINITY;
+    let previousHeight = 10;
+    for (const { item, index } of parts) {
+      const gap = item.transform[4] - previousEnd;
+      if (text && gap > previousHeight * 0.22) text += " ";
+      const start = text.length;
+      text += item.str;
+      spans.push({ index, start, end: text.length });
+      previousEnd = item.transform[4] + item.width;
+      previousHeight = item.height || 10;
+    }
+    return { text, spans };
+  });
 }
 
 export class PdfPane {
@@ -407,7 +480,9 @@ export class PdfPane {
       const overlay = document.createElement("div");
       overlay.className = "pdf-hit";
       overlay.hidden = true;
-      wrapper.append(canvas, overlay);
+      const findLayer = document.createElement("div");
+      findLayer.className = "pdf-find-layer";
+      wrapper.append(canvas, findLayer, overlay);
       await page.render({
         canvas,
         viewport,
@@ -428,6 +503,7 @@ export class PdfPane {
         scale,
         points: { width: base.width, height: base.height },
         overlay,
+        findLayer,
         text: null,
         textLayer: null,
       });
@@ -441,6 +517,9 @@ export class PdfPane {
     if (!built || token !== this.renderToken) return;
     this.pages = built.views;
     this.stack.replaceChildren(...built.nodes);
+    // Zoom and re-layout rebuild the page elements; the match boxes are kept in
+    // PDF points, so they only need repainting onto the new layers.
+    this.paintFind();
   }
 
   /**
@@ -934,6 +1013,121 @@ export class PdfPane {
         this.flashTimers.delete(page);
       }, FLASH_MS),
     );
+  }
+
+  // ---------------------------------------------------------------- find
+
+  private findHits: { page: number; boxes: PdfBox[] }[] = [];
+  private findIndex = 0;
+  /** Bumped per search so a slow page cannot overwrite a newer query's hits. */
+  private findToken = 0;
+
+  /**
+   * Search every page's text for `query`.
+   *
+   * Pages are read one at a time and awaited, so a 167-page document keeps the
+   * UI alive instead of blocking while every page is parsed.
+   */
+  async findText(query: string): Promise<{ matches: number; pages: number }> {
+    const needle = query.trim().toLowerCase();
+    const token = ++this.findToken;
+    this.findHits = [];
+    this.findIndex = 0;
+    for (const view of this.pages) view.findLayer.replaceChildren();
+    if (!needle || !this.doc) return { matches: 0, pages: 0 };
+
+    let pages = 0;
+    for (const view of this.pages) {
+      const hits = await this.findOnPage(view, needle);
+      if (token !== this.findToken) return { matches: 0, pages: 0 };
+      if (!hits.length) continue;
+      pages += 1;
+      for (const boxes of hits) this.findHits.push({ page: view.page, boxes });
+    }
+    this.paintFind();
+    return { matches: this.findHits.length, pages };
+  }
+
+  /** Highlight match `index` (wrapping) and bring its page into view. */
+  showFind(index: number): { matches: number; index: number } {
+    const count = this.findHits.length;
+    if (!count) return { matches: 0, index: 0 };
+    this.findIndex = ((index % count) + count) % count;
+    this.paintFind();
+
+    const hit = this.findHits[this.findIndex];
+    const view = this.pages.find((page) => page.page === hit.page);
+    // Scroll only when the page is out of sight: stepping through several hits
+    // on the page you are reading should not move the view under you.
+    const box = view?.element.getBoundingClientRect();
+    const visible = box ? box.top >= -8 && box.top < window.innerHeight - 40 : false;
+    if (view && !visible) view.element.scrollIntoView({ block: "center" });
+    return { matches: count, index: this.findIndex };
+  }
+
+  clearFind(): void {
+    this.findToken += 1;
+    this.findHits = [];
+    this.findIndex = 0;
+    for (const view of this.pages) view.findLayer.replaceChildren();
+  }
+
+  private async findOnPage(view: PageView, needle: string): Promise<PdfBox[][]> {
+    const items = await this.textItemsFor(view.page);
+    if (!items?.length) return [];
+
+    const found: PdfBox[][] = [];
+    for (const line of pdfLines(items)) {
+      const { lower, origin } = foldedChars(line.text);
+      let from = 0;
+      for (;;) {
+        const at = lower.indexOf(needle, from);
+        if (at < 0) break;
+        const end = at + needle.length;
+        // Only accept a hit that starts and ends on a whole original character.
+        const startsChar = at === 0 || origin[at] !== origin[at - 1];
+        const endsChar = end >= lower.length || origin[end] !== origin[end - 1];
+        if (startsChar && endsChar) {
+          const first = origin[at];
+          const last = origin[end - 1];
+          const boxes = line.spans
+            .filter((span) => span.end > first && span.start <= last)
+            .map((span) => this.itemBox(items[span.index], view));
+          if (boxes.length) found.push(boxes);
+        }
+        from = at + 1;
+      }
+    }
+    return found;
+  }
+
+  /** The printed box of one text item, in PDF points from the top of the page. */
+  private itemBox(item: PdfTextItem, view: PageView): PdfBox {
+    const height = item.height || 10;
+    return {
+      x: item.transform[4],
+      y: view.points.height - item.transform[5] - height * 0.8,
+      width: Math.max(item.width, 1),
+      height: height,
+    };
+  }
+
+  private paintFind(): void {
+    for (const view of this.pages) view.findLayer.replaceChildren();
+    this.findHits.forEach((hit, index) => {
+      const view = this.pages.find((page) => page.page === hit.page);
+      if (!view) return;
+      for (const box of hit.boxes) {
+        const div = document.createElement("div");
+        div.className = "pdf-find-box";
+        if (index === this.findIndex) div.classList.add("is-current");
+        div.style.left = `${box.x * view.scale}px`;
+        div.style.top = `${box.y * view.scale}px`;
+        div.style.width = `${Math.max(box.width, 2) * view.scale}px`;
+        div.style.height = `${Math.max(box.height, 2) * view.scale}px`;
+        view.findLayer.append(div);
+      }
+    });
   }
 
   /** Load and cache the text items of one page. */

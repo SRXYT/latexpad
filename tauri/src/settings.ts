@@ -18,12 +18,18 @@ export interface Settings {
   pdfZoom: number | "fit-width" | "fit-height";
   /** Invert the rendered PDF pages (dark-mode reading). */
   pdfInvert: boolean;
+  /** Write the buffer shortly after typing stops (never triggers a compile). */
+  autoSave: boolean;
 }
 
 // Versioned key: a stale shape from an older build must not silently turn
-// features off (it did: the sidebar came back collapsed). v3 added the PDF zoom
-// and colour settings, and v2 had a bad `pdfZoom: 129` written by a blur handler.
-const KEY = "latexpad.settings.v3";
+// features off (it did: the sidebar came back collapsed). v4 added autosave;
+// v3 added the PDF zoom and colour settings; v2 had a bad `pdfZoom: 129`
+// written by a blur handler.
+const KEY = "latexpad.settings.v4";
+
+/** Keys read from earlier versions so a v3 record is not thrown away. */
+const LEGACY_KEYS = ["latexpad.settings.v3", "latexpad.settings.v2"];
 
 const DEFAULTS: Settings = {
   layout: "split",
@@ -36,6 +42,7 @@ const DEFAULTS: Settings = {
   sidebarOpen: true,
   pdfZoom: "fit-width",
   pdfInvert: false,
+  autoSave: false,
 };
 
 /**
@@ -44,12 +51,21 @@ const DEFAULTS: Settings = {
  */
 export function loadSettings(): Settings {
   try {
-    const raw = localStorage.getItem(KEY);
+    const raw = localStorage.getItem(KEY) ?? legacySettings();
     if (!raw) return { ...DEFAULTS };
     return { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Settings>) };
   } catch {
     return { ...DEFAULTS };
   }
+}
+
+/** The newest record written by an older build, if any. */
+function legacySettings(): string | null {
+  for (const key of LEGACY_KEYS) {
+    const raw = localStorage.getItem(key);
+    if (raw) return raw;
+  }
+  return null;
 }
 
 /**

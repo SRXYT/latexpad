@@ -172,10 +172,10 @@ account or an AI service (and no Download — files are already local).
 
 | Menu | Items |
 | --- | --- |
-| **File** | New file · New folder · Open folder · Make a copy · Compile · Version history · Word count · Settings |
-| **Edit** | Undo · Redo · Cut · Copy · Paste · Find · Select all |
-| **Insert** | Math · Symbol picker · Figure · Table · Citation · Abstract · Keywords · Title |
-| **View** | Command palette… · Theme… · Split view · Editor only · PDF only · Show editor tabs · Equation preview on hover · Tab autocomplete · Show file sidebar |
+| **File** | New file · New folder · Open folder · Open recent · Make a copy · Compile · Save PDF as · Print · Version history · Word count · Settings |
+| **Edit** | Undo · Redo · Cut · Copy · Paste · Find · Go to line · Select all · Toggle comment |
+| **Insert** | Math · Symbol picker · Figure · Table wizard · Citation · Abstract · Keywords · Title |
+| **View** | Command palette… · Find in PDF · Split editor · Theme… · Split view · Editor only · PDF only · Show editor tabs · Equation preview on hover · Tab autocomplete · Autosave · Show file sidebar |
 | **Format** | Bold · Italics · Bullet list · Numbered list · Increase/Decrease indentation · Normal · Section · Subsection · Subsubsection · Paragraph · Subparagraph |
 
 File operations are real: New file/folder create on disk, Make a copy writes
@@ -244,6 +244,78 @@ Tabs track every open document
 with a dirty dot; the status bar keeps one cursor position, the grammar control,
 the compile result and the engine path.
 
+### Find in the PDF
+
+`Ctrl+F` with the preview focused — or View ▸ Find in PDF — opens a bar over the
+page. Matching is over the printed text: pdf.js hands back one item per run, so
+the page is rebuilt into lines (grouped by baseline, a space where the gap is a
+word space) before searching, which is what lets `5.4 million` match across a
+font change. Hits are drawn as boxes in PDF points, the current one in solid
+accent, and `Enter`/`Shift+Enter` step with wraparound; `Esc` closes the bar
+before it closes anything behind it. A 167-page book is read page by page, so
+the count shows "…" while it works rather than a stale number.
+
+### Saving and printing
+
+**Save PDF as…** copies the file the engine wrote inside `.latexpad/` — no
+base64 round-trip — and reports the size it wrote. **Print…** hands that same
+file to the desktop's own viewer with `xdg-open`, which is the only printing
+path that behaves the same on every desktop; the app says so in the status bar
+rather than pretending to own the print dialog.
+
+### Two editors
+
+View ▸ Split editor (`Ctrl+Shift+E`) opens a second pane holding **a different
+document** — two views of one buffer would drift apart, since each pane has its
+own undo history. The pane header lists every text file in the project, so the
+second editor is also the reference reader. `Ctrl+S` saves whichever pane has
+the focus, and the Format/Insert menus act on the focused pane (focus is
+tracked on `focusin`, because opening a menu moves it to the menubar). Compiling
+saves both dirty buffers first. Grammar checks follow the first pane's document.
+
+### Autosave
+
+View ▸ Autosave (or Settings) writes a buffer 1.2 s after typing stops and again
+when the window loses focus. It never compiles: with compile-on-save also on,
+every pause would run the engine, and the preview already compiles on edit.
+
+### Recent projects
+
+Opening a folder records it (newest first, eight entries, deduplicated) and File
+▸ Open recent lists them with their full path and a per-row Remove. A path is
+only remembered after the folder really loaded, so a deleted directory never
+appears.
+
+### Drag and drop
+
+Dropping files on the window copies them into the project: images go to
+`figures/`, `.tex`/`.bib`/`.sty`/`.cls` go to the root (a `.tex` is opened
+afterwards), and a `.zip` is unpacked in place — Overleaf exports import this
+way. The unpacker rejects absolute paths, `..` components and backslash
+separators, caps the archive at 5 000 entries and 200 MiB, and skips symlink
+entries, so a hostile archive cannot write outside the folder.
+
+### Table wizard
+
+Insert ▸ Table… asks for rows, columns, per-column alignment and the three
+booktabs rules, shows the LaTeX live, and inserts it with the caption and label
+inside a `table` float. It replaces the fixed 2×2 snippet, which is still what
+you get with everything at its default.
+
+### Jumps from the log
+
+The raw log is no longer inert text: `error: main.tex:12: …` and the classic
+`! …` / `l.12 …` pair are clickable and open that file at that line. A bare
+`l.12` points into the document that was compiled, which is the only file it
+can mean. Error banners are coloured; everything else stays selectable.
+
+### Word counts
+
+File ▸ Word count reports the selection, the section the caret is in (from its
+heading to the next heading of the same or higher level) and the whole document,
+each as words, characters and lines. Commands are stripped for the count while
+heading and caption text is kept, so `\section{Results}` contributes its word.
+
 ## Shortcuts
 
 | Keys | Action |
@@ -255,7 +327,10 @@ the compile result and the engine path.
 | `Ctrl/Cmd+B` | Show/hide the sidebar panel (the rail stays) |
 | `Ctrl/Cmd+Shift+F` | Search across the project's files |
 | `Ctrl/Cmd+L` | Locate: scroll the PDF to the cursor line |
-| `Ctrl/Cmd+F` | Search in the document |
+| `Ctrl/Cmd+F` | Search in the document — or in the PDF when the preview has focus |
+| `Ctrl/Cmd+G` | Go to line |
+| `Ctrl/Cmd+/` | Comment or uncomment the selected lines |
+| `Ctrl/Cmd+Shift+E` | Show/hide the second editor |
 | `Tab` / `Shift+Tab` | Insert the highlighted completion / indent (outdent) when the list is closed |
 | `Ctrl+Space` | Open the completion list at the caret |
 | `↑` / `↓` then `Enter` or `Tab` | Pick a completion |
@@ -520,6 +595,7 @@ bar, because a click overwrites the status bar.
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
 | `stressprobe:<file>` | On a hostile project (322 files, a 3 MB document, a 5 000-entry `.bib`, a book that compiles to ~150 pages): time the tree, outline, search, palette build and query, opening the big file, a citation completion inside it, switching documents, the compile and `wordAt` on the rendered pages. Measured on this machine: tree 32 ms, outline 319 ms, search 727 ms (200 lines in 60 files), palette 78 ms for 1 057 entries, 3.1 M-character file open 352 ms, citation completion 96 ms for 5 000 keys, tab switch 52 ms, compile 4.0 s for a 167-page PDF |
 | `paletteprobe:<file>` | Send the real `Ctrl+P`, record the blur and veil, then quiz a command, a symbol, a theme and a file; check `Tab`/`Shift+Tab` walk and wrap, that a `Tab` pressed inside the editor moves the palette instead of indenting, and that a press outside dismisses it |
+| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor and autosave |
 | `modalprobe:<file>` | Close a dialog and open another in the same task (the File/View menu pattern), then dismiss by Escape: proves the first dialog's fade cannot blank the second and that a dismissed promise settles |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |
@@ -546,5 +622,6 @@ in Rust.
 - No WYSIWYM: math, citations and headings are shown as source.
 - The grammar check debounces 700 ms.
 - No collaboration and no live multi-cursor editing.
+- Printing goes through the system PDF viewer; there is no in-app print dialog.
 - Reverse search is only as good as the engine's SyncTeX output: documents that
   put a whole paragraph on one source line can only ever report that line.

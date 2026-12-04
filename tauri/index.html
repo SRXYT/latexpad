@@ -116,6 +116,11 @@
         </aside>
 
         <main id="workspace" class="workspace" data-layout="split">
+          <!-- Shown while a file is dragged over the window: dropping copies it
+               into the project (images into figures/, archives are unpacked). -->
+          <div id="drop-overlay" class="drop-overlay" hidden>
+            <span>Drop files to add them to this project</span>
+          </div>
           <section class="pane editor-pane">
             <div class="tabs-wrap" id="tabs-wrap">
               <div id="tabs" class="tabs" role="tablist"></div>
@@ -127,9 +132,35 @@
             <div id="editor" hidden></div>
           </section>
 
+          <!-- Second editor (View ▸ Split editor). Hidden until asked for, so
+               the normal layout is exactly the single editor plus the PDF. -->
+          <section class="pane editor-pane pane-secondary" id="editor-2-pane" hidden>
+            <div class="pane-head">
+              <select id="editor-2-select" class="pane-select" aria-label="Document in the second editor"></select>
+              <button id="editor-2-close" class="btn tiny ghost" title="Close the second editor">×</button>
+            </div>
+            <div id="editor-2" class="editor-host"></div>
+          </section>
+
           <div class="divider" id="divider" role="separator" aria-orientation="vertical"></div>
 
           <section class="pane pdf-pane" id="pdf-pane">
+            <!-- Search over the printed text layer. Ctrl+F while the preview has
+                 focus, or View ▸ Find in PDF. -->
+            <div class="pdf-find" id="pdf-find" hidden>
+              <input
+                id="pdf-find-input"
+                class="pdf-find-input"
+                type="text"
+                placeholder="Find in PDF"
+                aria-label="Find in PDF"
+                spellcheck="false"
+              />
+              <span id="pdf-find-count" class="pdf-find-count">0/0</span>
+              <button id="pdf-find-prev" class="btn tiny ghost" title="Previous match (Shift+Enter)">↑</button>
+              <button id="pdf-find-next" class="btn tiny ghost" title="Next match (Enter)">↓</button>
+              <button id="pdf-find-close" class="btn tiny ghost" title="Close (Esc)">×</button>
+            </div>
             <!-- Floating zoom control, mirroring a familiar PDF reader. -->
             <div class="pdf-toolbar" id="pdf-toolbar">
               <button id="pdf-zoom-out" class="btn icon small" title="Zoom out (Ctrl −)">−</button>
@@ -173,7 +204,7 @@
                 Invert PDF colours
               </label>
             </div>
-            <div id="pdf-container" class="pdf-container"></div>
+            <div id="pdf-container" class="pdf-container" tabindex="0" aria-label="PDF preview"></div>
           </section>
         </main>
       </div>

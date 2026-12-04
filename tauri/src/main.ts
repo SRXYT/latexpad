@@ -7,9 +7,11 @@
  * Every filesystem operation goes through `api.ts` → Tauri commands; nothing
  * here builds paths for the OS.
  */
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { openPath } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 // KaTeX styles are needed app-wide: the hover tooltip renders inside the editor.
 import "katex/dist/katex.min.css";
 
@@ -28,8 +30,12 @@ import {
   listHistory,
   personalWords,
   importFigure,
+  importFile,
   importImageBytes,
+  importZip,
+  pathSize,
   projectBibEntries,
+  savePdfCopy,
   projectOutline,
   projectTree,
   readDocument,
@@ -57,6 +63,9 @@ import { CompletionContext } from "@codemirror/autocomplete";
 import { PdfPane } from "./pdf";
 import type { WordHit } from "./pdf";
 import { closeModal, confirmAction, openModal, promptText } from "./ui/dialogs";
+import { openRecentDialog, recentProjects, rememberProject } from "./ui/recent";
+import { openTableWizard } from "./ui/tablewizard";
+import { countWords, sectionSpan, statsFor } from "./ui/wordstats";
 import { mountMenubar, type Menu } from "./ui/menubar";
 import { markActiveOutline, renderOutline } from "./ui/outline";
 import { mountPalette, type PaletteItem } from "./ui/palette";
@@ -145,6 +154,18 @@ const ui = {
   pdfZoomOut: el<HTMLButtonElement>("pdf-zoom-out"),
   pdfZoomInput: el<HTMLInputElement>("pdf-zoom-input"),
   pdfInvert: el<HTMLInputElement>("pdf-invert"),
+  pdfPane: el<HTMLElement>("pdf-pane"),
+  pdfFind: el<HTMLElement>("pdf-find"),
+  pdfFindInput: el<HTMLInputElement>("pdf-find-input"),
+  pdfFindCount: el<HTMLElement>("pdf-find-count"),
+  pdfFindPrev: el<HTMLButtonElement>("pdf-find-prev"),
+  pdfFindNext: el<HTMLButtonElement>("pdf-find-next"),
+  pdfFindClose: el<HTMLButtonElement>("pdf-find-close"),
+  editor2Pane: el<HTMLElement>("editor-2-pane"),
+  editor2Host: el<HTMLDivElement>("editor-2"),
+  editor2Select: el<HTMLSelectElement>("editor-2-select"),
+  editor2Close: el<HTMLButtonElement>("editor-2-close"),
+  dropOverlay: el<HTMLElement>("drop-overlay"),
 };
 
 /** Edge/corner names accepted by Tauri's `startResizeDragging`. */
@@ -183,6 +204,155 @@ const state = {
 };
 
 let editor: Editor;
+
+// ------------------------------------------------------------ second editor
+
+/** Created on first split: most sessions only ever need one editor. */
+let second: Editor | null = null;
+/** The document shown in the second pane, independent of the active tab. */
+let secondPath: string | null = null;
+/**
+ * Which pane the menus act on. Tracked on focusin rather than read from
+ * document.activeElement, because opening a menu moves focus to the menubar.
+ */
+let lastPane: "first" | "second" = "first";
+
+const activeEditor = (): Editor => (lastPane === "second" && second ? second : editor);
+const docFor = (path: string | null): Doc | undefined =>
+  path ? state.docs.find((doc) => doc.path === path) : undefined;
+
+function ensureSecond(): Editor {
+  if (second) return second;
+  second = createEditor(ui.editor2Host, {
+    onChange: () => {
+      if (applyingText) return;
+      const doc = docFor(secondPath);
+      if (doc) {
+        doc.text = second!.getText();
+        if (!doc.dirty) {
+          doc.dirty = true;
+          renderTabsUI();
+        }
+      }
+      second!.clearHighlight();
+      scheduleSecondAutosave();
+    },
+    onCursor: (line) => {
+      if (lastPane === "second") ui.cursorStatus.textContent = `Ln ${line}`;
+    },
+    onCompile: () => void compile(),
+    onSave: () => {
+      if (secondPath) void savePath(secondPath);
+    },
+    onAddWord: (word) => void addWord(word),
+  });
+  second.setTheme(editorTheme());
+  second.setMathHover(state.settings.equationPreview);
+  second.setAutocomplete(state.settings.autoComplete);
+  ui.editor2Host.style.setProperty("--editor-font-size", `${state.settings.fontSize}px`);
+  return second;
+}
+
+/** Save one document, whichever pane holds it. */
+async function savePath(path: string, options: { autoCompile?: boolean } = {}): Promise<boolean> {
+  const doc = docFor(path);
+  if (!doc) return false;
+  const view = path === state.activePath ? editor : path === secondPath ? second : null;
+  const text = view ? view.getText() : doc.text;
+  try {
+    // Snapshot first so "Version history" has the previous state on disk.
+    await saveDocumentVersioned(doc.path, text, 40);
+    // Anything typed while the save was in flight belongs to the file too.
+    const current = view ? view.getText() : text;
+    doc.text = current;
+    doc.dirty = current !== text;
+    renderTabsUI();
+    setStatus(doc.dirty ? `Saved ${doc.name} (newer edits are unsaved)` : `Saved ${doc.name}`);
+    if (
+      options.autoCompile !== false &&
+      state.settings.autoCompileOnSave &&
+      isRootDocument(current)
+    ) {
+      void compile();
+    }
+    return true;
+  } catch (error) {
+    setStatus(String(error));
+    return false;
+  }
+}
+
+/** Files the second pane can hold: every text file in the project. */
+function populateSecondSelect(): void {
+  ui.editor2Select.replaceChildren();
+  const candidates = state.tree.filter(
+    (row) => !row.is_dir && /\.(tex|bib|sty|cls|txt)$/i.test(row.name),
+  );
+  for (const row of candidates) {
+    const option = document.createElement("option");
+    option.value = row.path;
+    const doc = docFor(row.path);
+    option.textContent = `${row.name}${doc?.dirty ? " •" : ""}`;
+    ui.editor2Select.append(option);
+  }
+  if (secondPath) ui.editor2Select.value = secondPath;
+}
+
+async function openInSecond(path: string): Promise<void> {
+  const view = ensureSecond();
+  let doc = docFor(path);
+  if (!doc) {
+    try {
+      const text = await readDocument(path);
+      doc = { path, name: baseName(path), text, dirty: false, previewBuilt: false };
+      state.docs.push(doc);
+      renderTabsUI();
+    } catch (error) {
+      setStatus(String(error));
+      return;
+    }
+  }
+
+  ui.editor2Pane.hidden = false;
+  applyingText = true;
+  view.setText(doc.text);
+  applyingText = false;
+  secondPath = path;
+  populateSecondSelect();
+  view.setTheme(editorTheme());
+  // The pane was hidden while the view was created: it has no measured size
+  // until this frame, so ask for a layout at the size it now has.
+  requestAnimationFrame(() => view.view.requestMeasure());
+}
+
+async function toggleSplit(force?: boolean): Promise<void> {
+  const show = force ?? ui.editor2Pane.hidden;
+  if (!show) {
+    if (secondPath && docFor(secondPath)?.dirty) await savePath(secondPath, { autoCompile: false });
+    ui.editor2Pane.hidden = true;
+    lastPane = "first";
+    editor.focus();
+    return;
+  }
+
+  // A second pane showing the same buffer would drift from the first: they
+  // are separate documents with separate histories, so the split always holds
+  // a different file.
+  const other =
+    state.docs.find((doc) => doc.path !== state.activePath) ??
+    state.tree.find(
+      (row) => !row.is_dir && /\.tex$/i.test(row.name) && row.path !== state.activePath,
+    );
+  const target = secondPath && secondPath !== state.activePath ? secondPath : other?.path;
+  if (!target) {
+    setStatus("Open a second document to use the split view");
+    return;
+  }
+
+  await openInSecond(target);
+  lastPane = "second";
+  ensureSecond().focus();
+}
 let pdf: PdfPane;
 let menubar: ReturnType<typeof mountMenubar>;
 let sidebar: ReturnType<typeof mountSidebar>;
@@ -202,6 +372,40 @@ const baseName = (path: string): string => path.split(/[\\/]/).pop() ?? path;
 
 /** A file that can be compiled on its own (it declares a document class). */
 const isRootDocument = (text: string): boolean => text.includes("\\documentclass");
+
+/** Quiet period before autosave writes a buffer. */
+const AUTOSAVE_MS = 1200;
+let autosaveTimer = 0;
+let secondAutosaveTimer = 0;
+
+/**
+ * Write the buffer shortly after typing stops.
+ *
+ * Autosave never compiles: with compile-on-save also on, every pause would run
+ * the engine, and the preview already has its own compile-on-edit debounce.
+ */
+function scheduleAutosave(): void {
+  if (!state.settings.autoSave) return;
+  window.clearTimeout(autosaveTimer);
+  autosaveTimer = window.setTimeout(() => {
+    if (state.activePath && activeDoc()?.dirty) void savePath(state.activePath, { autoCompile: false });
+  }, AUTOSAVE_MS);
+}
+
+function scheduleSecondAutosave(): void {
+  if (!state.settings.autoSave || !secondPath) return;
+  window.clearTimeout(secondAutosaveTimer);
+  secondAutosaveTimer = window.setTimeout(() => {
+    if (secondPath && docFor(secondPath)?.dirty) {
+      void savePath(secondPath, { autoCompile: false });
+    }
+  }, AUTOSAVE_MS);
+}
+
+/** Where the last successful compile wrote its PDF, for "Save PDF as…". */
+let lastPdfPath: string | null = null;
+/** The document that was compiled, so a bare `l.12` in the log has a target. */
+let lastCompilePath: string | null = null;
 
 /** Timer behind the compile-on-edit debounce. */
 let autoCompileTimer = 0;
@@ -230,6 +434,7 @@ function setStatus(message: string): void {
 /** Re-render the sidebar from `state.tree` and `state.expanded`. */
 function renderTree(): void {
   sidebar.render(state.tree, state.activePath, state.expanded);
+  if (!ui.editor2Pane.hidden) populateSecondSelect();
   ui.treeEmpty.hidden = state.tree.length > 0;
   ui.sidebarTitle.textContent =
     state.sidebarPanel === "search"
@@ -309,6 +514,9 @@ async function loadProject(root: string): Promise<void> {
     setCompileIndicator("idle");
 
     state.tree = await projectTree(root);
+    // Remembered only once the folder really opened: the picker must not offer
+    // a path that has since been deleted.
+    rememberProject(root);
     for (const row of state.tree) {
       if (row.is_dir && row.depth === 0) state.expanded.add(row.path);
     }
@@ -374,6 +582,14 @@ function activate(path: string): void {
   const doc = state.docs.find((d) => d.path === path);
   if (!doc) return;
 
+  // Two views of one buffer would drift apart, so a document that lives in the
+  // second pane is focused there instead of being loaded again.
+  if (path === secondPath && second && !ui.editor2Pane.hidden) {
+    lastPane = "second";
+    second.focus();
+    return;
+  }
+
   state.activePath = path;
   ui.emptyState.hidden = true;
   ui.editorHost.hidden = false;
@@ -433,29 +649,7 @@ async function closeDocument(path: string): Promise<void> {
 async function saveActive(options: { autoCompile?: boolean } = {}): Promise<boolean> {
   const doc = activeDoc();
   if (!doc) return false;
-
-  const text = editor.getText();
-  try {
-    // Snapshot first so "Version history" has the previous state on disk.
-    await saveDocumentVersioned(doc.path, text, 40);
-    // Anything typed while the save was in flight belongs to the file too:
-    // overwriting `doc.text` with the captured text silently dropped it.
-    const current = editor.getText();
-    doc.text = current;
-    doc.dirty = current !== text;
-    renderTabsUI();
-    setStatus(doc.dirty ? `Saved ${doc.name} (newer edits are unsaved)` : `Saved ${doc.name}`);
-  } catch (error) {
-    setStatus(String(error));
-    return false;
-  }
-
-  // Auto-compile is the point of saving — except when the save was itself
-  // requested by compile(), which would then run the engine twice.
-  if (options.autoCompile !== false && state.settings.autoCompileOnSave && isRootDocument(text)) {
-    void compile();
-  }
-  return true;
+  return savePath(doc.path, options);
 }
 
 // ---------------------------------------------------------------- compile
@@ -526,10 +720,71 @@ function showPanelTab(tab: "problems" | "log"): void {
   ui.tabLog.classList.toggle("is-active", !problems);
   ui.tabProblems.setAttribute("aria-selected", String(problems));
   ui.tabLog.setAttribute("aria-selected", String(!problems));
-  if (!problems) {
-    const log = lastCompileLog.trim();
-    ui.compileLog.textContent = log || "Nothing compiled yet — Ctrl+Enter compiles.";
+  if (!problems) renderCompileLog(lastCompileLog.trim());
+}
+
+/**
+ * Write the raw engine log, linking the lines that name a place.
+ *
+ * TeX reports `file.tex:12: message` for errors and `file.tex:12:3:` for
+ * warnings, so a log line is a jump target exactly when it starts that way.
+ * The rest of the log stays selectable text.
+ */
+function renderCompileLog(log: string): void {
+  ui.compileLog.replaceChildren();
+  if (!log) {
+    ui.compileLog.textContent = "Nothing compiled yet — Ctrl+Enter compiles.";
+    return;
   }
+  const fragment = document.createDocumentFragment();
+  for (const line of log.split("\n")) {
+    // Two shapes name a place: Tectonic's summary `error: main.tex:12: …` and
+    // the classic banner `! …` followed by `l.12 <source>`. A bare `l.12` points
+    // into the document that was compiled, which is the only file it can mean.
+    const summary = /^(?:error:\s*)?(.*?\.(?:tex|bib|sty|cls)):(\d+)(?::(\d+))?:/.exec(line);
+    const local = /^l\.(\d+)\b/.exec(line.trim());
+    let file: string | null = null;
+    let target: number | null = null;
+    let column: number | undefined;
+    if (summary) {
+      file = summary[1];
+      target = Number(summary[2]);
+      column = summary[3] ? Number(summary[3]) : undefined;
+    } else if (local && lastCompilePath) {
+      file = lastCompilePath;
+      target = Number(local[1]);
+    }
+
+    if (file === null || target === null) {
+      const plain = document.createElement("span");
+      if (line.startsWith("!")) plain.className = "log-error";
+      plain.textContent = line;
+      fragment.append(plain, "\n");
+      continue;
+    }
+
+    const span = document.createElement("span");
+    span.className = "log-jump";
+    span.textContent = line;
+    span.title = `Open ${file} at line ${target}`;
+    span.dataset.file = file;
+    span.dataset.line = String(target);
+    if (column) span.dataset.column = String(column);
+    fragment.append(span, "\n");
+  }
+  ui.compileLog.append(fragment);
+}
+
+/** Follow a `file:line` from the log into the editor. */
+async function openLogLine(file: string, line: number, column?: number): Promise<void> {
+  const root = state.root;
+  if (!root) return;
+  const path = file.startsWith("/") ? file : `${root}/${file}`;
+  await openDocument(path);
+  if (state.activePath !== path) return;
+  if (column) editor.jumpToLineColumn(line, column);
+  else editor.jumpToLine(line);
+  editor.focus();
 }
 
 /**
@@ -633,7 +888,12 @@ async function compile(): Promise<void> {
     const saved = await saveActive({ autoCompile: false });
     if (!saved) return;
   }
+  if (secondPath && docFor(secondPath)?.dirty) {
+    const saved = await savePath(secondPath, { autoCompile: false });
+    if (!saved) return;
+  }
   compiling = true;
+  lastCompilePath = doc.path;
 
   setStatus("Compiling…");
   setCompileIndicator("compiling");
@@ -644,8 +904,11 @@ async function compile(): Promise<void> {
     // this PDF and these errors under another document showed the wrong
     // preview and made problem rows jump into the wrong file.
     if (state.activePath === doc.path) {
+      lastPdfPath = result.pdf_path;
       if (result.pdf) await pdf.load(result.pdf);
       showCompileResult(result);
+      // The document is a new PDF: keep an open find bar pointed at it.
+      if (!ui.pdfFind.hidden && ui.pdfFindInput.value.trim()) void runPdfFind();
     }
     setStatus(
       result.ok ? `Compiled in ${result.duration_ms} ms` : `Compile failed — ${describeCompile(parseCompileLog(result.log), false)}`,
@@ -954,35 +1217,103 @@ async function showHistory(): Promise<void> {
   });
 }
 
-/** File ▸ Word count: a quick count of words, characters and lines. */
+/** Extensions a drop can add: images copy into figures/, sources into the root. */
+const DROP_IMAGE = /\.(png|jpe?g|pdf|eps|svg|gif|webp)$/i;
+const DROP_TEXT = /\.(tex|bib|sty|cls|txt)$/i;
+
+/**
+ * Copy or unpack dropped files into the project.
+ *
+ * Paths arrive from the OS drag-and-drop channel, not from the DOM, so this
+ * takes them directly: the webview never sees a `File` for an outside drop.
+ * Returns the sentence shown in the status bar, which is also what the probe
+ * asserts on.
+ */
+async function handleDroppedPaths(paths: string[]): Promise<string> {
+  const root = state.root;
+  if (!root) return "Open a folder first";
+  let added = 0;
+  let unpacked = 0;
+  let skipped = 0;
+  let opened: string | null = null;
+
+  for (const path of paths) {
+    try {
+      if (DROP_IMAGE.test(path)) {
+        await importFile(`${root}/figures`, path);
+        added += 1;
+      } else if (DROP_TEXT.test(path)) {
+        const created = await importFile(root, path);
+        added += 1;
+        if (/\.tex$/i.test(created)) opened = created;
+      } else if (/\.zip$/i.test(path)) {
+        const report = await importZip(root, path);
+        unpacked += report.files;
+      } else {
+        skipped += 1;
+      }
+    } catch (error) {
+      skipped += 1;
+      setStatus(String(error));
+    }
+  }
+
+  await refreshTree();
+  if (opened) await openDocument(opened);
+  const parts: string[] = [];
+  if (added) parts.push(`${added} ${added === 1 ? "file" : "files"} added`);
+  if (unpacked) parts.push(`${unpacked} files unpacked`);
+  if (skipped) parts.push(`${skipped} skipped`);
+  const summary = parts.length ? parts.join(", ") : "Nothing to add";
+  setStatus(summary);
+  return summary;
+}
+
+/**
+ * File ▸ Word count: the document, the section the caret is in, and the
+ * selection when there is one — the three numbers people actually ask for.
+ */
 function showWordCount(): void {
-  const text = editor.getText();
-  // Strip commands and their arguments so the count reflects prose.
-  const stripped = text.replace(/\\[a-zA-Z@]+\*?(\[[^\]]*\])?(\{[^}]*\})?/g, " ");
-  const words = stripped.split(/\s+/).filter(Boolean).length;
-  const lines = text.split("\n").length;
+  const view = activeEditor().view;
+  const text = view.state.doc.toString();
+  const selection = view.state.selection.main;
+  const selected = selection.empty ? "" : text.slice(selection.from, selection.to);
+  const section = sectionSpan(text, selection.from);
+
+  const rows: { label: string; value: string }[] = [];
+  const describe = (source: string): string => {
+    const stats = statsFor(source);
+    return `${stats.words.toLocaleString()} ${stats.words === 1 ? "word" : "words"} · ${stats.characters.toLocaleString()} chars · ${stats.lines.toLocaleString()} lines`;
+  };
+
+  if (selected.trim()) rows.push({ label: "Selection", value: describe(selected) });
+  if (section) {
+    rows.push({
+      label: `Section — ${section.title}`,
+      value: describe(text.slice(section.from, section.to)),
+    });
+  }
+  rows.push({ label: "Whole document", value: describe(text) });
 
   openModal("Word count", (body) => {
     const table = document.createElement("div");
     table.className = "stats";
-    for (const [label, value] of [
-      ["Words", words],
-      ["Characters", text.length],
-      ["Lines", lines],
-    ] as const) {
+    for (const { label, value } of rows) {
       const row = document.createElement("div");
       row.className = "stat";
       const name = document.createElement("span");
       name.className = "stat-label";
       name.textContent = label;
       const num = document.createElement("span");
-      num.className = "stat-value";
-      num.textContent = String(value);
+      num.className = "stat-value word-stat";
+      num.textContent = value;
       row.append(name, num);
       table.append(row);
     }
     body.append(table);
   });
+  // `countWords` is what the numbers above are built on; keep it honest.
+  void countWords;
 }
 
 /** File ▸ Settings: a modal of toggles bound to `state.settings`. */
@@ -990,7 +1321,7 @@ function showSettings(): void {
   openModal("Settings", (body) => {
     const makeToggle = (
       label: string,
-      key: "showTabs" | "equationPreview" | "autoCompileOnSave" | "autoComplete",
+      key: "showTabs" | "equationPreview" | "autoCompileOnSave" | "autoComplete" | "autoSave",
     ) => {
       const row = document.createElement("label");
       row.className = "setting-row";
@@ -1013,6 +1344,7 @@ function showSettings(): void {
       makeToggle("Tab autocomplete", "autoComplete"),
       // Saving and edits both rebuild, so the label says what it does.
       makeToggle("Compile automatically", "autoCompileOnSave"),
+      makeToggle("Save automatically", "autoSave"),
     );
 
     const sizeRow = document.createElement("label");
@@ -1165,8 +1497,15 @@ function buildMenus(): Menu[] {
         { label: "New file…", run: () => void newFile() },
         { label: "New folder…", run: () => void newFolder() },
         { label: "Open folder…", hint: "Ctrl+O", run: () => void openFolderFlow() },
+        {
+          label: "Open recent…",
+          run: () => openRecentDialog((path) => void loadProject(path)),
+        },
         { label: "Make a copy", run: () => void duplicateActive() },
         { label: "Compile", hint: "Ctrl+Enter", run: () => void compile() },
+        { separator: true },
+        { label: "Save PDF as…", run: () => void savePdfAs() },
+        { label: "Print…", run: () => void printPdf() },
         { separator: true },
         { label: "Show version history…", run: () => void showHistory() },
         { label: "Word count…", run: showWordCount },
@@ -1176,24 +1515,24 @@ function buildMenus(): Menu[] {
     {
       label: "Edit",
       items: () => [
-        { label: "Undo", hint: "Ctrl+Z", run: () => editor.undo() },
-        { label: "Redo", hint: "Ctrl+Y", run: () => editor.redo() },
+        { label: "Undo", hint: "Ctrl+Z", run: () => activeEditor().undo() },
+        { label: "Redo", hint: "Ctrl+Y", run: () => activeEditor().redo() },
         { separator: true },
         {
           label: "Cut",
           hint: "Ctrl+X",
           run: () => {
-            const text = editor.selectionText();
+            const text = activeEditor().selectionText();
             if (!text) return;
             void navigator.clipboard.writeText(text);
-            editor.insert("");
+            activeEditor().insert("");
           },
         },
         {
           label: "Copy",
           hint: "Ctrl+C",
           run: () => {
-            const text = editor.selectionText();
+            const text = activeEditor().selectionText();
             if (text) void navigator.clipboard.writeText(text);
           },
         },
@@ -1202,13 +1541,15 @@ function buildMenus(): Menu[] {
           hint: "Ctrl+V",
           run: () => {
             void navigator.clipboard.readText().then((text) => {
-              if (text) editor.insert(text);
+              if (text) activeEditor().insert(text);
             });
           },
         },
         { separator: true },
-        { label: "Find…", hint: "Ctrl+F", run: () => editor.openSearch() },
-        { label: "Select all", hint: "Ctrl+A", run: () => editor.selectAll() },
+        { label: "Find…", hint: "Ctrl+F", run: () => activeEditor().openSearch() },
+        { label: "Go to line…", hint: "Ctrl+G", run: () => void goToLineDialog() },
+        { label: "Select all", hint: "Ctrl+A", run: () => activeEditor().selectAll() },
+        { label: "Toggle comment", hint: "Ctrl+/", run: () => activeEditor().toggleComments() },
       ],
     },
     {
@@ -1221,11 +1562,11 @@ function buildMenus(): Menu[] {
           run: () => void insertFigure(),
         },
         {
-          label: "Table",
+          label: "Table…",
           run: () =>
-            insertSnippet(
-              "\\begin{table}[h]\n  \\centering\n  \\begin{tabular}{ll}\n    A & B \\\\\n    \\hline\n    1 & 2 \\\\\n  \\end{tabular}\n  \\caption{Caption}\n  \\label{tab:label}\n\\end{table}",
-            ),
+            openTableWizard((latex) => {
+              activeEditor().insert(latex);
+            }),
         },
         { label: "Citation", run: () => insertSnippet("\\cite{key}", "key") },
         {
@@ -1237,13 +1578,21 @@ function buildMenus(): Menu[] {
             ),
         },
         { label: "Keywords", run: () => insertSnippet("\\textbf{Keywords:} keyword one, keyword two") },
-        { label: "Title", run: () => editor.wrap("\\title{", "}", "Title") },
+        { label: "Title", run: () => activeEditor().wrap("\\title{", "}", "Title") },
       ],
     },
     {
       label: "View",
       items: () => [
         { label: "Command palette…", hint: "Ctrl+P", run: () => void showPalette() },
+        { separator: true },
+        { label: "Find in PDF…", hint: "Ctrl+F", run: openPdfFind },
+        {
+          label: "Split editor",
+          hint: "Ctrl+Shift+E",
+          checked: () => !ui.editor2Pane.hidden,
+          run: () => void toggleSplit(),
+        },
         { separator: true },
         { label: "Theme…", run: showThemes },
         { separator: true },
@@ -1296,6 +1645,15 @@ function buildMenus(): Menu[] {
             applySettings();
           },
         },
+        {
+          label: "Autosave",
+          checked: () => state.settings.autoSave,
+          run: () => {
+            state.settings.autoSave = !state.settings.autoSave;
+            applySettings();
+            setStatus(`Autosave ${state.settings.autoSave ? "on" : "off"}`);
+          },
+        },
         { separator: true },
         {
           label: "Show file sidebar",
@@ -1308,14 +1666,14 @@ function buildMenus(): Menu[] {
     {
       label: "Format",
       items: () => [
-        { label: "Bold", run: () => editor.wrap("\\textbf{", "}", "text") },
-        { label: "Italics", run: () => editor.wrap("\\textit{", "}", "text") },
+        { label: "Bold", run: () => activeEditor().wrap("\\textbf{", "}", "text") },
+        { label: "Italics", run: () => activeEditor().wrap("\\textit{", "}", "text") },
         { separator: true },
         { label: "Bullet list", run: () => makeList("itemize") },
         { label: "Numbered list", run: () => makeList("enumerate") },
         { separator: true },
-        { label: "Increase indentation", run: () => editor.indent("in") },
-        { label: "Decrease indentation", run: () => editor.indent("out") },
+        { label: "Increase indentation", run: () => activeEditor().indent("in") },
+        { label: "Decrease indentation", run: () => activeEditor().indent("out") },
         { separator: true },
         { label: "Normal", run: () => applyParagraphStyle(null) },
         { label: "Section", run: () => applyParagraphStyle("section") },
@@ -1798,7 +2156,8 @@ async function runSearch(): Promise<void> {
 async function flushDirtyDocuments(): Promise<boolean> {
   for (const doc of state.docs) {
     if (!doc.dirty) continue;
-    const text = doc.path === state.activePath ? editor.view.state.doc.toString() : doc.text;
+    const view = doc.path === state.activePath ? editor : doc.path === secondPath ? second : null;
+    const text = view ? view.getText() : doc.text;
     try {
       await saveDocument(doc.path, text);
       doc.dirty = false;
@@ -1821,6 +2180,10 @@ async function reloadOpenDocuments(): Promise<void> {
     if (doc.path === state.activePath) {
       applyingText = true;
       editor.setText(fresh);
+      applyingText = false;
+    } else if (doc.path === secondPath && second) {
+      applyingText = true;
+      second.setText(fresh);
       applyingText = false;
     }
   }
@@ -2343,6 +2706,182 @@ function wirePanelResizes(): void {
  * Start the app: theme, editor, PDF pane, chrome, wiring, then the first
  * document. Every step is idempotent so a reload cannot duplicate state.
  */
+// ------------------------------------------------------- find in the PDF
+
+let pdfFindTotal = 0;
+let pdfFindIndex = 0;
+let pdfFindTimer = 0;
+
+const pdfHasFocus = (): boolean =>
+  ui.pdfContainer.contains(document.activeElement) ||
+  ui.pdfPane.contains(document.activeElement) ||
+  ui.workspace.dataset.layout === "pdf";
+
+function setPdfFindCount(): void {
+  ui.pdfFindCount.textContent = pdfFindTotal ? `${pdfFindIndex + 1}/${pdfFindTotal}` : "0/0";
+  ui.pdfFindCount.classList.toggle("is-empty", pdfFindTotal === 0);
+}
+
+async function runPdfFind(): Promise<void> {
+  const query = ui.pdfFindInput.value;
+  if (!query.trim()) {
+    pdf.clearFind();
+    pdfFindTotal = 0;
+    setPdfFindCount();
+    return;
+  }
+  // Searching a 167-page book reads every page's text: say so rather than
+  // leaving the previous count on screen as if it still applied.
+  ui.pdfFindCount.textContent = "…";
+  ui.pdfFindCount.classList.remove("is-empty");
+  const { matches } = await pdf.findText(query);
+  pdfFindTotal = matches;
+  if (!matches) {
+    pdfFindIndex = 0;
+    setPdfFindCount();
+    return;
+  }
+  pdfFindIndex = pdf.showFind(0).index;
+  setPdfFindCount();
+}
+
+function stepPdfFind(delta: number): void {
+  if (!pdfFindTotal) return;
+  pdfFindIndex = pdf.showFind(pdfFindIndex + delta).index;
+  setPdfFindCount();
+}
+
+function openPdfFind(): void {
+  ui.pdfFind.hidden = false;
+  ui.pdfFindInput.focus();
+  ui.pdfFindInput.select();
+}
+
+function closePdfFind(): void {
+  ui.pdfFind.hidden = true;
+  pdf.clearFind();
+  pdfFindTotal = 0;
+  pdfFindIndex = 0;
+  setPdfFindCount();
+  ui.pdfFindCount.textContent = "0/0";
+}
+
+ui.pdfFindInput.addEventListener("input", () => {
+  window.clearTimeout(pdfFindTimer);
+  pdfFindTimer = window.setTimeout(() => void runPdfFind(), 160);
+});
+ui.pdfFindInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    stepPdfFind(event.shiftKey ? -1 : 1);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closePdfFind();
+    if (!ui.editorHost.hidden) editor.focus();
+  }
+});
+ui.pdfFindNext.addEventListener("click", () => stepPdfFind(1));
+ui.pdfFindPrev.addEventListener("click", () => stepPdfFind(-1));
+ui.pdfFindClose.addEventListener("click", () => closePdfFind());
+
+// Clicking the preview has to put the keyboard there, or Ctrl+F would still
+// open the editor's own search.
+ui.pdfPane.addEventListener("pointerdown", () => {
+  if (!ui.pdfContainer.contains(document.activeElement)) ui.pdfContainer.focus({ preventScroll: true });
+});
+
+// ------------------------------------------------------- save / print PDF
+
+async function savePdfAs(): Promise<void> {
+  if (!lastPdfPath) {
+    setStatus("Compile first — there is no PDF to save yet");
+    return;
+  }
+  const doc = activeDoc();
+  const suggested = `${(doc?.name ?? "document").replace(/\.tex$/i, "")}.pdf`;
+  const target = await save({
+    title: "Save PDF as",
+    defaultPath: `${state.root ?? ""}/${suggested}`,
+    filters: [{ name: "PDF", extensions: ["pdf"] }],
+  });
+  if (typeof target !== "string") return;
+  try {
+    const bytes = await savePdfCopy(lastPdfPath, target);
+    setStatus(`Saved ${target.split("/").pop()} (${Math.round(bytes / 1024)} KB)`);
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
+async function printPdf(): Promise<void> {
+  if (!lastPdfPath) {
+    setStatus("Compile first — there is no PDF to print yet");
+    return;
+  }
+  try {
+    // The OS viewer owns printing; handing it the built file is the only
+    // path that works the same on every desktop.
+    await openPath(lastPdfPath);
+    setStatus("Opened the PDF in your viewer — print from there");
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
+// ------------------------------------------------------------ go to line
+
+async function goToLineDialog(): Promise<void> {
+  const lines = editor.view.state.doc.lines;
+  const current = editor.view.state.doc.lineAt(editor.view.state.selection.main.head).number;
+  const value = await promptText("Go to line", `Line (1–${lines})`, String(current), "42");
+  if (!value) return;
+  const target = Number.parseInt(value, 10);
+  if (!Number.isFinite(target) || target < 1) {
+    setStatus("Not a line number");
+    return;
+  }
+  editor.jumpToLine(Math.min(target, lines));
+  editor.focus();
+}
+
+// ------------------------------------------------------- second pane wiring
+
+ui.editor2Close.addEventListener("click", () => void toggleSplit(false));
+ui.editor2Select.addEventListener("change", () => void openInSecond(ui.editor2Select.value));
+
+document.addEventListener("focusin", (event) => {
+  const target = event.target as Node | null;
+  if (!target) return;
+  if (ui.editor2Host.contains(target)) {
+    lastPane = "second";
+    if (second) {
+      const line = second.view.state.doc.lineAt(second.view.state.selection.main.head).number;
+      ui.cursorStatus.textContent = `Ln ${line}`;
+    }
+  } else if (ui.editorHost.contains(target)) {
+    lastPane = "first";
+  }
+});
+
+// A tab that is already in the second pane focuses it rather than loading it
+// twice; `activate` handles that, this keeps the header choice in step.
+ui.compileLog.addEventListener("click", (event) => {
+  const target = (event.target as HTMLElement).closest<HTMLElement>(".log-jump");
+  if (!target?.dataset.file) return;
+  const line = Number(target.dataset.line ?? 1);
+  const column = target.dataset.column ? Number(target.dataset.column) : undefined;
+  void openLogLine(target.dataset.file, line, column);
+});
+
+// Autosave also fires when the window loses focus, which is when a user is
+// most likely to assume their work is on disk.
+window.addEventListener("blur", () => {
+  if (!state.settings.autoSave) return;
+  if (state.activePath && activeDoc()?.dirty) void savePath(state.activePath, { autoCompile: false });
+  if (secondPath && docFor(secondPath)?.dirty) void savePath(secondPath, { autoCompile: false });
+});
+
+
 async function boot(): Promise<void> {
   // A boot failure used to be invisible in release builds (no inspector, and the
   // menu bar simply never appeared). Surface it in the status bar, and in dev
@@ -2381,6 +2920,7 @@ async function boot(): Promise<void> {
       editor.clearHighlight();
       scheduleLint();
       scheduleAutoCompile();
+      scheduleAutosave();
     },
     onCursor: (line) => {
       ui.cursorStatus.textContent = `Ln ${line}`;
@@ -2392,6 +2932,8 @@ async function boot(): Promise<void> {
 
   // The editor is created after restoreTheme(), so it takes the resolved theme here.
   editor.setTheme(editorTheme());
+
+
 
   pdf = new PdfPane(
     ui.pdfContainer,
@@ -2571,6 +3113,12 @@ async function boot(): Promise<void> {
     const mod = event.ctrlKey || event.metaKey;
 
     if (event.key === "Escape") {
+      // The find bar is the innermost surface: Escape closes it before it
+      // starts closing panels behind it.
+      if (!ui.pdfFind.hidden) {
+        closePdfFind();
+        return;
+      }
       ui.grammarPanel.hidden = true;
       ui.problemsPanel.hidden = true;
       editor.clearHighlight();
@@ -2603,6 +3151,34 @@ async function boot(): Promise<void> {
     if (mod && event.key.toLowerCase() === "l") {
       event.preventDefault();
       void locate();
+    }
+    if (mod && !event.shiftKey && event.key.toLowerCase() === "g") {
+      event.preventDefault();
+      void goToLineDialog();
+    }
+    if (mod && event.shiftKey && event.key.toLowerCase() === "e") {
+      event.preventDefault();
+      void toggleSplit();
+    }
+    if (mod && !event.shiftKey && event.key.toLowerCase() === "f" && pdfHasFocus()) {
+      // Only when the preview owns the keyboard: in the editor, Ctrl+F is
+      // CodeMirror's own search, and stealing it would be a regression.
+      event.preventDefault();
+      openPdfFind();
+    }
+  });
+
+  // The OS drag channel, not DOM drag events: Tauri intercepts those for the
+  // window, so a drop only arrives here.
+  void getCurrentWebview().onDragDropEvent((event) => {
+    const payload = event.payload;
+    if (payload.type === "enter" || payload.type === "over") {
+      ui.dropOverlay.hidden = !state.root;
+    } else if (payload.type === "leave") {
+      ui.dropOverlay.hidden = true;
+    } else if (payload.type === "drop") {
+      ui.dropOverlay.hidden = true;
+      void handleDroppedPaths(payload.paths);
     }
   });
 
@@ -3092,6 +3668,334 @@ async function runThemeProbe(outputPath: string): Promise<void> {
  * Every number is a real operation through the same call the UI makes, so a
  * regression in any of them shows up here rather than in a user's hands.
  */
+/**
+ * One headless run over the features added for editing parity with Overleaf:
+ * find in the PDF, save/print, go to line, comment toggle, recent projects,
+ * drag-and-drop import, the table wizard, log-to-source jumps, selection and
+ * section word counts, the second editor, and autosave.
+ *
+ * Every step drives the same function the UI calls — a hand-written report
+ * would prove nothing.
+ */
+async function runUiProbe(outputPath: string): Promise<void> {
+  const report: Record<string, unknown> = { error: null };
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Compile-on-edit runs in the background; an explicit compile is dropped while
+  // one is in flight, so the probe waits for the engine like a user would.
+  const compileIdle = async (): Promise<void> => {
+    for (let attempt = 0; attempt < 120 && compiling; attempt += 1) await wait(100);
+  };
+  const steps: Record<string, string> = {};
+  report.steps = steps;
+  const guard = async (name: string, run: () => Promise<void> | void): Promise<void> => {
+    try {
+      await run();
+    } catch (error) {
+      steps[name] = String(error);
+    }
+  };
+
+  try {
+    const root = state.root;
+    if (!root) throw new Error("open a project first");
+
+    // ---- 1. compile, so the PDF and the log exist for the rest of the run
+    await guard("compile", async () => {
+      await compileIdle();
+      await compile();
+      await waitForPdfPage(1);
+      report.compile = { ok: lastCompile?.errors.length === 0, pdfPath: lastPdfPath };
+    });
+
+    // ---- 2. find in the PDF
+    await guard("pdfFind", async () => {
+      // Through the real path: focus the preview, press Ctrl+F.
+      ui.pdfContainer.focus();
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+      await wait(80);
+      const openedByShortcut = !ui.pdfFind.hidden;
+      if (!openedByShortcut) openPdfFind();
+      ui.pdfFindInput.value = "dataset";
+      await runPdfFind();
+      const boxes = document.querySelectorAll(".pdf-find-box").length;
+      const current = document.querySelectorAll(".pdf-find-box.is-current").length;
+      const first = pdf.showFind(0);
+      const next = pdf.showFind(1);
+      report.pdfFind = {
+        openedByShortcut,
+        visible: !ui.pdfFind.hidden,
+        count: ui.pdfFindCount.textContent,
+        boxes,
+        current,
+        first,
+        next,
+        stepped: next.index !== first.index,
+      };
+      closePdfFind();
+    });
+
+    // ---- 3. save the PDF somewhere else
+    await guard("savePdf", async () => {
+      const target = `${root}/probe-copy.pdf`;
+      const bytes = await savePdfCopy(lastPdfPath ?? "", target);
+      const size = await pathSize(target);
+      report.savePdf = { bytes, size, matches: bytes === size };
+    });
+
+    // Printing opens the OS viewer, which cannot run headless. The probe checks
+    // the guard (no PDF → a message, not a crash) and what printing depends on.
+    await guard("print", async () => {
+      const compiled = lastPdfPath;
+      lastPdfPath = null;
+      await printPdf();
+      const guardMessage = ui.status.textContent ?? "";
+      lastPdfPath = compiled;
+      report.print = { ready: Boolean(compiled), guardMessage, launched: false };
+    });
+
+    // ---- 4. go to line, through the shortcut and the dialog
+    await guard("goToLine", async () => {
+      editor.jumpToLine(1);
+      const lines = editor.view.state.doc.lines;
+      const target = Math.min(6, lines);
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "g", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+      await wait(80);
+      const input = document.querySelector<HTMLInputElement>(".modal .field-input");
+      if (!input) throw new Error("no dialog opened for Ctrl+G");
+      input.value = String(target);
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      await wait(240);
+      const modalHost = document.querySelector<HTMLElement>(".modal");
+      report.goToLine = {
+        target,
+        caret: editor.view.state.doc.lineAt(editor.view.state.selection.main.head).number,
+        closed: modalHost ? modalHost.hidden : true,
+      };
+      closeModal();
+    });
+
+    // ---- 5. toggle comment over a three-line selection
+    await guard("comment", async () => {
+      const doc = editor.view.state.doc;
+      const from = doc.line(1).from;
+      const to = doc.line(3).to;
+      editor.view.dispatch({ selection: { anchor: from, head: to } });
+      editor.view.focus();
+      editor.view.contentDOM.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "/", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+      await wait(60);
+      const commented = [1, 2, 3].map((n) => editor.view.state.doc.line(n).text);
+      editor.view.dispatch({
+        selection: { anchor: editor.view.state.doc.line(1).from, head: editor.view.state.doc.line(3).to },
+      });
+      editor.view.contentDOM.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "/", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+      await wait(60);
+      const restored = [1, 2, 3].map((n) => editor.view.state.doc.line(n).text);
+      report.comment = {
+        commented: commented.map((line) => line.trimStart().startsWith("%")),
+        restored: restored.map((line) => line.trimStart().startsWith("%")),
+      };
+    });
+
+    // ---- 6. recent projects
+    await guard("recent", async () => {
+      rememberProject(root);
+      const list = recentProjects();
+      openRecentDialog(() => {});
+      await wait(80);
+      const rows = document.querySelectorAll(".recent-row").length;
+      closeModal();
+      report.recent = { remembered: list[0]?.path === root, entries: list.length, rows };
+    });
+
+    // ---- 7. drag-and-drop import (the handler, not the OS gesture)
+    await guard("drop", async () => {
+      // Sources live outside the project, so the import really copies them.
+      const incoming = `${root}/../incoming`;
+      const summary = await handleDroppedPaths([
+        `${incoming}/dropped.tex`,
+        `${incoming}/plot.png`,
+        `${incoming}/bundle.zip`,
+      ]);
+      const tree = await projectTree(root);
+      report.drop = {
+        summary,
+        hasTex: tree.some((row) => row.name === "dropped.tex"),
+        hasFigure: tree.some((row) => row.name === "plot.png" || row.path.includes("figures")),
+        hasZipEntry: tree.some((row) => row.name === "unzipped.tex"),
+      };
+    });
+
+    // ---- 8. table wizard
+    await guard("table", async () => {
+      const before = editor.view.state.doc.toString();
+      openTableWizard((latex) => editor.insert(latex));
+      await wait(80);
+      const numbers = document.querySelectorAll<HTMLInputElement>(".table-wizard .field-input");
+      const setNumber = (input: HTMLInputElement, value: string) => {
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      if (numbers.length >= 2) {
+        setNumber(numbers[0], "3");
+        setNumber(numbers[1], "4");
+      }
+      await wait(60);
+      const preview = document.querySelector<HTMLElement>(".tw-preview")?.textContent ?? "";
+      const insert = [...document.querySelectorAll<HTMLButtonElement>(".modal-actions .btn")].find(
+        (button) => button.textContent?.trim() === "Insert",
+      );
+      insert?.click();
+      await wait(80);
+      const text = editor.view.state.doc.toString();
+      report.table = {
+        previewHasTabular: preview.includes("\\begin{tabular}"),
+        inserted: text !== before,
+        hasTabular: text.includes("\\begin{tabular}"),
+        cols: (text.match(/&/g) ?? []).length > 0,
+      };
+    });
+
+    // ---- 9. log line -> source
+    await guard("logJump", async () => {
+      showPanelTab("log");
+      await wait(100);
+      let jumps = [...ui.compileLog.querySelectorAll<HTMLElement>(".log-jump")];
+      let injected = false;
+      if (!jumps.length) {
+        // A clean compile has nothing to jump to, so break the document on
+        // purpose, compile, and put it back afterwards.
+        const doc = activeDoc();
+        if (!doc) return;
+        const healthy = editor.getText();
+        // After \end{document} LaTeX ignores everything, so the break has to go
+        // inside the body or the compile stays clean.
+        editor.setText(
+          healthy.includes("\\end{document}")
+            ? healthy.replace("\\end{document}", "\\undefinedprobecommand\n\\end{document}")
+            : `${healthy}\n\\undefinedprobecommand`,
+        );
+        await compileIdle();
+        await compile();
+        showPanelTab("log");
+        await wait(150);
+        jumps = [...ui.compileLog.querySelectorAll<HTMLElement>(".log-jump")];
+        if (!jumps.length) {
+          report.logJump = { clickable: 0, note: "no parseable file:line in the log" };
+          editor.setText(healthy);
+          await savePath(doc.path, { autoCompile: false });
+          return;
+        }
+        injected = true;
+        const firstBroken = jumps[0];
+        const brokenFile = firstBroken.dataset.file ?? "";
+        const brokenLine = Number(firstBroken.dataset.line ?? 1);
+        firstBroken.click();
+        await wait(300);
+        const result = {
+          clickable: jumps.length,
+          file: brokenFile,
+          targetLine: brokenLine,
+          doc: state.activePath?.split("/").pop() ?? null,
+          caret: editor.view.state.doc.lineAt(editor.view.state.selection.main.head).number,
+          injected,
+        };
+        editor.setText(healthy);
+        await savePath(doc.path, { autoCompile: false });
+        await compileIdle();
+        await compile();
+        report.logJump = result;
+        return;
+      }
+      const first = jumps[0];
+      const file = first.dataset.file ?? "";
+      const line = Number(first.dataset.line ?? 1);
+      first.click();
+      await wait(300);
+      report.logJump = {
+        clickable: jumps.length,
+        file,
+        targetLine: line,
+        doc: state.activePath?.split("/").pop() ?? null,
+        caret: editor.view.state.doc.lineAt(editor.view.state.selection.main.head).number,
+      };
+    });
+
+    // ---- 10. word counts: selection, section, whole document
+    await guard("words", async () => {
+      if (state.root) await openDocument(`${state.root}/main.tex`);
+      const doc = editor.view.state.doc;
+      // The paragraph under a heading, so the dialog has a section to report.
+      const heading = [...Array(doc.lines)].findIndex((_, index) =>
+        /^\\section\{/.test(doc.line(index + 1).text),
+      );
+      const start = heading >= 0 ? Math.min(heading + 2, doc.lines) : 1;
+      const from = doc.line(start).from;
+      const to = doc.line(Math.min(start + 1, doc.lines)).to;
+      editor.view.dispatch({ selection: { anchor: from, head: to } });
+      showWordCount();
+      await wait(80);
+      const rows = [...document.querySelectorAll(".word-stat")].map((row) => row.textContent ?? "");
+      const labels = [...document.querySelectorAll(".modal .stat-label")].map((row) => row.textContent ?? "");
+      closeModal();
+      report.words = { rows: rows.length, labels, values: rows.slice(0, 3) };
+    });
+
+    // ---- 11. second editor
+    await guard("split", async () => {
+      await toggleSplit(true);
+      await wait(200);
+      const paneVisible = !ui.editor2Pane.hidden;
+      const secondLines = second?.view.state.doc.lines ?? 0;
+      const options = ui.editor2Select.options.length;
+      const focused = lastPane;
+      await toggleSplit(false);
+      await wait(100);
+      report.split = {
+        paneVisible,
+        secondPath: secondPath?.split("/").pop() ?? null,
+        secondLines,
+        options,
+        focused,
+        closedAgain: ui.editor2Pane.hidden,
+      };
+    });
+
+    // ---- 12. autosave
+    await guard("autosave", async () => {
+      state.settings.autoSave = true;
+      const doc = activeDoc();
+      if (!doc) throw new Error("no active document");
+      const marker = `% autosave ${Date.now()}`;
+      editor.insert(`\n${marker}`);
+      await wait(AUTOSAVE_MS + 700);
+      const onDisk = await readDocument(doc.path);
+      state.settings.autoSave = false;
+      report.autosave = {
+        wrote: onDisk.includes(marker),
+        dirty: doc.dirty,
+        savedAt: doc.path.split("/").pop(),
+      };
+    });
+  } catch (error) {
+    report.error = String(error);
+  }
+
+  try {
+    await saveDocument(outputPath, JSON.stringify(report, null, 2));
+  } catch {
+    // A report that cannot be written is not a UI failure.
+  }
+  reportProbe("uiprobe done");
+}
+
 async function runStressProbe(outputPath: string): Promise<void> {
   const timings: Record<string, number> = {};
   const errors: Record<string, string> = {};
@@ -4902,6 +5806,8 @@ async function runDebugHarness(): Promise<void> {
   if (perfProbePath !== null) await runPerfProbe(perfProbePath);
   const themeProbePath = flagValue("themeprobe");
   if (themeProbePath !== null) await runThemeProbe(themeProbePath);
+  const uiProbePath = flagValue("uiprobe");
+  if (uiProbePath !== null) await runUiProbe(uiProbePath);
   const stressPath = flagValue("stressprobe");
   if (stressPath !== null) await runStressProbe(stressPath);
   // Modal lifecycle: a closing dialog must not blank the one opened after it.

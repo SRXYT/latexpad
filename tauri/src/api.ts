@@ -35,6 +35,8 @@ export interface CompileResponse {
   engine: string;
   duration_ms: number;
   pdf: string | null;
+  /** Where the engine wrote the PDF (inside the project's build folder). */
+  pdf_path: string | null;
   has_synctex: boolean;
 }
 
@@ -69,6 +71,20 @@ export const syncForward = (path: string, line: number) =>
 
 export const syncReverse = (page: number, x: number, y: number) =>
   invoke<ReverseHit | null>("sync_reverse", { page, x, y });
+
+/** Bytes of a file on disk (the probe's "did the copy land?" check). */
+export const pathSize = (path: string) => invoke<number>("path_size", { path });
+
+/** Unpack an Overleaf-style `.zip` into the project folder. */
+export const importZip = (root: string, archive: string) =>
+  invoke<{ files: number; skipped: number; bytes: number; paths: string[] }>("import_zip", {
+    root,
+    archive,
+  });
+
+/** Copy the built PDF to `dest` ("Save PDF as…"). */
+export const savePdfCopy = (source: string, dest: string) =>
+  invoke<number>("save_pdf_copy", { source, dest });
 
 export const engineStatus = () => invoke<string>("engine_status");
 

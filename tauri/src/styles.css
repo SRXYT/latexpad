@@ -2596,3 +2596,245 @@ div.cm-panel.cm-search::after {
 .workspace {
   overflow: hidden;
 }
+
+/* ---------- find in PDF ---------- */
+
+/* Solid, like every other surface added after the flat-colour pass: the only
+   translucent layers in the app are the ones that predate it. */
+.pdf-find {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  z-index: 41;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px 4px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+.pdf-find[hidden] {
+  display: none;
+}
+.pdf-find-input {
+  width: 168px;
+  padding: 3px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+.pdf-find-input::placeholder {
+  color: var(--muted);
+}
+.pdf-find-count {
+  min-width: 46px;
+  text-align: right;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.pdf-find-count.is-empty {
+  color: var(--error);
+}
+
+.pdf-container:focus {
+  outline: none;
+}
+.pdf-find-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+.pdf-find-box {
+  position: absolute;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--accent) 38%, transparent);
+}
+.pdf-find-box.is-current {
+  background: color-mix(in srgb, var(--accent) 70%, transparent);
+  outline: 1px solid var(--accent);
+}
+
+/* ---------- second editor ---------- */
+
+.pane-secondary {
+  border-left: 1px solid var(--border);
+}
+.pane-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  flex: 0 0 auto;
+}
+.pane-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 3px 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+.pane-select:hover {
+  border-color: var(--border);
+}
+.editor-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ---------- drag and drop ---------- */
+
+.drop-overlay {
+  position: absolute;
+  inset: 8px;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+}
+.drop-overlay[hidden] {
+  display: none;
+}
+.workspace {
+  position: relative;
+}
+
+/* A log line that names a file:line is a jump target. */
+.log-error {
+  color: var(--error);
+}
+.log-jump {
+  border-bottom: 1px dotted color-mix(in srgb, var(--accent) 55%, transparent);
+  cursor: pointer;
+}
+.log-jump:hover {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+.word-stat {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- table wizard ---------- */
+
+.table-wizard {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 360px;
+}
+.tw-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+.tw-align {
+  display: flex;
+  gap: 4px;
+}
+.tw-align .btn {
+  min-width: 28px;
+  padding: 2px 0;
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+.tw-align .btn.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.tw-preview {
+  max-height: 180px;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre;
+}
+
+/* ---------- recent projects ---------- */
+
+.recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 320px;
+  overflow: auto;
+}
+.recent-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.recent-row:hover,
+.recent-row:focus-visible {
+  border-color: var(--border);
+  background: var(--panel);
+  outline: none;
+}
+.recent-name {
+  flex: 0 0 auto;
+  font-weight: 500;
+}
+.recent-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.recent-remove {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.recent-remove:hover {
+  color: var(--error);
+}
+.recent-empty {
+  margin: 0;
+  padding: 12px 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
