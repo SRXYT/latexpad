@@ -2775,6 +2775,11 @@ textarea:focus-visible,
 .ctx-item.is-active {
   background: var(--panel-2);
 }
+/* The row carries real focus for the keyboard, but a menu row is highlighted by
+   its background, not by a ring: GTK and Discord both do it this way. */
+.ctx-item:focus-visible {
+  outline: none;
+}
 .ctx-item.is-disabled {
   color: var(--muted);
   opacity: 0.6;
