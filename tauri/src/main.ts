@@ -2844,7 +2844,23 @@ function wireTitlebar(): void {
     ui.winMax.dataset.restore = maximised ? "true" : "false";
   };
   void appWindow.isMaximized().then(syncMaximised);
-  void appWindow.onResized(() => void appWindow.isMaximized().then(syncMaximised));
+  // One IPC round-trip per resize event would queue a promise for every frame
+  // of a window drag; the maximised state only matters once the drag settles.
+  let maximiseTimer = 0;
+  let resizeSettle = 0;
+  void appWindow.onResized(() => {
+    // Square the surface for the duration of the drag (see styles.css): the
+    // rounded, transparent corner costs a mask on every frame, and during a
+    // fast drag the chrome ends up painted at the previous window size.
+    document.body.classList.add("resizing-window");
+    clearTimeout(resizeSettle);
+    resizeSettle = window.setTimeout(
+      () => document.body.classList.remove("resizing-window"),
+      200,
+    );
+    clearTimeout(maximiseTimer);
+    maximiseTimer = window.setTimeout(() => void appWindow.isMaximized().then(syncMaximised), 150);
+  });
 
   for (const handle of document.querySelectorAll<HTMLElement>(".resize-handle")) {
     handle.addEventListener("pointerdown", (event) => {

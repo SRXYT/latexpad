@@ -360,6 +360,28 @@ Tabs track every open document
 with a dirty dot; the status bar keeps one cursor position, the grammar control,
 the compile result and the engine path.
 
+### Resizing the window
+
+Two things made a fast corner drag look laggy, and both are window-level:
+
+- **Paint lag.** WebKitGTK paints through a DMA-BUF surface whose size trails the
+  window during a live resize, so the chrome is drawn at the previous size and
+  the window buttons appear to run behind the edge. `main()` sets
+  `WEBKIT_DISABLE_DMABUF_RENDERER=1` unless the user already set it — the
+  documented workaround, and overridable with `=0` if it costs anything on a
+  given GPU.
+- **The corner mask.** The rounded corner is a clip over a transparent surface,
+  paid for on every frame of a drag. `body.resizing-window` (set on each resize,
+  cleared 200 ms after the last) squares `#app` for the duration: invisible
+  mid-drag, and the repaint becomes a plain rectangle.
+
+The maximised-state check is debounced out of the per-event path as well; it was
+an IPC round trip queued once per frame.
+
+The PDF viewer is deliberately untouched by this: it keeps its own debounced
+re-render, and a page wider than the pane at a fixed zoom (125%, say) is meant to
+scroll rather than shrink.
+
 ### Find in the PDF
 
 `Ctrl+F` with the preview focused — or View ▸ Find in PDF — opens a bar over the
