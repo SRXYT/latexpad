@@ -740,6 +740,13 @@ click in the PDF) and prints the result into the status bar.
 
 ## Dev hooks
 
+Every probe drives the **real window on the real display**: for the length of
+the run the app is on screen and takes the keyboard, so typing during a probe
+lands in the probe's project (this happened — a sentence typed into a fixture
+was saved into `main.tex`, which the checksum caught). Run them when nobody is
+using the machine, or under `xvfb-run` if Xvfb is installed, and point them at a
+scratch copy.
+
 Every probe drives the running app, so it writes into the project it is given:
 `uiprobe` edits and compiles, the drop step copies files in, and autosave is
 proven by actually saving. Point them at a scratch copy — the fixtures under
