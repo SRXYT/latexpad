@@ -5108,7 +5108,20 @@ async function runUiProbe(outputPath: string): Promise<void> {
       const foldedEnv = editor.foldAtLine(3);
       await wait(140);
       const envHidden = !visible().includes("alpha");
-      const placeholder = Boolean(ui.editorHost.querySelector(".cm-foldPlaceholder"));
+      const placeholderNode = ui.editorHost.querySelector<HTMLElement>(".cm-foldPlaceholder");
+      const placeholder = Boolean(placeholderNode);
+
+      // The placeholder must wear the theme, not CodeMirror's light `#eee`.
+      const token = document.createElement("div");
+      token.style.cssText = "position:absolute;left:-9999px;top:0;width:8px;height:8px";
+      token.style.background = "var(--panel-2)";
+      document.body.append(token);
+      const panelToken = getComputedStyle(token).backgroundColor;
+      token.remove();
+      const placeholderBackground = placeholderNode
+        ? getComputedStyle(placeholderNode).backgroundColor
+        : "missing";
+      const placeholderColour = placeholderNode ? getComputedStyle(placeholderNode).color : "missing";
       const countAfterFold = editor.foldedCount();
 
       // Fold all closes both sections as well.
@@ -5127,6 +5140,9 @@ async function runUiProbe(outputPath: string): Promise<void> {
         countAfterFold,
         envHidden,
         placeholder,
+        placeholderBackground,
+        placeholderThemed: placeholderBackground === panelToken,
+        placeholderColour,
         all,
         sectionsHidden,
         afterUnfold,

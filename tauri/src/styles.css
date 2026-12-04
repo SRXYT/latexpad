@@ -322,33 +322,11 @@ body.resizing-row * {
   background: var(--panel-2);
   color: var(--text);
 }
-/* Folding: a chevron beside the line number, and a `⋯` for a closed range.
-   Both read the theme tokens, so they follow the palette like the gutter. */
+/* The fold gutter and placeholder are styled in tauri/src/folding.ts: they need
+   to beat CodeMirror's injected base theme, which a plain rule in this file
+   cannot do (same specificity, injected later). Only the width lives here. */
 .cm-foldGutter {
   width: 14px;
-}
-.cm-foldGutter .cm-gutterElement {
-  color: var(--muted);
-  cursor: pointer;
-  text-align: center;
-  user-select: none;
-}
-.cm-foldGutter .cm-gutterElement:hover {
-  color: var(--accent);
-}
-.cm-foldPlaceholder {
-  margin: 0 4px;
-  padding: 0 6px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--panel-2);
-  color: var(--muted);
-  font-size: 11px;
-  cursor: pointer;
-}
-.cm-foldPlaceholder:hover {
-  border-color: var(--accent);
-  color: var(--text);
 }
 
 .cm-selectionBackground,

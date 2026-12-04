@@ -25,7 +25,7 @@ import {
   foldKeymap,
   foldService,
 } from "@codemirror/language";
-import { keymap } from "@codemirror/view";
+import { EditorView, keymap } from "@codemirror/view";
 
 /** Lines scanned past the fold's first line before giving up. */
 const MAX_SCAN_LINES = 5000;
@@ -108,12 +108,53 @@ export function latexFoldService(
 }
 
 /**
+ * The placeholder and gutter styling.
+ *
+ * It has to be a CodeMirror theme extension, not app CSS: CodeMirror injects
+ * its base theme at runtime, after the stylesheet has loaded, and its own
+ * `.cm-foldPlaceholder { background-color: #eee }` has the same specificity —
+ * so the app rule lost and a collapsed range showed as a white box on the dark
+ * palette. A theme extension is injected into that same late stylesheet, after
+ * the base theme, so these win without `!important`.
+ *
+ * The colours are CSS custom properties rather than resolved hex, so the
+ * placeholder follows a theme change exactly like the rest of the editor.
+ */
+const foldTheme = EditorView.theme({
+  ".cm-foldPlaceholder": {
+    margin: "0 4px",
+    padding: "0 6px",
+    border: "1px solid var(--border)",
+    borderRadius: "4px",
+    backgroundColor: "var(--panel-2)",
+    color: "var(--muted)",
+    fontSize: "11px",
+    lineHeight: "1.5",
+    cursor: "pointer",
+  },
+  ".cm-foldPlaceholder:hover": {
+    borderColor: "var(--accent)",
+    color: "var(--text)",
+  },
+  ".cm-foldGutter .cm-gutterElement": {
+    color: "var(--muted)",
+    cursor: "pointer",
+    textAlign: "center",
+    userSelect: "none",
+  },
+  ".cm-foldGutter .cm-gutterElement:hover": {
+    color: "var(--accent)",
+  },
+});
+
+/**
  * Folding as one extension: the service above, a fold gutter beside the line
  * numbers, the `⋯` placeholder for a closed range, and CodeMirror's bindings
  * (`Ctrl-Shift-[` fold, `Ctrl-Shift-]` unfold, `Ctrl-Alt-[` fold all).
  */
 export function latexFolding(): Extension {
   return [
+    foldTheme,
     foldService.of(latexFoldService),
     // `openText`/`closedText` are plain glyphs: the gutter is 14px wide so a
     // caret-shaped chevron is the only thing that fits beside the line number.

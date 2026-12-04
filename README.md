@@ -159,6 +159,14 @@ come from two rules that match how LaTeX is written:
   chapter swallows its sections. A heading with nothing under it gets no
   chevron.
 
+The placeholder and gutter chevron are styled from a CodeMirror theme extension
+rather than the stylesheet: CodeMirror injects its base theme at runtime, after
+the app CSS, and its own `.cm-foldPlaceholder { background-color: #eee }` has the
+same specificity — so a rule in `styles.css` lost and a folded range showed as a
+white box on the dark palette. The theme extension lands later in that same
+stylesheet and wins, and its colours are CSS custom properties, so the
+placeholder follows a theme change like everything else.
+
 Every scan stops after 5 000 lines. The fold service is asked about each line
 the gutter draws, so an unbounded walk on a multi-megabyte document would run
 hundreds of full passes while scrolling; a range longer than that is simply not
