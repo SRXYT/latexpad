@@ -4589,6 +4589,56 @@ async function runUiProbe(outputPath: string): Promise<void> {
       };
     });
 
+    // ---- 11d2. one menu at a time while the pointer walks the bar
+    await guard("menuTracking", async () => {
+      const buttons = [...ui.menubar.querySelectorAll<HTMLElement>(".menu-btn")];
+      if (buttons.length < 4) throw new Error(`only ${buttons.length} menus`);
+      const state = () => ({
+        panels: document.querySelectorAll(".menu-dropdown").length,
+        active: buttons.findIndex((button) => button.classList.contains("active")),
+        firstItem:
+          document.querySelector(".menu-dropdown .menu-label")?.textContent ?? null,
+        opacity: dialogOpacity(),
+      });
+      function dialogOpacity(): string {
+        const panel = document.querySelector<HTMLElement>(".menu-dropdown");
+        return panel ? getComputedStyle(panel).opacity : "none";
+      }
+
+      menubar.open(0);
+      await wait(40);
+      const file = state();
+
+      // Walking the bar with the pointer: one panel, never a trail of them.
+      buttons[1].dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+      await wait(40);
+      const edit = state();
+      buttons[3].dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+      await wait(40);
+      const view = state();
+      buttons[2].dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+      await wait(40);
+      const insert = state();
+
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+      await wait(40);
+      const afterArrow = state();
+
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await wait(40);
+      const closed = state();
+
+      report.menuTracking = {
+        file,
+        edit,
+        view,
+        insert,
+        afterArrow,
+        closed,
+        singlePanelThroughout: [file, edit, view, insert, afterArrow].every((snap) => snap.panels === 1),
+      };
+    });
+
     // ---- 11e. surfaces open instantly, and there is no page overscroll
     await guard("nativeFeel", async () => {
       const modal = document.querySelector<HTMLElement>(".modal");

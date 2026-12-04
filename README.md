@@ -168,7 +168,11 @@ WebKitGTK to draw native scrollbars and select popups in the right scheme.
 ## Menus
 
 The menu bar mirrors a familiar LaTeX editor, minus anything that needs a cloud
-account or an AI service (and no Download — files are already local).
+account or an AI service (and no Download — files are already local). It tracks
+like a desktop menu bar: once one is open, moving the pointer along the bar
+switches to that menu, and `←`/`→` do the same from the keyboard. Exactly one
+dropdown exists at a time — the previous one is removed, not faded, so a fast
+walk across the bar cannot leave a trail of open menus behind the pointer.
 
 | Menu | Items |
 | --- | --- |
@@ -410,7 +414,8 @@ heading and caption text is kept, so `\section{Results}` contributes its word.
 | Click in the editor | Clear the yellow jump highlight |
 | Dictionary (panel header) | Add or remove personal words |
 | Drag the grip above the suggestions panel | Resize it (↑/↓ when the grip is focused; height is remembered) |
-| `Esc` | Close panels, menus and dialogs |
+| `←` / `→` with a menu open | Walk the menu bar, one dropdown at a time |
+| `Esc` | Close context menus, panels and dialogs |
 | Click the grammar control in the status bar | Open the suggestions panel (spinner while checking, ✓ when clean, ✎ N when there are N) |
 | Click the compile readout in the status bar | Open the problems panel (errors and warnings; click a row to jump to its line) |
 
@@ -669,7 +674,7 @@ bar, because a click overwrites the status bar.
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
 | `stressprobe:<file>` | On a hostile project (322 files, a 3 MB document, a 5 000-entry `.bib`, a book that compiles to ~150 pages): time the tree, outline, search, palette build and query, opening the big file, a citation completion inside it, switching documents, the compile and `wordAt` on the rendered pages. Measured on this machine: tree 32 ms, outline 319 ms, search 727 ms (200 lines in 60 files), palette 78 ms for 1 057 entries, 3.1 M-character file open 352 ms, citation completion 96 ms for 5 000 keys, tab switch 52 ms, compile 4.0 s for a 167-page PDF |
 | `paletteprobe:<file>` | Send the real `Ctrl+P`, record the blur and veil, then quiz a command, a symbol, a theme and a file; check `Tab`/`Shift+Tab` walk and wrap, that a `Tab` pressed inside the editor moves the palette instead of indenting, and that a press outside dismisses it |
-| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, the four context menus (tab, tree, keyboard navigation, cancelled native menu), instant surfaces and overscroll/scrollbar measurements, window geometry persistence, a backwards selection, and that chrome is not selectable while the editor and log are |
+| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, the four context menus (tab, tree, keyboard navigation, cancelled native menu), menu-bar tracking (one dropdown while walking the bar, `→` to the next, none after Escape), instant surfaces and overscroll/scrollbar measurements, window geometry persistence, a backwards selection, and that chrome is not selectable while the editor and log are |
 | `modalprobe:<file>` | Close a dialog and open another in the same task (the File/View menu pattern), then dismiss by Escape: proves the first dialog's fade cannot blank the second and that a dismissed promise settles |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |

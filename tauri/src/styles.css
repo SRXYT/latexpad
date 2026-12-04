@@ -1001,6 +1001,11 @@ body.maximized #app {
   border-radius: 10px;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
   z-index: 60;
+  /* No transition: a menu appears at once, like a native one. `opacity` still
+     gates visibility so a panel can never be on screen before its `.open`. */
+  opacity: 0;
+}
+.menu-dropdown.open {
   opacity: 1;
 }
 

@@ -34,12 +34,10 @@ export function mountMenubar(root: HTMLElement, menus: Menu[]): Menubar {
   let activeButton: HTMLElement | null = null;
 
   const close = () => {
-    if (dropdown) {
-      dropdown.classList.remove("open");
-      const node = dropdown;
-      // Let the fade-out finish before removing the node.
-      window.setTimeout(() => node.remove(), 120);
-    }
+    // Removed at once: there is no fade to wait for, and a node left in the
+    // document for even a frame is a second menu the pointer can see while it
+    // travels to the next one.
+    dropdown?.remove();
     dropdown = null;
     activeButton?.classList.remove("active");
     activeButton = null;
@@ -97,8 +95,9 @@ export function mountMenubar(root: HTMLElement, menus: Menu[]): Menubar {
     const rootBounds = root.getBoundingClientRect();
     panel.style.left = `${Math.min(bounds.left - rootBounds.left, window.innerWidth - 260)}px`;
 
-    // Trigger the CSS animation on the next frame.
-    requestAnimationFrame(() => panel.classList.add("open"));
+    // Shown immediately: the panel has no entrance transition, and a frame
+    // without `.open` is a visible flicker.
+    panel.classList.add("open");
     button.classList.add("active");
     dropdown = panel;
     activeButton = button;
@@ -119,7 +118,7 @@ export function mountMenubar(root: HTMLElement, menus: Menu[]): Menubar {
         });
         button.addEventListener("mouseenter", () => {
           // Once a menu is open, hovering the others switches menus, like a
-          // native menu bar.
+          // native menu bar: one dropdown is open at any moment, never a trail.
           if (openIndex !== -1 && openIndex !== index) open(index, button);
         });
         return button;
@@ -133,7 +132,17 @@ export function mountMenubar(root: HTMLElement, menus: Menu[]): Menubar {
     if (!root.contains(event.target as Node)) close();
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") close();
+    if (event.key === "Escape") {
+      close();
+      return;
+    }
+    // While a menu is open, Left/Right walk the bar instead of closing it.
+    if (openIndex === -1 || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) return;
+    event.preventDefault();
+    const step = event.key === "ArrowRight" ? 1 : -1;
+    const next = (openIndex + step + menus.length) % menus.length;
+    const button = root.children[next] as HTMLElement | undefined;
+    if (button) open(next, button);
   });
 
   return {
