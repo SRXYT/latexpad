@@ -6,7 +6,7 @@
  * back into PDF points so the Rust side can do a SyncTeX reverse lookup.
  */
 import * as pdfjs from "pdfjs-dist";
-import type { PDFDocumentProxy } from "pdfjs-dist";
+import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import { TextLayer } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
@@ -88,6 +88,8 @@ export class PdfPane {
   /** Dev aid: where the text-layer lookup gave up. */
   lastLayerMiss: string | null = null;
   private doc: PDFDocumentProxy | null = null;
+  /** The task that produced `doc`; destroying it releases the worker's memory. */
+  private task: PDFDocumentLoadingTask | null = null;
   private pages: PageView[] = [];
   private renderToken = 0;
   /** Percentage, or one of the fit modes. */
@@ -102,8 +104,9 @@ export class PdfPane {
   private settleTimer = 0;
   /** True between the first animation frame and the settled swap. */
   private animating = false;
-  /** Hides the last flash/outline. */
-  private flashTimer = 0;
+  /** Pending "hide the outline" timers, one per page: two flashes in a row on
+   * different pages must not cancel each other, which left a box on screen. */
+  private flashTimers = new Map<number, number>();
 
   constructor(
     private readonly container: HTMLElement,
@@ -133,20 +136,37 @@ export class PdfPane {
   }
 
   clear(): void {
-    this.pages = [];
+    // Bumping the token also cancels a load that is still in flight: otherwise
+    // it finished after the project switch and installed the old PDF.
+    this.renderToken += 1;
+    // The loading task owns the worker; `PDFDocumentProxy` has no `destroy`.
+    void this.task?.destroy();
+    this.task = null;
     this.doc = null;
+    this.pages = [];
+    for (const timer of this.flashTimers.values()) window.clearTimeout(timer);
+    this.flashTimers.clear();
     this.stack.replaceChildren();
   }
 
   async load(base64: string): Promise<void> {
     const token = ++this.renderToken;
     const bytes = base64ToBytes(base64);
-    const doc = await pdfjs.getDocument({ data: bytes }).promise;
-    if (token !== this.renderToken) return;
+    const task = pdfjs.getDocument({ data: bytes });
+    const doc = await task.promise;
+    if (token !== this.renderToken) {
+      void task.destroy();
+      return;
+    }
 
+    const previousTask = this.task;
+    this.task = task;
     this.doc = doc;
     this.pages = [];
     this.stack.replaceChildren();
+    // PDF.js keeps every page's parsed content and worker buffers alive until
+    // the loading task is destroyed; compiling ten times a minute leaked them.
+    void previousTask?.destroy();
     await this.renderAll(token);
   }
 
@@ -903,10 +923,17 @@ export class PdfPane {
     void overlay.offsetWidth;
     overlay.style.animation = "";
 
-    window.clearTimeout(this.flashTimer);
-    this.flashTimer = window.setTimeout(() => {
-      overlay.hidden = true;
-    }, FLASH_MS);
+    const pending = this.flashTimers.get(page);
+    if (pending) window.clearTimeout(pending);
+    this.flashTimers.set(
+      page,
+      window.setTimeout(() => {
+        // Re-renders replace page views, so look the overlay up again.
+        const current = this.pages.find((p) => p.page === page);
+        if (current) current.overlay.hidden = true;
+        this.flashTimers.delete(page);
+      }, FLASH_MS),
+    );
   }
 
   /** Load and cache the text items of one page. */
@@ -1019,6 +1046,10 @@ function isMathGlyph(item: PdfTextItem): boolean {
   if (!text) return true; // spacing inside a formula
   // Sentence punctuation after a formula is prose, not part of it.
   if (/^[.,;:!?]+$/.test(text)) return false;
+  // Two or more letters is a word — `AI`, `of`, `the`. Treating short words as
+  // glyphs let a formula run swallow a whole prose line (any hyphen in it made
+  // `operators > 0` true), so double-clicking a word selected the line.
+  if (/[A-Za-z]{2,}/.test(text)) return false;
   return text.length <= 3;
 }
 

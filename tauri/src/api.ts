@@ -52,9 +52,6 @@ export interface ReverseHit {
   column: number | null;
 }
 
-export const listDocuments = (dir: string) =>
-  invoke<DocEntry[]>("list_documents", { dir });
-
 export const readDocument = (path: string) =>
   invoke<string>("read_document", { path });
 
@@ -129,7 +126,7 @@ export interface BibEntry {
   title: string;
 }
 
-/** Every `\cite{…}` key defined anywhere under the folder. */
+/** Every key defined by an `@entry` in the project's `.bib` files. */
 export const projectBibEntries = (dir: string) => invoke<BibEntry[]>("project_bib_entries", { dir });
 
 /** One heading of the project outline. */

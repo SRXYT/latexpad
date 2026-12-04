@@ -13,9 +13,7 @@
 //! temporary file next to the target and renamed into place, so an interrupted
 //! paste cannot leave a half-written image behind that LaTeX would choke on.
 
-use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
@@ -33,9 +31,6 @@ const MAX_COPIES: u32 = 999;
 
 /// The name used when sanitising leaves nothing usable.
 const FALLBACK_STEM: &str = "image";
-
-/// Distinguishes temporary files written by concurrent imports.
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// An image now sitting inside the project.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -94,14 +89,28 @@ fn store(root: &Path, name: &str, bytes: &[u8]) -> Result<ImportedAsset, String>
             format!("{stem}-{copy}.{ext}")
         };
         let target = dir.join(&file);
-        if target.exists() {
-            continue;
+        // `create_new` is the collision test: checking `exists()` first leaves a
+        // window where two imports of the same name both pass and the second
+        // rename clobbers the first, changing a figure under a document.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut handle) => {
+                use std::io::Write as _;
+                handle
+                    .write_all(bytes)
+                    .map_err(|e| format!("write {}: {e}", target.display()))?;
+                drop(handle);
+                return Ok(ImportedAsset {
+                    relative: format!("{FIGURES_DIR}/{file}"),
+                    absolute: target.to_string_lossy().into_owned(),
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("create {}: {error}", target.display())),
         }
-        write_atomic(&dir, &target, bytes)?;
-        return Ok(ImportedAsset {
-            relative: format!("{FIGURES_DIR}/{file}"),
-            absolute: target.to_string_lossy().into_owned(),
-        });
     }
     Err(format!("Too many figures named {stem}.{ext}"))
 }
@@ -143,34 +152,6 @@ fn sanitise(stem: &str) -> String {
     } else {
         trimmed.to_string()
     }
-}
-
-/// Write `bytes` to a fresh temp file in `dir`, then rename it onto `target`.
-fn write_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
-    for _ in 0..16 {
-        let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let temp = dir.join(format!(".latexpad-{}-{n}.tmp", std::process::id()));
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("create {}: {e}", temp.display())),
-        };
-        let written = file.write_all(bytes).and_then(|_| file.sync_all());
-        drop(file);
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&temp);
-            return Err(format!("write {}: {e}", temp.display()));
-        }
-        return std::fs::rename(&temp, target).map_err(|e| {
-            let _ = std::fs::remove_file(&temp);
-            format!("rename {}: {e}", target.display())
-        });
-    }
-    Err("Could not create a temporary file".to_string())
 }
 
 #[cfg(test)]

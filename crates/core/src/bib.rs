@@ -89,9 +89,11 @@ pub fn project_bib_entries(root: &Path) -> Result<Vec<BibEntry>, String> {
         entries.extend(entries_in(&text));
     }
 
+    // BibTeX keys are case-insensitive, so sort and de-duplicate on the same
+    // folded key — a case-sensitive set left `Zeta` and `zeta` both in the list.
     entries.sort_by_key(|entry| entry.key.to_lowercase());
     let mut seen = std::collections::HashSet::new();
-    entries.retain(|entry| seen.insert(entry.key.clone()));
+    entries.retain(|entry| seen.insert(entry.key.to_lowercase()));
     Ok(entries)
 }
 

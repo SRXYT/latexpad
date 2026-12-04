@@ -90,6 +90,19 @@ const MASKED_ARG_COMMANDS: &[&str] = &[
 ];
 
 /// Environments whose body is not prose (math, code, comments).
+/// True when the character at `index` is escaped — that is, preceded by an odd
+/// run of backslashes. `\\%` (two) is a line break followed by a comment;
+/// `\%` (one) is a literal percent.
+fn escaped(chars: &[char], index: usize) -> bool {
+    let mut backslashes = 0;
+    let mut at = index;
+    while at > 0 && chars[at - 1] == '\\' {
+        backslashes += 1;
+        at -= 1;
+    }
+    backslashes % 2 == 1
+}
+
 fn is_opaque_environment(name: &str) -> bool {
     matches!(
         name,
@@ -145,7 +158,7 @@ pub fn mask_latex(src: &str) -> (String, Vec<bool>) {
     while i < n {
         match chars[i] {
             // `%` comment: blank to end of line (unless escaped as `\%`).
-            '%' if i == 0 || chars[i - 1] != '\\' => {
+            '%' if !escaped(&chars, i) => {
                 let mut j = i;
                 while j < n && chars[j] != '\n' {
                     j += 1;
@@ -158,6 +171,7 @@ pub fn mask_latex(src: &str) -> (String, Vec<bool>) {
             '$' => {
                 let display = i + 1 < n && chars[i + 1] == '$';
                 let mut j = i + if display { 2 } else { 1 };
+                let mut closed = false;
                 while j < n {
                     if chars[j] == '\\' {
                         j += 2; // skip escaped character, e.g. `\$`
@@ -167,14 +181,25 @@ pub fn mask_latex(src: &str) -> (String, Vec<bool>) {
                         if display {
                             if j + 1 < n && chars[j + 1] == '$' {
                                 j += 2;
+                                closed = true;
                                 break;
                             }
                         } else {
                             j += 1;
+                            closed = true;
                             break;
                         }
                     }
                     j += 1;
+                }
+                // An unterminated `$` is what typing looks like: mask only the
+                // line, never the rest of the file, or every diagnostic after
+                // it silently disappears.
+                if !closed {
+                    j = i;
+                    while j < n && chars[j] != '\n' {
+                        j += 1;
+                    }
                 }
                 blank(&mut out, &mut masked, i, j);
                 i = j;
@@ -237,6 +262,11 @@ pub fn mask_latex(src: &str) -> (String, Vec<bool>) {
                                     i + rest[..pos].chars().count() + needle.chars().count();
                                 blank(&mut out, &mut masked, i, end_char);
                                 i = end_char;
+                            } else {
+                                // Unterminated: treat the remainder as opaque,
+                                // which is what LaTeX itself does.
+                                blank(&mut out, &mut masked, i, n);
+                                i = n;
                             }
                         }
                     }
@@ -340,7 +370,9 @@ pub fn lint_latex_with_words(src: &str, personal: &[String]) -> Vec<Diagnostic> 
     let document = Document::new_plain_english_curated(&masked_text);
     let lints = match linter().lock() {
         Ok(mut guard) => guard.lint(&document),
-        Err(_) => return Vec::new(), // mutex poisoned: fail quietly
+        // A panic elsewhere must not switch checking off for the rest of the
+        // session; the guard is still usable, only its invariant is gone.
+        Err(poisoned) => poisoned.into_inner().lint(&document),
     };
 
     let mut out: Vec<Diagnostic> = Vec::new();
@@ -426,6 +458,35 @@ mod tests {
         let src = "Text $x^2$ and \\cite{key} here.\n% comment\n";
         let (masked, _) = mask_latex(src);
         assert_eq!(masked.chars().count(), src.chars().count());
+    }
+
+    /// A stray `$` is what typing looks like; masking must stop at the line
+    /// instead of hiding every diagnostic for the rest of the file.
+    #[test]
+    fn an_unterminated_dollar_only_masks_its_line() {
+        let (masked, _) = mask_latex("$x and teh typo\nmore prose with teh typo\n");
+        assert!(
+            masked.contains("more prose with teh typo"),
+            "text after the stray $ vanished: {masked:?}"
+        );
+    }
+
+    /// `\\%` is a line break then a comment; only an odd run escapes the `%`.
+    #[test]
+    fn a_comment_after_a_line_break_is_masked() {
+        let (masked, _) = mask_latex("text \\\\% teh hidden\nkept\n");
+        assert!(
+            !masked.contains("teh hidden"),
+            "comment survived: {masked:?}"
+        );
+        assert!(masked.contains("kept"));
+    }
+
+    /// An unclosed verbatim is opaque to the end, as LaTeX treats it.
+    #[test]
+    fn an_unclosed_verbatim_masks_the_rest() {
+        let (masked, _) = mask_latex("\\begin{verbatim}\nteh code here\n");
+        assert!(!masked.contains("teh code here"), "code leaked: {masked:?}");
     }
 
     #[test]

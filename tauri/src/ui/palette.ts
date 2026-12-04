@@ -100,6 +100,8 @@ export function mountPalette(handles: PaletteHandles) {
   let rows: { item: PaletteItem; hits: number[] }[] = [];
   let selected = 0;
   let isOpen = false;
+  /** Where focus was before opening, so dismissing returns the keyboard there. */
+  let previousFocus: HTMLElement | null = null;
 
   /** Rank one group and keep the best few. */
   const rank = (kind: PaletteItem["kind"]): Scored[] => {
@@ -128,11 +130,19 @@ export function mountPalette(handles: PaletteHandles) {
 
   const paintSelection = (scroll: boolean): void => {
     const buttons = [...handles.list.querySelectorAll<HTMLElement>(".palette-row")];
-    buttons.forEach((button, index) => button.classList.toggle("is-selected", index === selected));
+    buttons.forEach((button, index) => {
+      const active = index === selected;
+      button.classList.toggle("is-selected", active);
+      button.setAttribute("aria-selected", String(active));
+    });
     const current = buttons[selected];
     if (current) {
       current.setAttribute("aria-selected", "true");
+      // The input keeps focus, so the selection has to be announced from there.
+      handles.input.setAttribute("aria-activedescendant", current.id);
       if (scroll) current.scrollIntoView({ block: "nearest" });
+    } else {
+      handles.input.removeAttribute("aria-activedescendant");
     }
   };
 
@@ -155,6 +165,7 @@ export function mountPalette(handles: PaletteHandles) {
         button.type = "button";
         button.className = "palette-row";
         button.dataset.kind = match.item.kind;
+        button.id = `palette-row-${count}`;
         button.setAttribute("role", "option");
 
         const title = document.createElement("span");
@@ -230,6 +241,9 @@ export function mountPalette(handles: PaletteHandles) {
     rows = [];
     selected = 0;
     handles.list.replaceChildren();
+    // Without this, Escape drops focus to <body> and typing goes nowhere.
+    if (previousFocus?.isConnected) previousFocus.focus();
+    previousFocus = null;
   };
 
   const run = (index: number): void => {
@@ -241,6 +255,10 @@ export function mountPalette(handles: PaletteHandles) {
   };
 
   const open = (next: PaletteItem[]): void => {
+    // Idempotent: the View menu can ask for an open palette too, and two
+    // document listeners would run every key twice.
+    document.removeEventListener("keydown", onKeyDown, true);
+    document.removeEventListener("mousedown", onMouseDown, true);
     items = next;
     query = "";
     selected = 0;
@@ -248,10 +266,14 @@ export function mountPalette(handles: PaletteHandles) {
     handles.backdrop.hidden = false;
     render();
     // A frame between `hidden` and the class, so the fade and the blur animate in.
-    requestAnimationFrame(() => handles.backdrop.classList.add("is-open"));
+    requestAnimationFrame(() => {
+      if (isOpen) handles.backdrop.classList.add("is-open");
+    });
     isOpen = true;
     document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("mousedown", onMouseDown, true);
+    previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     handles.input.focus();
   };
 
@@ -273,6 +295,8 @@ export function mountPalette(handles: PaletteHandles) {
    */
   const onKeyDown = (event: KeyboardEvent): void => {
     if (!isOpen) return;
+    // Enter that commits an IME composition is not "run the selected command".
+    if (event.isComposing || event.keyCode === 229) return;
 
     // Keys the palette owns. Claiming them for the whole document is the point:
     // with focus anywhere at all, a Tab that reaches the editor indents a line.
@@ -287,8 +311,7 @@ export function mountPalette(handles: PaletteHandles) {
       event.key === "ArrowDown" ||
       event.key === "ArrowUp" ||
       event.key === "PageDown" ||
-      event.key === "PageUp" ||
-      (event.ctrlKey && (event.key === "n" || event.key === "p"));
+      event.key === "PageUp";
     if (!owned) {
       // Anything else is typing: make sure it is the box that receives it.
       if (document.activeElement !== handles.input) handles.input.focus();
@@ -315,12 +338,12 @@ export function mountPalette(handles: PaletteHandles) {
       handles.input.focus();
       return;
     }
-    if (event.key === "ArrowDown" || (event.key === "n" && event.ctrlKey)) {
+    if (event.key === "ArrowDown") {
       selected = rows.length ? (selected + 1) % rows.length : 0;
       paintSelection(true);
       return;
     }
-    if (event.key === "ArrowUp" || (event.key === "p" && event.ctrlKey)) {
+    if (event.key === "ArrowUp") {
       selected = rows.length ? (selected - 1 + rows.length) % rows.length : 0;
       paintSelection(true);
       return;
@@ -355,7 +378,6 @@ export function mountPalette(handles: PaletteHandles) {
     close();
   };
 
-  handles.input.addEventListener("input", () => setQuery(handles.input.value));
 
   return {
     open,

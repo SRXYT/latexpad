@@ -19,7 +19,7 @@ use latexpad_core::replace::{self, ReplaceOutcome};
 use latexpad_core::search::{self, SearchHit};
 use latexpad_core::synctex::{ForwardHit, ReverseHit, SyncTeX};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use tauri::Manager;
 
@@ -239,6 +239,12 @@ fn initial_folder() -> Option<String> {
 /// compile and jump without synthesising clicks. Empty in normal use.
 #[tauri::command]
 fn debug_flags() -> String {
+    // The probes drive the real UI — they open dialogs, replace text on disk and
+    // write reports. They are a development tool: a release build ignores the
+    // variable, so it cannot be switched on from the environment.
+    if !cfg!(debug_assertions) {
+        return String::new();
+    }
     std::env::var("LATEXPAD_DEBUG").unwrap_or_default()
 }
 
@@ -349,10 +355,32 @@ fn walk_tree(dir: &Path, depth: usize, out: &mut Vec<TreeEntry>) -> Result<(), S
     Ok(())
 }
 
+/// Reject a path that is not absolute or that walks out of its own folder.
+///
+/// The names behind these paths are typed by the user, and the webview builds
+/// the path by appending them to the project root — so `..` has to be refused
+/// here, where the filesystem is actually touched.
+fn checked_target(path: &str) -> Result<PathBuf, String> {
+    let target = PathBuf::from(path);
+    if !target.is_absolute() {
+        return Err(format!("Not an absolute path: {path}"));
+    }
+    if target
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(format!("Path escapes the project: {path}"));
+    }
+    Ok(target)
+}
+
 /// Create an empty `.tex` file, refusing to overwrite anything.
 #[tauri::command]
 fn create_document(path: String) -> Result<(), String> {
-    let target = PathBuf::from(&path);
+    let target = checked_target(&path)?;
+    if target.extension().and_then(|e| e.to_str()) != Some("tex") {
+        return Err(format!("Not a .tex file: {path}"));
+    }
     if target.exists() {
         return Err(format!("Already exists: {path}"));
     }
@@ -365,7 +393,7 @@ fn create_document(path: String) -> Result<(), String> {
 /// Create an empty folder, refusing to overwrite anything.
 #[tauri::command]
 fn create_folder(path: String) -> Result<(), String> {
-    let target = PathBuf::from(&path);
+    let target = checked_target(&path)?;
     if target.exists() {
         return Err(format!("Already exists: {path}"));
     }
@@ -510,6 +538,11 @@ fn list_history(path: String) -> Result<Vec<HistoryEntry>, String> {
 /// Text of one snapshot, without touching the document on disk.
 #[tauri::command]
 fn read_history(path: String, id: String) -> Result<String, String> {
+    // Ids come from `list_history`, but they arrive as strings from the
+    // webview: an id containing `../` would read any file on disk.
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("Not a snapshot id: {id}"));
+    }
     let target = PathBuf::from(&path);
     let snapshot = history_dir(&target)
         .ok_or("invalid path")?

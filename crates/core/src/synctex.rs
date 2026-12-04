@@ -27,6 +27,11 @@ use std::path::Path;
 /// 1 bp (PDF point) == 65781.76 sp (TeX scaled points).
 pub const SP_PER_POINT: f64 = 65781.76;
 
+/// Largest `Input:` tag accepted. A `.synctex` file lives inside the project,
+/// so it can be corrupt or hand-edited: tag `0` would underflow and a huge tag
+/// would try to allocate that many entries.
+const MAX_INPUTS: usize = 65_535;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BoxRecord {
     /// Source file tag; index into `inputs` (1-based as in the file).
@@ -115,11 +120,17 @@ impl SyncTeX {
                 b'I' if line.starts_with("Input:") => {
                     let rest = &line[6..];
                     if let Some((tag, path)) = rest.split_once(':') {
+                        // Tags are 1-based indices into the input table. A `.synctex`
+                        // file lives inside the project, so it can be corrupt or
+                        // hand-edited: reject 0 (which would underflow) and anything
+                        // absurd (which would try to allocate it).
                         if let Ok(tag) = tag.trim().parse::<usize>() {
-                            if synctex.inputs.len() < tag {
-                                synctex.inputs.resize(tag, String::new());
+                            if (1..=MAX_INPUTS).contains(&tag) {
+                                if synctex.inputs.len() < tag {
+                                    synctex.inputs.resize(tag, String::new());
+                                }
+                                synctex.inputs[tag - 1] = path.to_string();
                             }
-                            synctex.inputs[tag - 1] = path.to_string();
                         }
                     }
                 }
@@ -445,6 +456,16 @@ mod tests {
         assert_eq!(s.boxes.len(), 1);
         assert_eq!(s.boxes[0].line, 9);
         assert_eq!(s.boxes[0].page, 1);
+    }
+
+    /// A corrupt `Input:` tag must not panic or allocate the world: `0` used to
+    /// underflow on `tag - 1`, and a huge tag would resize to it.
+    #[test]
+    fn rejects_impossible_input_tags() {
+        let text = "SyncTeX Version:1\nInput:0:/tmp/zero.tex\nInput:4000000000:/tmp/huge.tex\nInput:2:/tmp/ok.tex\n{1\n[2,3:1,2:3,4,0\n}1\n";
+        let s = SyncTeX::parse(text);
+        assert_eq!(s.inputs, vec![String::new(), "/tmp/ok.tex".to_string()]);
+        assert_eq!(s.boxes.len(), 1);
     }
 
     /// A page marker switches pages for subsequent boxes.

@@ -45,7 +45,12 @@ import {
   type SearchHit,
 } from "./api";
 import { createEditor, type Editor, type EditorTheme } from "./editor";
-import { MATH_SYMBOLS, latexCompletionSource, setBibEntries } from "./completions";
+import {
+  MATH_SYMBOLS,
+  bibEntriesSnapshot,
+  latexCompletionSource,
+  setBibEntries,
+} from "./completions";
 import { THEMES, paintTokens, resolveTokens, themeById, type Theme } from "./themes";
 import { EditorView } from "@codemirror/view";
 import { CompletionContext } from "@codemirror/autocomplete";
@@ -293,10 +298,12 @@ async function loadProject(root: string): Promise<void> {
     state.docs = [];
     state.activePath = null;
     state.expanded.clear();
-    // A different folder has never been compiled: drop the previous result
-    // rather than showing errors from a document the user no longer has open.
+    // A different folder has never been compiled: drop the previous result and
+    // the previous PDF, rather than showing a document the user no longer has
+    // open — clicking its words would also jump into the new project.
     lastCompile = null;
     lastCompileLog = "";
+    pdf.clear();
     renderProblems();
     ui.problemsPanel.hidden = true;
     setCompileIndicator("idle");
@@ -333,7 +340,9 @@ async function loadProject(root: string): Promise<void> {
 
 /** Prefer `main.tex`, then any other file that declares a document class. */
 async function firstRootDocument(files: TreeEntry[]): Promise<TreeEntry | null> {
-  for (const file of files.slice(0, 8)) {
+  // Every file, not a sample: in a project without a `main.tex` the root can be
+  // the twentieth chapter alphabetically, and opening a fragment cannot compile.
+  for (const file of files) {
     try {
       if (isRootDocument(await readDocument(file.path))) return file;
     } catch {
@@ -421,7 +430,7 @@ async function closeDocument(path: string): Promise<void> {
  * Save the active document (with a history snapshot). Resolves false when
  * there was nothing to save.
  */
-async function saveActive(): Promise<boolean> {
+async function saveActive(options: { autoCompile?: boolean } = {}): Promise<boolean> {
   const doc = activeDoc();
   if (!doc) return false;
 
@@ -429,16 +438,23 @@ async function saveActive(): Promise<boolean> {
   try {
     // Snapshot first so "Version history" has the previous state on disk.
     await saveDocumentVersioned(doc.path, text, 40);
-    doc.text = text;
-    doc.dirty = false;
+    // Anything typed while the save was in flight belongs to the file too:
+    // overwriting `doc.text` with the captured text silently dropped it.
+    const current = editor.getText();
+    doc.text = current;
+    doc.dirty = current !== text;
     renderTabsUI();
-    setStatus(`Saved ${doc.name}`);
+    setStatus(doc.dirty ? `Saved ${doc.name} (newer edits are unsaved)` : `Saved ${doc.name}`);
   } catch (error) {
     setStatus(String(error));
     return false;
   }
 
-  if (state.settings.autoCompileOnSave && isRootDocument(text)) void compile();
+  // Auto-compile is the point of saving — except when the save was itself
+  // requested by compile(), which would then run the engine twice.
+  if (options.autoCompile !== false && state.settings.autoCompileOnSave && isRootDocument(text)) {
+    void compile();
+  }
   return true;
 }
 
@@ -603,32 +619,44 @@ function showCompileResult(result: CompileResponse): void {
   if (!summary.errors.length) ui.compileLabel.textContent = "Compile failed";
 }
 
+/** One engine run at a time: the button is only one of five ways in. */
+let compiling = false;
+
 async function compile(): Promise<void> {
+  if (compiling) return;
   const doc = activeDoc();
   if (!doc) {
     setStatus("Open a document first");
     return;
   }
   if (doc.dirty) {
-    const saved = await saveActive();
+    const saved = await saveActive({ autoCompile: false });
     if (!saved) return;
   }
+  compiling = true;
 
   setStatus("Compiling…");
   setCompileIndicator("compiling");
-  // One compile at a time: the button is also the obvious double-click target.
   ui.compileBtn.disabled = true;
   try {
     const result: CompileResponse = await compileDocument(doc.path);
-    if (result.pdf) await pdf.load(result.pdf);
-    showCompileResult(result);
+    // The user may have switched documents while the engine ran: installing
+    // this PDF and these errors under another document showed the wrong
+    // preview and made problem rows jump into the wrong file.
+    if (state.activePath === doc.path) {
+      if (result.pdf) await pdf.load(result.pdf);
+      showCompileResult(result);
+    }
     setStatus(
       result.ok ? `Compiled in ${result.duration_ms} ms` : `Compile failed — ${describeCompile(parseCompileLog(result.log), false)}`,
     );
   } catch (error) {
-    setStatus(String(error));
-    setCompileIndicator("error", "Compile failed");
+    if (state.activePath === doc.path) {
+      setStatus(String(error));
+      setCompileIndicator("error", "Compile failed");
+    }
   } finally {
+    compiling = false;
     ui.compileBtn.disabled = false;
   }
 }
@@ -674,12 +702,16 @@ function scheduleLint(): void {
 async function runLint(): Promise<void> {
   if (!state.activePath) return;
   const seq = ++lintSeq;
+  const path = state.activePath;
   const text = editor.getText();
   setGrammarIndicator("checking");
 
   try {
     const diagnostics = await lintDocument(text);
+    // A newer run, a different document, or an edit during the check all mean
+    // these offsets point at text that is no longer on screen.
     if (seq !== lintSeq) return;
+    if (state.activePath !== path || editor.getText() !== text) return;
     state.diagnostics = diagnostics;
     editor.showDiagnostics(diagnostics);
     renderGrammarPanel();
@@ -1757,8 +1789,13 @@ async function runSearch(): Promise<void> {
       : `${hits.length} ${hits.length === 1 ? "line" : "lines"} in ${files} ${files === 1 ? "file" : "files"}`;
 }
 
-/** Save every dirty buffer, so a disk-wide replace cannot lose an edit. */
-async function flushDirtyDocuments(): Promise<void> {
+/**
+ * Save every dirty buffer, so a disk-wide replace cannot lose an edit.
+ *
+ * Returns false when any buffer could not be written — the caller must then
+ * abort, because replacing on disk would overwrite the unsaved edit.
+ */
+async function flushDirtyDocuments(): Promise<boolean> {
   for (const doc of state.docs) {
     if (!doc.dirty) continue;
     const text = doc.path === state.activePath ? editor.view.state.doc.toString() : doc.text;
@@ -1767,10 +1804,11 @@ async function flushDirtyDocuments(): Promise<void> {
       doc.dirty = false;
     } catch (error) {
       setStatus(String(error));
-      return;
+      return false;
     }
   }
   renderTabsUI();
+  return true;
 }
 
 /** Re-read the open documents after something else changed them on disk. */
@@ -1803,11 +1841,23 @@ async function replaceAllMatches(): Promise<void> {
     setStatus("Type something to find first");
     return;
   }
-  if (!ui.replaceInput.value && !window.confirm(`Delete every “${query.trim()}” in the project?`)) {
+  // Deleting text is worth a confirmation, and `window.confirm` is not
+  // reliable inside a webview — the app's own modal is.
+  if (
+    !ui.replaceInput.value &&
+    !(await confirmAction(
+      "Replace with nothing?",
+      `Every “${query.trim()}” in the project will be deleted.`,
+      "Delete them",
+    ))
+  ) {
     return;
   }
 
-  await flushDirtyDocuments();
+  if (!(await flushDirtyDocuments())) {
+    setStatus("Could not save every open document — nothing was replaced");
+    return;
+  }
   try {
     const outcome = await replaceInProject(root, query, ui.replaceInput.value, false);
     await reloadOpenDocuments();
@@ -2466,13 +2516,20 @@ async function boot(): Promise<void> {
   ui.searchResults.addEventListener("keydown", (event) => {
     const row = (event.target as HTMLElement).closest<HTMLElement>(".search-row");
     if (!row) return;
+    // Walk the flat list rather than the DOM siblings: rows of one file are
+    // wrapped in a group, so Down used to stop at the last hit of a file.
+    const rows = Array.from(ui.searchResults.querySelectorAll<HTMLElement>(".search-row"));
+    const index = rows.indexOf(row);
     if (event.key === "ArrowDown") {
-      event.preventDefault();
-      (row.nextElementSibling as HTMLElement | null)?.focus();
+      const next = rows[index + 1];
+      if (next) {
+        event.preventDefault();
+        next.focus();
+      }
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      const previous = row.previousElementSibling as HTMLElement | null;
-      if (previous?.classList.contains("search-row")) previous.focus();
+      const previous = rows[index - 1];
+      if (previous) previous.focus();
       else ui.searchInput.focus();
     } else if (event.key === "Escape") {
       event.preventDefault();
@@ -3028,6 +3085,146 @@ async function runThemeProbe(outputPath: string): Promise<void> {
  * control shows. This is the only way to be sure the error count matches what
  * Tectonic actually prints — a hand-written sample log proves nothing.
  */
+/**
+ * Stress timings on a deliberately hostile project: hundreds of files, a 3 MB
+ * document, a 5 000-entry bibliography and a book that compiles to ~150 pages.
+ *
+ * Every number is a real operation through the same call the UI makes, so a
+ * regression in any of them shows up here rather than in a user's hands.
+ */
+async function runStressProbe(outputPath: string): Promise<void> {
+  const timings: Record<string, number> = {};
+  const errors: Record<string, string> = {};
+  const report: Record<string, unknown> = { timings, errors };
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  const mark = async <T>(label: string, run: () => Promise<T> | T): Promise<T | null> => {
+    const started = performance.now();
+    try {
+      return await run();
+    } catch (error) {
+      errors[label] = String(error);
+      return null;
+    } finally {
+      timings[label] = Math.round(performance.now() - started);
+    }
+  };
+
+  try {
+    await wait(2000);
+
+    const texFiles = state.tree.filter((row) => !row.is_dir && row.name.endsWith(".tex"));
+    report.counts = {
+      texFiles: texFiles.length,
+      dirs: state.tree.filter((row) => row.is_dir).length,
+      bibs: state.tree.filter((row) => !row.is_dir && row.name.endsWith(".bib")).length,
+    };
+
+    await mark("tree", () => refreshTree());
+    await mark("outline", () => refreshOutline());
+
+    // Open the panel first, as a user does: the results belong to it, and a
+    // hidden panel was leaving this measurement reading an empty list.
+    ui.railButtons.find((button) => button.dataset.panel === "search")?.click();
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    ui.searchInput.value = "corpus";
+    ui.searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await mark("search", async () => {
+      await runSearch();
+      // The sentence ("N lines in M files") is written after the hits arrive.
+      for (let i = 0; i < 60; i += 1) {
+        if (/\bline/.test(ui.searchStatus.textContent ?? "")) break;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    });
+    report.search = {
+      status: ui.searchStatus.textContent,
+      rows: ui.searchResults.querySelectorAll(".search-row").length,
+    };
+
+    await mark("paletteBuild", async () => {
+      const built = await buildPaletteItems();
+      report.paletteItems = built.length;
+      palette.open(built);
+    });
+    await mark("paletteQuery", () => palette.setQuery("chapter"));
+    report.paletteRows = palette.snapshot().rows.length;
+    palette.close();
+
+    // The 3 MB document: opening, then a completion query inside it.
+    const big = texFiles.find((row) => row.name === "big.tex") ?? null;
+    if (big) {
+      await mark("openBig", () => openDocument(big.path));
+      report.bigChars = editor.view.state.doc.length;
+      editor.view.dispatch({ selection: { anchor: editor.view.state.doc.length } });
+      await mark("insertAtEnd", () => {
+        editor.insert("\n\\cite{");
+      });
+      // Citations come from the project's .bib, parsed after the folder loaded;
+      // typing before that finishes measures an empty list.
+      for (let i = 0; i < 40 && bibEntriesSnapshot().length === 0; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      report.bibEntries = bibEntriesSnapshot().length;
+      await mark("citeCompletion", async () => {
+        editor.startCompletions();
+        // The source is async: poll until it has produced a list, so the count
+        // measures the completions rather than the scheduler.
+        for (let i = 0; i < 40; i += 1) {
+          const snapshot = editor.completionSnapshot();
+          if (snapshot.options.length || snapshot.status === "inactive") break;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      });
+      report.citeOptions = editor.completionSnapshot().options.length;
+      editor.undo();
+    }
+
+    // Switching: six documents, five rounds, averaged per activation.
+    const picks = texFiles.slice(0, 6);
+    for (const row of picks) await openDocument(row.path);
+    const switchStart = performance.now();
+    for (let round = 0; round < 5; round += 1) {
+      for (const row of picks) activate(row.path);
+    }
+    timings.switch = Math.round(((performance.now() - switchStart) / (picks.length * 5)) * 10) / 10;
+    report.openDocs = state.docs.length;
+
+    // The book: compile time, then hit-testing on the rendered pages.
+    const mainRow = texFiles.find((row) => row.name === "main.tex") ?? picks[0];
+    if (mainRow) {
+      await openDocument(mainRow.path);
+      const result = await mark("compile", () => compileDocument(mainRow.path));
+      if (result) {
+        report.compile = { ok: result.ok, engine: result.engine, ms: result.duration_ms, logBytes: result.log.length };
+        if (result.pdf) {
+          const pages = await waitForPdfPage(1).then(() => pdf.pageCount).catch(() => 0);
+          report.pdfPages = pages;
+          const rect = pdf.pageClientRect(1);
+          if (rect) {
+            const started = performance.now();
+            for (let i = 0; i < 20; i += 1) {
+              await pdf.wordAt(rect.left + rect.width * (0.25 + (i % 5) * 0.1), rect.top + rect.height * 0.3);
+            }
+            timings.wordAt = Math.round(((performance.now() - started) / 20) * 10) / 10;
+          }
+        }
+      }
+    }
+
+    await mark("save", async () => {
+      const doc = activeDoc();
+      if (doc) await saveDocument(doc.path, editor.view.state.doc.toString());
+    });
+  } catch (error) {
+    report.error = String(error);
+  }
+
+  await saveDocument(outputPath, JSON.stringify(report, null, 2));
+  ui.engineStatus.textContent =
+    `stress ok=${Object.keys(errors).length === 0} tree=${timings.tree}ms search=${timings.search}ms`;
+}
+
 async function runCompileProbe(outputPath: string): Promise<void> {
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   const brokenPath = `${outputPath}.tex`;
@@ -4250,6 +4447,15 @@ async function runDebugHarness(): Promise<void> {
         first: rowsOf().slice(0, 4),
       };
 
+      // Ctrl+P is the toggle: the same key must close it, not move the cursor.
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "p", ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+      await wait(250);
+      report.toggle = { closedByShortcut: !palette.isOpen(), hidden: ui.palette.hidden };
+      void showPalette();
+      await wait(300);
+
       // Menus: the entry that also opens it.
       const viewMenu = buildMenus().find((menu) => menu.label === "View");
       report.menu = {
@@ -4696,6 +4902,45 @@ async function runDebugHarness(): Promise<void> {
   if (perfProbePath !== null) await runPerfProbe(perfProbePath);
   const themeProbePath = flagValue("themeprobe");
   if (themeProbePath !== null) await runThemeProbe(themeProbePath);
+  const stressPath = flagValue("stressprobe");
+  if (stressPath !== null) await runStressProbe(stressPath);
+  // Modal lifecycle: a closing dialog must not blank the one opened after it.
+  const modalProbePath = flagValue("modalprobe");
+  if (modalProbePath !== null) {
+    const report: Record<string, unknown> = { error: null };
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      const host = document.querySelector<HTMLElement>(".modal");
+      // 1. Open a prompt, dismiss it, and immediately open settings — the
+      //    pattern the File and View menus use.
+      const pending = promptText("Probe one", "Value", "x", "x");
+      await wait(60);
+      closeModal();
+      showSettings();
+      await wait(300); // past the 140 ms fade-out window
+      report.settingsVisible = host ? !host.hidden && host.classList.contains("open") : null;
+      report.settingsBody = (host?.querySelector(".modal-title")?.textContent ?? "") !== "";
+      report.title = host?.querySelector(".modal-title")?.textContent ?? null;
+
+      // 2. Dismissing by Escape must settle the promise, not leave it pending.
+      closeModal();
+      await wait(200);
+      report.promptSettled = await Promise.race([
+        pending.then(() => true),
+        wait(200).then(() => false),
+      ]);
+      report.closedAfterEscape = host ? host.hidden : null;
+    } catch (error) {
+      report.error = String(error);
+    }
+    try {
+      await saveDocument(modalProbePath, JSON.stringify(report, null, 2));
+    } catch {
+      // A report that cannot be written is not a UI failure.
+    }
+    reportProbe("modalprobe done");
+  }
+
   const compileProbePath = flagValue("compileprobe");
   if (compileProbePath !== null) await runCompileProbe(compileProbePath);
 }

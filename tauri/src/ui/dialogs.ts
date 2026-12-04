@@ -8,8 +8,13 @@ const modal = () => document.getElementById("modal") as HTMLElement;
 const card = () => document.getElementById("modal-card") as HTMLElement;
 
 let cancelCurrent: (() => void) | null = null;
+/** Settles the open dialog's promise when it is dismissed rather than answered. */
+let dismissCurrent: (() => void) | null = null;
+/** The pending hide, and a counter that invalidates it when a new dialog opens. */
+let hideTimer = 0;
+let generation = 0;
 
-/** Hide the modal and clear its body, so a stale dialog cannot flash back. */
+/** Close the open dialog, settling its promise as a cancellation. */
 export function closeModal(): void {
   if (cancelCurrent) cancelCurrent();
 }
@@ -17,9 +22,15 @@ export function closeModal(): void {
 /** Open a modal; `build` fills the card and receives a `close` callback. */
 export function openModal(
   title: string,
-  build: (body: HTMLElement, close: () => void) => void,
+  build: (body: HTMLElement, close: (dismissed?: boolean) => void) => void,
 ): void {
   closeModal();
+
+  // A hide scheduled by the dialog being replaced must not blank this one:
+  // `close()` waits 140 ms for the fade, and dialogs are often opened back to
+  // back (`closeModal(); showSettings();`).
+  const mine = ++generation;
+  window.clearTimeout(hideTimer);
 
   const host = modal();
   const box = card();
@@ -29,7 +40,10 @@ export function openModal(
   header.className = "modal-head";
   const heading = document.createElement("span");
   heading.className = "modal-title";
+  heading.id = "modal-title";
   heading.textContent = title;
+  // Every dialog is announced by its own title rather than as a bare "dialog".
+  box.setAttribute("aria-labelledby", "modal-title");
   const closeBtn = document.createElement("button");
   closeBtn.type = "button";
   closeBtn.className = "btn tiny ghost";
@@ -43,19 +57,28 @@ export function openModal(
   host.hidden = false;
   requestAnimationFrame(() => host.classList.add("open"));
 
-  const close = () => {
+  /**
+   * Fade out and clean up. `dismissed` is false when a button in the body
+   * already answered the promise — otherwise closing with ×, Escape or the
+   * backdrop would leave the caller awaiting forever.
+   */
+  const close = (dismissed = true): void => {
     host.classList.remove("open");
-    window.setTimeout(() => {
+    if (dismissed) dismissCurrent?.();
+    dismissCurrent = null;
+    cancelCurrent = null;
+    window.clearTimeout(hideTimer);
+    hideTimer = window.setTimeout(() => {
+      if (mine !== generation) return; // a newer dialog owns the card now
       host.hidden = true;
       box.replaceChildren();
     }, 140);
-    cancelCurrent = null;
   };
-  cancelCurrent = close;
+  cancelCurrent = () => close(true);
 
-  closeBtn.addEventListener("click", close);
+  closeBtn.addEventListener("click", () => close(true));
   host.onclick = (event) => {
-    if (event.target === host) close();
+    if (event.target === host) close(true);
   };
 
   build(body, close);
@@ -95,12 +118,13 @@ export function promptText(
       const submit = () => {
         const value = input.value.trim();
         if (!value) return;
-        close();
+        close(false);
         resolve(value);
       };
 
+      dismissCurrent = () => resolve(null);
       cancel.addEventListener("click", () => {
-        close();
+        close(true);
         resolve(null);
       });
       ok.addEventListener("click", submit);
@@ -135,12 +159,13 @@ export function confirmAction(title: string, message: string, okLabel = "Continu
       ok.className = "btn primary";
       ok.textContent = okLabel;
 
+      dismissCurrent = () => resolve(false);
       cancel.addEventListener("click", () => {
-        close();
+        close(true);
         resolve(false);
       });
       ok.addEventListener("click", () => {
-        close();
+        close(false);
         resolve(true);
       });
 

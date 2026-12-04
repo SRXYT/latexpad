@@ -83,8 +83,12 @@ pub fn read_document(path: &Path) -> Result<String, String> {
 }
 
 /// Save atomically: write a temp file next to the target, then rename.
+///
+/// The parent folder is created if it is missing, so saving into a folder that
+/// was just created (or renamed back into place) does not fail with ENOENT.
 pub fn save_document(path: &Path, contents: &str) -> Result<(), String> {
     let dir = path.parent().ok_or("invalid path")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

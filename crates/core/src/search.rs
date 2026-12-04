@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::fold::Folded;
+
 /// Extensions worth reading: the files the editor can open.
 const EXTENSIONS: [&str; 4] = ["tex", "bib", "sty", "cls"];
 
@@ -123,25 +125,22 @@ fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), Strin
 
 /// Every match of `needle` (already lower-case) in `line`, as
 /// `(column, length)` in UTF-16 units, 1-based column.
+///
+/// Offsets come from the original line via [`Folded`], so a line containing a
+/// character whose lowercase is a different length (`İ`, `ẞ`) is still
+/// searched — and still found — instead of silently falling back to a
+/// case-sensitive scan.
 fn matches_in(line: &str, needle: &str) -> Vec<(u32, u32)> {
-    let haystack = line.to_lowercase();
-    // `to_lowercase` can change length for some scripts; fall back to a direct
-    // scan when it does, so offsets stay meaningful.
-    let (haystack, needle_owned) = if haystack.len() == line.len() {
-        (haystack, needle.to_string())
-    } else {
-        (line.to_string(), needle.to_string())
-    };
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let folded = Folded::new(line);
     let mut found = Vec::new();
     let mut from = 0;
-    while let Some(at) = haystack[from..].find(&needle_owned) {
-        let start = from + at;
-        let end = start + needle_owned.len();
-        found.push((
-            utf16_len(&haystack[..start]) + 1,
-            utf16_len(&haystack[start..end]),
-        ));
-        from = end;
+    while let Some((start, end)) = folded.find(needle, from) {
+        found.push((utf16_len(&line[..start]) + 1, utf16_len(&line[start..end])));
+        // `max` guards against a zero-width match looping forever.
+        from = end.max(start + 1);
     }
     found
 }
@@ -197,6 +196,20 @@ mod tests {
         );
         assert_eq!(hits[0].count, 2);
         assert_eq!(hits[0].column, 1);
+    }
+
+    #[test]
+    fn finds_matches_on_lines_whose_lowercase_changes_length() {
+        let dir = scratch("fold");
+        std::fs::write(dir.join("a.tex"), "İstanbul is here\n").unwrap();
+        // The word after the dotless capital is still found, case-insensitively.
+        let hits = search_project(&dir, "HERE", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].column, 13);
+        // `column` counts UTF-16 units, so compare characters, not bytes: `İ`
+        // is one column but two bytes.
+        let tail: String = hits[0].preview.chars().skip(12).take(4).collect();
+        assert_eq!(tail, "here");
     }
 
     #[test]

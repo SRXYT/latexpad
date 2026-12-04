@@ -201,7 +201,15 @@ limit as the tree, files over 2 MB skipped), runs case-insensitively about
 160 ms after typing stops, and lists one row per matching line grouped by file,
 with the match highlighted. A row opens that file and selects the match; the
 count in the file header is the number of matches, not the number of lines.
-Results are capped at 200 lines so a broad query cannot flood the panel.
+Results are capped at 200 lines so a broad query cannot flood the panel, and
+files over 2 MB are skipped — a 3 MB book would otherwise be re-read on every
+keystroke.
+
+Matching is case-insensitive without rewriting the text first: `ToLowercase` is
+not length-preserving (`İ` becomes two characters), so a shared `Folded` type
+keeps a map between the original and the folded copy and every reported offset
+is an offset in the file on disk. Replace uses the same type, which is why
+`İstanbul` can be searched and replaced without panicking.
 
 The second field replaces: **All** rewrites every match in the project, literally
 (no patterns, so `$` and `\` in the replacement stay as typed). Because the edit
@@ -510,7 +518,9 @@ bar, because a click overwrites the status bar.
 | `tabprobe:<file>` | Open the completion list for a command, a math symbol, an environment and a reference; accept with a real Tab keydown; write the report to `<file>` |
 | `perfprobe:<file>` | Time the completion source, the open path and Tab acceptance on a small and a 492 kB document; write the numbers to `<file>` |
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
+| `stressprobe:<file>` | On a hostile project (322 files, a 3 MB document, a 5 000-entry `.bib`, a book that compiles to ~150 pages): time the tree, outline, search, palette build and query, opening the big file, a citation completion inside it, switching documents, the compile and `wordAt` on the rendered pages. Measured on this machine: tree 32 ms, outline 319 ms, search 727 ms (200 lines in 60 files), palette 78 ms for 1 057 entries, 3.1 M-character file open 352 ms, citation completion 96 ms for 5 000 keys, tab switch 52 ms, compile 4.0 s for a 167-page PDF |
 | `paletteprobe:<file>` | Send the real `Ctrl+P`, record the blur and veil, then quiz a command, a symbol, a theme and a file; check `Tab`/`Shift+Tab` walk and wrap, that a `Tab` pressed inside the editor moves the palette instead of indenting, and that a press outside dismisses it |
+| `modalprobe:<file>` | Close a dialog and open another in the same task (the File/View menu pattern), then dismiss by Escape: proves the first dialog's fade cannot blank the second and that a dismissed promise settles |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |
 | `probe` / `dump` | Report window, tab-strip and sidebar geometry |

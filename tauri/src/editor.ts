@@ -5,7 +5,7 @@
  * line and search, so this file is mostly configuration plus the few
  * decorations this app needs (jump highlight, diagnostics, selection paint).
  */
-import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
+import { Compartment, EditorState, StateEffect, StateField, Transaction } from "@codemirror/state";
 import type { ViewUpdate } from "@codemirror/view";
 import katex from "katex";
 import {
@@ -493,6 +493,10 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       view.dispatch({
         changes: { from: 0, to: view.state.doc.length, insert: text },
         effects: setLineHighlight.of(null),
+        // Swapping documents is not an edit: with the change in history, one
+        // Ctrl+Z after a tab switch restored the *previous* file's text into
+        // this buffer. Each document keeps its own undo stack.
+        annotations: Transaction.addToHistory.of(false),
       });
     },
     getText: () => view.state.doc.toString(),

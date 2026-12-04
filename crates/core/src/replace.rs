@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::fold::Folded;
+
 use serde::Serialize;
 
 /// Extensions the panel can search, so replace touches the same files.
@@ -72,37 +74,44 @@ pub fn replace_in_project(
 }
 
 /// Replace in one string; returns the new text and how many matches it had.
+///
+/// Offsets always come from the original string (see [`Folded`]), so text whose
+/// lowercase is a different length — `İ`, `ẞ` — is handled without slicing mid
+/// character. A match that would start inside such an expansion (the `i` of
+/// `İ`) is not replaced, because it is not a character the user typed.
 pub fn replace_in_text(
     text: &str,
     query: &str,
     replacement: &str,
     match_case: bool,
 ) -> (String, usize) {
+    if query.is_empty() {
+        return (text.to_string(), 0);
+    }
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
+    let mut cursor = 0;
     let mut count = 0;
 
-    loop {
-        // Lowercasing the haystack keeps `find` offsets valid because a match
-        // is only accepted when the slice lengths agree — the same guard the
-        // search uses for scripts where lowercasing changes byte length.
-        let found = if match_case {
-            rest.find(query).map(|at| (at, query.len()))
-        } else {
-            let haystack = rest.to_lowercase();
-            haystack
-                .find(&query.to_lowercase())
-                .map(|at| (at, query.len()))
-        };
-        let Some((at, len)) = found else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..at]);
-        out.push_str(replacement);
-        rest = &rest[at + len..];
-        count += 1;
+    if match_case {
+        while let Some(offset) = text[cursor..].find(query) {
+            let start = cursor + offset;
+            out.push_str(&text[cursor..start]);
+            out.push_str(replacement);
+            cursor = start + query.len();
+            count += 1;
+        }
+    } else {
+        let folded = Folded::new(text);
+        let needle = query.to_lowercase();
+        while let Some((start, end)) = folded.find(&needle, cursor) {
+            out.push_str(&text[cursor..start]);
+            out.push_str(replacement);
+            cursor = end;
+            count += 1;
+        }
     }
+
+    out.push_str(&text[cursor..]);
     (out, count)
 }
 
@@ -177,6 +186,20 @@ mod tests {
         assert_eq!((loose.as_str(), n), ("corpus corpus", 2));
         let (strict, n) = replace_in_text("Dataset dataset", "dataset", "corpus", true);
         assert_eq!((strict.as_str(), n), ("Dataset corpus", 1));
+    }
+
+    #[test]
+    fn never_slices_through_a_multibyte_lowercase() {
+        // `İ` lowercases to two chars: slicing the original at the folded
+        // offset used to panic with "byte index 1 is not a char boundary".
+        let (text, count) = replace_in_text("İstanbul", "i", "X", false);
+        assert_eq!(count, 0);
+        assert_eq!(text, "İstanbul");
+
+        // A real match on the same line still happens, at correct offsets.
+        let (text, count) = replace_in_text("İstanbul and Istanbul", "istanbul", "city", false);
+        assert_eq!(count, 1);
+        assert_eq!(text, "İstanbul and city");
     }
 
     #[test]

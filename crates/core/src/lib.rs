@@ -5,6 +5,7 @@
 pub mod assets;
 pub mod bib;
 pub mod compiler;
+pub mod fold;
 pub mod latex_lint;
 pub mod outline;
 pub mod project;
