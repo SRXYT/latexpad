@@ -175,7 +175,7 @@ account or an AI service (and no Download — files are already local).
 | **File** | New file · New folder · Open folder · Open recent · Make a copy · Compile · Save PDF as · Print · Version history · Word count · Settings |
 | **Edit** | Undo · Redo · Cut · Copy · Paste · Find · Go to line · Select all · Toggle comment |
 | **Insert** | Math · Symbol picker · Figure · Table wizard · Citation · Abstract · Keywords · Title |
-| **View** | Command palette… · Find in PDF · Split editor · Theme… · Split view · Editor only · PDF only · Show editor tabs · Equation preview on hover · Tab autocomplete · Autosave · Show file sidebar |
+| **View** | Command palette… · Find in PDF · Split editor · Theme… · Split view · Editor only · PDF only · Sidebar on the left/right · PDF on the left/right · Show editor tabs · Equation preview on hover · Tab autocomplete · Autosave · Show file sidebar |
 | **Format** | Bold · Italics · Bullet list · Numbered list · Increase/Decrease indentation · Normal · Section · Subsection · Subsubsection · Paragraph · Subparagraph |
 
 File operations are real: New file/folder create on disk, Make a copy writes
@@ -187,9 +187,17 @@ The sidebar is a fixed icon rail with three sections beside it. The rail never
 moves or collapses — Files, Outline and Search sit in the same place whatever the
 panel is showing — and the panel next to it changes: the folder tree (folders
 first, hidden directories and `node_modules`/`target` skipped), the project
-outline, or a project search. Collapsing the sidebar (`Ctrl+B`) hides the panel
-and leaves the rail, so the way back is always visible; picking a section reopens
-it.
+outline, or a project search. Collapsing the sidebar (`Ctrl+B`, or View ▸ Show
+file sidebar) hides the panel and leaves the rail, so the way back is always
+visible. There is no separate hamburger button: clicking the icon of the section
+that is already showing closes the panel, and clicking it again (or any other
+icon) opens it — the same disclosure rule as a tree folder, with the control
+where the pointer already is.
+
+The rail and its panel can sit on either side (View ▸ Sidebar on the left/right,
+remembered across sessions). Reversing the row moves both together and leaves
+the rail on the outside; the border moves to the new inner edge, and a collapsed
+panel drops it. The preview side is independent, so all four corners work.
 
 The outline lists every `\part`/`\chapter`/`\section`/`\subsection`/… in the
 project in reading order, indented by level and grouped by file, and a click
@@ -266,7 +274,7 @@ rather than pretending to own the print dialog.
 ### Which side the preview sits on
 
 View ▸ PDF on the left / PDF on the right moves the preview to either side of
-the editors, remembered across sessions. It is CSS `order` on the panes rather
+the editors, remembered across sessions, independently of the sidebar's side. It is CSS `order` on the panes rather
 than a reversed flex row: reversing the row would also swap the two editor
 panes when the split is open, and turn their borders inside out. The divider is
 draggable from whichever edge it lands on — it measures the preview's width from
@@ -622,7 +630,7 @@ bar, because a click overwrites the status bar.
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
 | `stressprobe:<file>` | On a hostile project (322 files, a 3 MB document, a 5 000-entry `.bib`, a book that compiles to ~150 pages): time the tree, outline, search, palette build and query, opening the big file, a citation completion inside it, switching documents, the compile and `wordAt` on the rendered pages. Measured on this machine: tree 32 ms, outline 319 ms, search 727 ms (200 lines in 60 files), palette 78 ms for 1 057 entries, 3.1 M-character file open 352 ms, citation completion 96 ms for 5 000 keys, tab switch 52 ms, compile 4.0 s for a 167-page PDF |
 | `paletteprobe:<file>` | Send the real `Ctrl+P`, record the blur and veil, then quiz a command, a symbol, a theme and a file; check `Tab`/`Shift+Tab` walk and wrap, that a `Tab` pressed inside the editor moves the palette instead of indenting, and that a press outside dismisses it |
-| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview side (both orders, plus a divider drag from the flipped side), dragging a tab to the end of the strip, a backwards selection, and that chrome is not selectable while the editor and log are |
+| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, a backwards selection, and that chrome is not selectable while the editor and log are |
 | `modalprobe:<file>` | Close a dialog and open another in the same task (the File/View menu pattern), then dismiss by Escape: proves the first dialog's fade cannot blank the second and that a dismissed promise settles |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |

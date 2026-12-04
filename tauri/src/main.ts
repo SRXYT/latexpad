@@ -82,7 +82,6 @@ const el = <T extends HTMLElement>(id: string): T => {
 };
 
 const ui = {
-  sidebarToggle: el<HTMLButtonElement>("sidebar-toggle"),
   menubar: el<HTMLElement>("menubar"),
   compileBtn: el<HTMLButtonElement>("compile-btn"),
   rail: el<HTMLElement>("rail"),
@@ -109,6 +108,7 @@ const ui = {
   sidebarRefresh: el<HTMLButtonElement>("sidebar-refresh"),
   tree: el<HTMLDivElement>("tree"),
   treeEmpty: el<HTMLParagraphElement>("tree-empty"),
+  body: document.querySelector<HTMLElement>(".body") as HTMLElement,
   workspace: el<HTMLElement>("workspace"),
   tabs: el<HTMLDivElement>("tabs"),
   emptyState: el<HTMLDivElement>("empty-state"),
@@ -500,9 +500,14 @@ function updateTabsFade(): void {
 /** Push `state.settings` into the DOM (tabs, panes, grammar panel). */
 function applySettings(): void {
   ui.workspace.dataset.layout = state.settings.layout;
+  ui.sidebar.classList.toggle("collapsed", !state.settings.sidebarOpen);
+  syncRailState();
   // CSS `order` (not row-reverse) moves the preview: reversing the row would
   // also swap the two editor panes when the split is open.
   ui.workspace.dataset.pdfSide = state.settings.pdfSide;
+  // The rail and panel are the first two children of `.body`; reversing that
+  // row moves both to the right in one step, keeping the rail on the outside.
+  ui.body.dataset.sidebarSide = state.settings.sidebarSide;
   ui.sidebar.classList.toggle("collapsed", !state.settings.sidebarOpen);
   ui.editorHost.style.setProperty("--editor-font-size", `${state.settings.fontSize}px`);
   renderTabsUI();
@@ -1646,6 +1651,22 @@ function buildMenus(): Menu[] {
         },
         { separator: true },
         {
+          label: "Sidebar on the left",
+          checked: () => state.settings.sidebarSide === "left",
+          run: () => {
+            state.settings.sidebarSide = "left";
+            applySettings();
+          },
+        },
+        {
+          label: "Sidebar on the right",
+          checked: () => state.settings.sidebarSide === "right",
+          run: () => {
+            state.settings.sidebarSide = "right";
+            applySettings();
+          },
+        },
+        {
           label: "PDF on the right",
           checked: () => state.settings.pdfSide === "right",
           run: () => {
@@ -1920,6 +1941,15 @@ function toggleSidebar(): void {
   applySettings();
 }
 
+/** Paint the rail's active tick: only while a panel is actually showing. */
+function syncRailState(): void {
+  for (const button of ui.railButtons) {
+    const active = state.settings.sidebarOpen && button.dataset.panel === state.sidebarPanel;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+}
+
 /**
  * Choose what the sidebar shows. The rail stays put either way — that is the
  * point of it — and clicking a section also brings the panel back after it was
@@ -1930,11 +1960,7 @@ function showSidebarPanel(panel: "files" | "search" | "outline"): void {
   ui.filesPanel.hidden = panel !== "files";
   ui.searchPanel.hidden = panel !== "search";
   ui.outlinePanel.hidden = panel !== "outline";
-  for (const button of ui.railButtons) {
-    const active = button.dataset.panel === panel;
-    button.classList.toggle("is-active", active);
-    button.setAttribute("aria-pressed", String(active));
-  }
+  syncRailState();
   ui.sidebarTitle.textContent =
     panel === "search"
       ? "Search"
@@ -3029,12 +3055,17 @@ async function boot(): Promise<void> {
     hint: ui.paletteHint,
   });
 
-  ui.sidebarToggle.addEventListener("click", toggleSidebar);
-
   for (const button of ui.railButtons) {
     button.addEventListener("click", () => {
       const panel = button.dataset.panel;
-      showSidebarPanel(panel === "search" ? "search" : panel === "outline" ? "outline" : "files");
+      const target = panel === "search" ? "search" : panel === "outline" ? "outline" : "files";
+      // The icon that is already showing its panel closes it, the way a
+      // disclosure control works; any other icon switches to its panel.
+      if (target === state.sidebarPanel && state.settings.sidebarOpen) {
+        toggleSidebar();
+        return;
+      }
+      showSidebarPanel(target);
     });
   }
   ui.searchInput.addEventListener("input", scheduleSearch);
@@ -4131,6 +4162,75 @@ async function runUiProbe(outputPath: string): Promise<void> {
         replaced: after.length === before.length - (to - from) + 1,
         insertedAtStart: after.slice(0, 8).startsWith("X"),
       };
+    });
+
+    // ---- 11a. the rail is the sidebar toggle
+    await guard("railToggle", async () => {
+      const files = ui.railButtons.find((button) => button.dataset.panel === "files");
+      const outline = ui.railButtons.find((button) => button.dataset.panel === "outline");
+      showSidebarPanel("files");
+      await wait(80);
+      const open = !ui.sidebar.classList.contains("collapsed");
+
+      files?.click();
+      await wait(100);
+      const closedBySecondClick = ui.sidebar.classList.contains("collapsed");
+      const nothingActive = ui.railButtons.every(
+        (button) => button.getAttribute("aria-pressed") === "false",
+      );
+
+      files?.click();
+      await wait(100);
+      const reopened = !ui.sidebar.classList.contains("collapsed");
+
+      outline?.click();
+      await wait(100);
+      const switched = !ui.outlinePanel.hidden && ui.filesPanel.hidden;
+
+      outline?.click();
+      await wait(100);
+      const closedOnActive = ui.sidebar.classList.contains("collapsed");
+
+      showSidebarPanel("files");
+      await wait(60);
+      report.railToggle = {
+        hamburgerGone: document.getElementById("sidebar-toggle") === null,
+        open,
+        closedBySecondClick,
+        nothingActive,
+        reopened,
+        switched,
+        closedOnActive,
+        backToFiles: ui.filesPanel.hidden === false && !ui.sidebar.classList.contains("collapsed"),
+      };
+    });
+
+    // ---- 11a2. the sidebar can sit on either side
+    await guard("sidebarSide", async () => {
+      const railBox = () => ui.rail.getBoundingClientRect();
+      const sideBox = () => ui.sidebar.getBoundingClientRect();
+      const workBox = () => ui.workspace.getBoundingClientRect();
+
+      state.settings.sidebarSide = "right";
+      applySettings();
+      await wait(250);
+      state.settings.sidebarOpen = true;
+      applySettings();
+      await wait(150);
+      const right =
+        railBox().left > workBox().right - 1 &&
+        sideBox().left > workBox().right - 1 &&
+        railBox().left > sideBox().left;
+      const rightBorder = getComputedStyle(ui.rail).borderLeftWidth;
+
+      state.settings.sidebarSide = "left";
+      applySettings();
+      await wait(250);
+      const left =
+        railBox().right <= sideBox().left + 1 && sideBox().right <= workBox().left + 1;
+      const leftBorder = getComputedStyle(ui.rail).borderRightWidth;
+
+      report.sidebarSide = { right, left, rightBorder, leftBorder };
     });
 
     // ---- 11b2. the recent dialog's Remove chip uses the app's own button

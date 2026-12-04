@@ -929,26 +929,7 @@ body.maximized #app {
   min-height: 0;
 }
 
-/* hamburger icon */
-.icon-bars {
-  display: block;
-  width: 14px;
-  height: 2px;
-  background: currentColor;
-  position: relative;
-}
-.icon-bars::before,
-.icon-bars::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  width: 14px;
-  height: 2px;
-  background: currentColor;
-}
-.icon-bars::before { top: -5px; }
-.icon-bars::after { top: 5px; }
-
+/* Square icon button (the compile and zoom glyphs). */
 .btn.icon {
   display: inline-flex;
   align-items: center;
@@ -2711,6 +2692,26 @@ div.cm-panel.cm-search::after {
 .palette-card * {
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* ---------- sidebar side ---------- */
+
+/* One reversal moves the rail and its panel to the right together, and leaves
+   the rail on the outside — the same relationship as on the left. The borders
+   follow the new inner edge, and a collapsed panel drops it. */
+.body[data-sidebar-side="right"] {
+  flex-direction: row-reverse;
+}
+.body[data-sidebar-side="right"] .rail {
+  border-right: 0;
+  border-left: 1px solid var(--border);
+}
+.body[data-sidebar-side="right"] .sidebar {
+  border-right: 0;
+  border-left: 1px solid var(--border);
+}
+.body[data-sidebar-side="right"] .sidebar.collapsed {
+  border-left-width: 0;
 }
 
 /* ---------- preview side ---------- */
