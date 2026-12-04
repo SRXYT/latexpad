@@ -4001,6 +4001,23 @@ async function runUiProbe(outputPath: string): Promise<void> {
   };
   const trail: { step: string; anchor: number; head: number }[] = [];
   report.selectionTrail = trail;
+
+  /**
+   * What every open document held before the probe touched it.
+   *
+   * The steps prove save, autosave, replace and editing by writing real files,
+   * so the probe must put them back: a harness that eats a document is worse
+   * than the bug it was testing. Read from disk, which is the truth the steps
+   * are asserting against.
+   */
+  const originals: { path: string; text: string }[] = [];
+  for (const doc of state.docs) {
+    try {
+      originals.push({ path: doc.path, text: await readDocument(doc.path) });
+    } catch {
+      originals.push({ path: doc.path, text: doc.text });
+    }
+  }
   const guard = async (name: string, run: () => Promise<void> | void): Promise<void> => {
     try {
       await run();
@@ -4385,6 +4402,9 @@ async function runUiProbe(outputPath: string): Promise<void> {
         replaced: after.length === before.length - (to - from) + 1,
         insertedAtStart: after.slice(0, 8).startsWith("X"),
       };
+      // This step replaces the whole document with "X"; undo it here rather
+      // than leaning on the end-of-probe restore.
+      editor.setText(before);
     });
 
     // ---- 11a. the rail is the sidebar toggle
@@ -4692,6 +4712,38 @@ async function runUiProbe(outputPath: string): Promise<void> {
       };
     });
 
+    // ---- 11e2. the System theme swatch is two crisp panes, not a gradient
+    await guard("themeSwatch", async () => {
+      showThemes();
+      await wait(120);
+      const card = [...document.querySelectorAll<HTMLElement>(".theme-card")].find(
+        (item) => item.dataset.themeId === "system",
+      );
+      const preview = card?.querySelector<HTMLElement>(".theme-preview.system");
+      if (!preview) throw new Error("no System swatch");
+
+      const before = getComputedStyle(preview, "::before");
+      const after = getComputedStyle(preview, "::after");
+      const style = getComputedStyle(preview);
+      const box = preview.getBoundingClientRect();
+      // The light pane ends where the dark one begins, with a gap between.
+      const lightWidth = Number.parseFloat(after.width);
+      const darkWidth = Number.parseFloat(before.width);
+
+      report.themeSwatch = {
+        backgroundImage: style.backgroundImage,
+        light: after.backgroundColor,
+        dark: before.backgroundColor,
+        lightPaneWidth: Math.round(lightWidth),
+        darkPaneWidth: Math.round(darkWidth),
+        gap: Math.round(box.width - lightWidth - darkWidth),
+        halvesMatch: Math.abs(lightWidth - darkWidth) <= 1,
+        noBlend: style.backgroundImage === "none",
+      };
+      closeModal();
+      await wait(160);
+    });
+
     // ---- 11f. window geometry is remembered
     await guard("windowState", async () => {
       await invoke("window_state_persist");
@@ -4741,6 +4793,27 @@ async function runUiProbe(outputPath: string): Promise<void> {
   } catch (error) {
     report.error = String(error);
   }
+
+  // Put every document back the way it was found, on disk and in the editors.
+  const restored: string[] = [];
+  const failed: string[] = [];
+  for (const item of originals) {
+    try {
+      const now = await readDocument(item.path);
+      if (now === item.text) continue;
+      await saveDocument(item.path, item.text);
+      const doc = state.docs.find((candidate) => candidate.path === item.path);
+      if (doc) {
+        doc.text = item.text;
+        doc.dirty = false;
+        if (doc.path === activeDoc()?.path) editor.setText(item.text);
+      }
+      restored.push(item.path.split("/").pop() ?? item.path);
+    } catch (error) {
+      failed.push(`${item.path}: ${String(error)}`);
+    }
+  }
+  report.cleanup = { restored, failed };
 
   try {
     await saveDocument(outputPath, JSON.stringify(report, null, 2));

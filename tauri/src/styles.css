@@ -1971,9 +1971,27 @@ body.maximized #app {
   opacity: 0.35;
 }
 
-/* "System" has no palette of its own: show the pair it switches between. */
+/* "System" has no palette of its own: show the two it switches between as two
+   crisp panes. A blended gradient across 46px reads as a smear, and the mini
+   sidebar underneath made it worse — so both are replaced by hard-edged halves
+   with a gap the width of the card, like two windows side by side. */
 .theme-preview.system {
-  background: linear-gradient(100deg, #f7f7f8 0 48%, #232327 52% 100%);
+  background: var(--panel-2);
+}
+.theme-preview.system::before {
+  inset: 0 0 0 50%;
+  width: auto;
+  margin-left: 3px;
+  background: #232327;
+  border-radius: 5px;
+}
+.theme-preview.system::after {
+  content: "";
+  position: absolute;
+  inset: 0 50% 0 0;
+  margin-right: 3px;
+  background: #f8f8f9;
+  border-radius: 5px;
 }
 
 .theme-name {

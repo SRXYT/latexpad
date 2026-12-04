@@ -367,6 +367,11 @@ Alongside those: one accent focus ring (2 px, offset) instead of the browser
 halo, and chrome-wide `user-select: none` with an explicit allow-list (editor,
 PDF text layer, log, dialog bodies).
 
+The theme picker's "System" card is the exception to "preview the palette": it
+has no palette of its own, so it shows the two it switches between as two crisp
+miniature windows rather than a blended gradient, which at 46 px tall reads as a
+smear.
+
 The window is created hidden and revealed from Rust on page load — after the
 theme and layout are applied, so there is no white flash — with its remembered
 size, position and maximised state restored while it is still hidden. Geometry
@@ -617,9 +622,10 @@ click in the PDF) and prints the result into the status bar.
 Every probe drives the running app, so it writes into the project it is given:
 `uiprobe` edits and compiles, the drop step copies files in, and autosave is
 proven by actually saving. Point them at a scratch copy — the fixtures under
-`~/.hermes/cache/scratch` — never at a document you care about. `uiprobe` puts
-back the text it edits (`autosave.restored` in its report), but the history
-snapshots it creates stay in `.latexpad/`.
+`~/.hermes/cache/scratch` — never at a document you care about. `uiprobe` snapshots every open
+document from disk before it starts and puts them all back at the end, reporting
+what it had to fix in `cleanup`; the history snapshots it creates stay in
+`.latexpad/`, and files it imports (the drop step) are left in place.
 
 `LATEXPAD_DEBUG=flag,flag,…` makes the app exercise itself on startup. Every
 flag is handled by `runDebugHarness()` in `src/main.ts`; unset in normal use.
@@ -674,7 +680,7 @@ bar, because a click overwrites the status bar.
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
 | `stressprobe:<file>` | On a hostile project (322 files, a 3 MB document, a 5 000-entry `.bib`, a book that compiles to ~150 pages): time the tree, outline, search, palette build and query, opening the big file, a citation completion inside it, switching documents, the compile and `wordAt` on the rendered pages. Measured on this machine: tree 32 ms, outline 319 ms, search 727 ms (200 lines in 60 files), palette 78 ms for 1 057 entries, 3.1 M-character file open 352 ms, citation completion 96 ms for 5 000 keys, tab switch 52 ms, compile 4.0 s for a 167-page PDF |
 | `paletteprobe:<file>` | Send the real `Ctrl+P`, record the blur and veil, then quiz a command, a symbol, a theme and a file; check `Tab`/`Shift+Tab` walk and wrap, that a `Tab` pressed inside the editor moves the palette instead of indenting, and that a press outside dismisses it |
-| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, the four context menus (tab, tree, keyboard navigation, cancelled native menu), menu-bar tracking (one dropdown while walking the bar, `→` to the next, none after Escape), instant surfaces and overscroll/scrollbar measurements, window geometry persistence, a backwards selection, and that chrome is not selectable while the editor and log are |
+| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, the four context menus (tab, tree, keyboard navigation, cancelled native menu), menu-bar tracking (one dropdown while walking the bar, `→` to the next, none after Escape), the System theme swatch (two 96 px panes, 6 px gap, no gradient), instant surfaces and overscroll/scrollbar measurements, window geometry persistence, a backwards selection, and that chrome is not selectable while the editor and log are |
 | `modalprobe:<file>` | Close a dialog and open another in the same task (the File/View menu pattern), then dismiss by Escape: proves the first dialog's fade cannot blank the second and that a dismissed promise settles |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |
