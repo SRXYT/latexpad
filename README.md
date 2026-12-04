@@ -224,7 +224,8 @@ of it. ↑/↓ or `Tab`/`Shift+Tab` move (wrapping at both ends), Enter runs, Es
 empty, because that is where people start. While it is open the palette owns its
 keys at document level — hovering a row cannot hand them back to the editor,
 where a stray `Tab` would indent a line — and a press outside the card dismisses
-it.
+it. Hovering never moves the selection: the pointer gets a quiet tint, the
+keyboard cursor stays where the arrows left it, and only a click runs that row.
 
 **Figures** go through Insert ▸ Figure… or a paste: the image is copied into
 `figures/` with a sanitised, collision-free name and the skeleton is inserted

@@ -194,11 +194,10 @@ export function mountPalette(handles: PaletteHandles) {
           button.append(hint);
         }
 
+        // No hover selection: the pointer must not move the keyboard cursor out
+        // from under someone who is arrowing through the list. Hovering shows a
+        // quiet tint from CSS only; a click still runs that row.
         const index = count;
-        button.addEventListener("mouseenter", () => {
-          selected = index;
-          paintSelection(false);
-        });
         button.addEventListener("click", () => run(index));
         handles.list.append(button);
         rows.push({ item: match.item, hits: match.hits });

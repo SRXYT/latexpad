@@ -1475,6 +1475,11 @@ body.maximized #app {
   background: var(--panel-2);
   border-left-color: var(--accent);
 }
+/* Hover is quieter than selection: the pointer never moves the keyboard cursor,
+   so it must not look like it did. */
+.palette-row:hover:not(.is-selected) {
+  background: color-mix(in srgb, var(--panel-2) 55%, transparent);
+}
 .palette-row.is-selected .palette-title {
   color: var(--text);
 }

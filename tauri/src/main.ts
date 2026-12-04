@@ -4321,23 +4321,30 @@ async function runDebugHarness(): Promise<void> {
         wrappedDown,
       };
 
-      // The reported bug: hover a row, let focus drift onto it, press Tab.
+      // Hover must not move the keyboard cursor, and a focused row must not
+      // swallow Tab either — both were reported as bugs, from both directions.
       const rowEls = [...ui.paletteList.querySelectorAll<HTMLElement>(".palette-row")];
-      const hoveredIndex = Math.min(3, rowEls.length - 1);
+      const hoveredIndex = Math.min(4, rowEls.length - 1);
+      const beforeHover = palette.snapshot().selected;
       rowEls[hoveredIndex]?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
-      await wait(60);
+      rowEls[hoveredIndex]?.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      await wait(90);
       const afterHover = palette.snapshot().selected;
       rowEls[hoveredIndex]?.focus();
       const focusOnRow = document.activeElement === rowEls[hoveredIndex];
       rowEls[hoveredIndex]?.dispatchEvent(
         new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }),
       );
-      await wait(80);
-      report.focusDrift = {
+      await wait(90);
+      const rowCount = palette.snapshot().rows.length;
+      report.hover = {
         hoveredIndex,
+        beforeHover,
         afterHover,
+        selectionHeld: beforeHover === afterHover,
         focusOnRow,
         selectedAfterTab: palette.snapshot().selected,
+        tabMovedOne: palette.snapshot().selected === (afterHover + 1) % rowCount,
         focusBackInInput: document.activeElement === ui.paletteInput,
       };
 
