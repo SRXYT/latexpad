@@ -263,6 +263,26 @@ file to the desktop's own viewer with `xdg-open`, which is the only printing
 path that behaves the same on every desktop; the app says so in the status bar
 rather than pretending to own the print dialog.
 
+### Which side the preview sits on
+
+View ▸ PDF on the left / PDF on the right moves the preview to either side of
+the editors, remembered across sessions. It is CSS `order` on the panes rather
+than a reversed flex row: reversing the row would also swap the two editor
+panes when the split is open, and turn their borders inside out. The divider is
+draggable from whichever edge it lands on — it measures the preview's width from
+the outside of the window, so dragging away from the preview always widens it.
+
+### Reordering tabs
+
+Drag a tab along the strip to move it: an accent edge marks where the drop will
+land, the order lives in the open-document list (so it survives every repaint —
+a save, a dirty dot, a new tab), and the click that ends a drag is swallowed so
+reordering never also changes the active document. A plain click still selects.
+The pointer gesture is used instead of HTML5 drag-and-drop because `draggable`
+steals the tab's own click and gives no drop feedback in the webview; a press on
+a tab also suppresses the webview's text selection, which used to paint a blue
+highlight across the strip mid-drag.
+
 ### Two editors
 
 View ▸ Split editor (`Ctrl+Shift+E`) opens a second pane holding **a different
@@ -308,6 +328,13 @@ The raw log is no longer inert text: `error: main.tex:12: …` and the classic
 `! …` / `l.12 …` pair are clickable and open that file at that line. A bare
 `l.12` points into the document that was compiled, which is the only file it
 can mean. Error banners are coloured; everything else stays selectable.
+
+### Chrome is not selectable
+
+Menus, the rail, the file tree, tabs, the status bar and the palette are
+controls, not prose: `user-select: none` keeps a press-and-drag from painting a
+text selection over them. The editor, the PDF text layer, the compile log and
+dialog bodies stay selectable, because that is where text worth copying lives.
 
 ### Word counts
 
@@ -595,7 +622,7 @@ bar, because a click overwrites the status bar.
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
 | `stressprobe:<file>` | On a hostile project (322 files, a 3 MB document, a 5 000-entry `.bib`, a book that compiles to ~150 pages): time the tree, outline, search, palette build and query, opening the big file, a citation completion inside it, switching documents, the compile and `wordAt` on the rendered pages. Measured on this machine: tree 32 ms, outline 319 ms, search 727 ms (200 lines in 60 files), palette 78 ms for 1 057 entries, 3.1 M-character file open 352 ms, citation completion 96 ms for 5 000 keys, tab switch 52 ms, compile 4.0 s for a 167-page PDF |
 | `paletteprobe:<file>` | Send the real `Ctrl+P`, record the blur and veil, then quiz a command, a symbol, a theme and a file; check `Tab`/`Shift+Tab` walk and wrap, that a `Tab` pressed inside the editor moves the palette instead of indenting, and that a press outside dismisses it |
-| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor and autosave |
+| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview side (both orders, plus a divider drag from the flipped side), dragging a tab to the end of the strip, a backwards selection, and that chrome is not selectable while the editor and log are |
 | `modalprobe:<file>` | Close a dialog and open another in the same task (the File/View menu pattern), then dismiss by Escape: proves the first dialog's fade cannot blank the second and that a dismissed promise settles |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |

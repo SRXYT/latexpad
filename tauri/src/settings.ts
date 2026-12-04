@@ -14,6 +14,8 @@ export interface Settings {
   autoComplete: boolean;
   fontSize: number;
   sidebarOpen: boolean;
+  /** Which side of the workspace the preview sits on. */
+  pdfSide: "right" | "left";
   /** PDF zoom: a percentage, or one of the fit modes. */
   pdfZoom: number | "fit-width" | "fit-height";
   /** Invert the rendered PDF pages (dark-mode reading). */
@@ -23,13 +25,17 @@ export interface Settings {
 }
 
 // Versioned key: a stale shape from an older build must not silently turn
-// features off (it did: the sidebar came back collapsed). v4 added autosave;
-// v3 added the PDF zoom and colour settings; v2 had a bad `pdfZoom: 129`
-// written by a blur handler.
-const KEY = "latexpad.settings.v4";
+// features off (it did: the sidebar came back collapsed). v5 added the preview
+// side; v4 added autosave; v3 added the PDF zoom and colour settings; v2 had a
+// bad `pdfZoom: 129` written by a blur handler.
+const KEY = "latexpad.settings.v5";
 
-/** Keys read from earlier versions so a v3 record is not thrown away. */
-const LEGACY_KEYS = ["latexpad.settings.v3", "latexpad.settings.v2"];
+/** Keys read from earlier versions so an older record is not thrown away. */
+const LEGACY_KEYS = [
+  "latexpad.settings.v4",
+  "latexpad.settings.v3",
+  "latexpad.settings.v2",
+];
 
 const DEFAULTS: Settings = {
   layout: "split",
@@ -40,6 +46,7 @@ const DEFAULTS: Settings = {
   autoComplete: true,
   fontSize: 14,
   sidebarOpen: true,
+  pdfSide: "right",
   pdfZoom: "fit-width",
   pdfInvert: false,
   autoSave: false,

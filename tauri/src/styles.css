@@ -1681,9 +1681,30 @@ body.maximized #app {
   border-radius: 8px 8px 0 0;
   font-size: 12.5px;
   color: var(--muted);
-  cursor: pointer;
+  /* `grab` rather than `pointer`: the tab is both a button and a handle, and
+     the cursor is the only hint that it can be dragged. */
+  cursor: grab;
+  /* A tab is a chip, not prose: its label must never become a text selection,
+     which is what a drag used to leave behind. */
+  user-select: none;
+  -webkit-user-select: none;
   white-space: nowrap;
   transition: background 0.12s ease, color 0.12s ease;
+}
+.tabs.is-dragging {
+  /* Text selection during a drag paints blue over half the strip. */
+  user-select: none;
+}
+.tabs.is-dragging .tab {
+  cursor: grabbing;
+}
+/* Insertion edge: the tab that would move aside shows which side the drop
+   lands on, without moving anything until the pointer is released. */
+.tab.drop-before {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.tab.drop-after {
+  box-shadow: inset -2px 0 0 var(--accent);
 }
 .tab:hover {
   background: var(--bg);
@@ -2660,6 +2681,61 @@ div.cm-panel.cm-search::after {
 .pdf-find-box.is-current {
   background: color-mix(in srgb, var(--accent) 70%, transparent);
   outline: 1px solid var(--accent);
+}
+
+/* ---------- chrome is not selectable ---------- */
+
+/* Menus, tabs, the rail, the tree and the status bar are controls, not prose:
+   a press that turns into a drag used to paint a text selection over them.
+   The editor, the PDF text layer, the log and dialog bodies stay selectable —
+   that is where text a user might want to copy lives. */
+.menubar,
+.menubar *,
+.menu-dropdown,
+.menu-dropdown *,
+.titlebar,
+.titlebar *,
+.rail,
+.rail *,
+.sidebar,
+.sidebar *,
+.tabs,
+.tabs *,
+.statusbar,
+.statusbar *,
+.pdf-toolbar,
+.pdf-toolbar *,
+.zoom-menu,
+.zoom-menu *,
+.palette-card,
+.palette-card * {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ---------- preview side ---------- */
+
+/* `order` moves the preview without touching the editor panes: reversing the
+   flex row (`row-reverse`) pulled them together and turned their borders
+   inside out. Defaults keep the DOM order (editor, second editor, divider,
+   preview), so only the flipped side needs rules. */
+.workspace[data-pdf-side="left"] .pdf-pane {
+  order: 0;
+}
+.workspace[data-pdf-side="left"] .divider {
+  order: 1;
+}
+.workspace[data-pdf-side="left"] .editor-pane {
+  order: 2;
+}
+.workspace[data-pdf-side="left"] .pane-secondary {
+  order: 3;
+}
+/* The divider's border is painted by the pane beside it; flipping sides means
+   the rounded edge has to change too. */
+.workspace[data-pdf-side="left"] .divider {
+  border-left: 0;
+  border-right: 0;
 }
 
 /* ---------- second editor ---------- */

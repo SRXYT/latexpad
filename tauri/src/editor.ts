@@ -67,6 +67,20 @@ export interface EditorHooks {
   onAddWord: (word: string) => void;
 }
 
+/**
+ * A selection as an ordered span.
+ *
+ * A range keeps the direction the user dragged in (`anchor` 42, `head` 0 for a
+ * right-to-left sweep). `from`/`to` mirror that order in this version of
+ * CodeMirror, so slicing or dispatching with them as-is produces reversed
+ * ranges — `insert` over a backwards selection threw "Invalid change range".
+ */
+function ordered(range: { anchor: number; head: number }): { from: number; to: number } {
+  return range.anchor <= range.head
+    ? { from: range.anchor, to: range.head }
+    : { from: range.head, to: range.anchor };
+}
+
 /** Effect that paints one line with the "jump target" background. */
 const setLineHighlight = StateEffect.define<number | null>();
 
@@ -556,6 +570,11 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
     setText(text: string) {
       view.dispatch({
         changes: { from: 0, to: view.state.doc.length, insert: text },
+        // Start at the top of the new document. Leaving the selection to be
+        // mapped through a whole-document replacement produced a backwards
+        // range (anchor at the end, head at 0) whenever the previous document
+        // was longer than the new one.
+        selection: { anchor: 0 },
         effects: setLineHighlight.of(null),
         // Swapping documents is not an edit: with the change in history, one
         // Ctrl+Z after a tab switch restored the *previous* file's text into
@@ -915,11 +934,11 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       openSearchPanel(view);
     },
     selectionText: () => {
-      const { from, to } = view.state.selection.main;
+      const { from, to } = ordered(view.state.selection.main);
       return view.state.sliceDoc(from, to);
     },
     insert: (text: string, select?: string) => {
-      const { from, to } = view.state.selection.main;
+      const { from, to } = ordered(view.state.selection.main);
       view.dispatch({
         changes: { from, to, insert: text },
         selection: { anchor: from + text.length },
@@ -935,7 +954,7 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       view.focus();
     },
     wrap: (before: string, after: string, placeholder: string) => {
-      const { from, to } = view.state.selection.main;
+      const { from, to } = ordered(view.state.selection.main);
       const selected = view.state.sliceDoc(from, to);
       const inner = selected.length > 0 ? selected : placeholder;
       view.dispatch({
@@ -946,7 +965,7 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
     },
     toggleComments: () => toggleComments(view),
     prefixLines: (prefix: string) => {
-      const { from, to } = view.state.selection.main;
+      const { from, to } = ordered(view.state.selection.main);
       const startLine = view.state.doc.lineAt(from).number;
       const endLine = view.state.doc.lineAt(to).number;
       const changes: { from: number; to: number; insert: string }[] = [];

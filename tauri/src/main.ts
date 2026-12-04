@@ -447,6 +447,26 @@ function renderTree(): void {
 }
 
 /** Re-render the open-document tabs and the fade on the tab strip. */
+/**
+ * Move an open document's tab next to another.
+ *
+ * The order lives in `state.docs`, which is what the strip renders from, so a
+ * reorder survives every repaint (a dirty dot, a save, a new tab) without a
+ * separate ordering array to keep in step.
+ */
+function moveTab(path: string, targetPath: string, before: boolean): void {
+  const from = state.docs.findIndex((doc) => doc.path === path);
+  if (from < 0 || path === targetPath) return;
+  const [doc] = state.docs.splice(from, 1);
+  const at = state.docs.findIndex((candidate) => candidate.path === targetPath);
+  if (at < 0) {
+    state.docs.splice(from, 0, doc);
+    return;
+  }
+  state.docs.splice(before ? at : at + 1, 0, doc);
+  renderTabsUI();
+}
+
 function renderTabsUI(): void {
   renderTabs(
     ui.tabs,
@@ -455,6 +475,7 @@ function renderTabsUI(): void {
     {
       select: (path) => void openDocument(path),
       close: (path) => void closeDocument(path),
+      reorder: (path, targetPath, before) => moveTab(path, targetPath, before),
     },
   );
   ui.tabs.hidden = !state.settings.showTabs || state.docs.length === 0;
@@ -479,6 +500,9 @@ function updateTabsFade(): void {
 /** Push `state.settings` into the DOM (tabs, panes, grammar panel). */
 function applySettings(): void {
   ui.workspace.dataset.layout = state.settings.layout;
+  // CSS `order` (not row-reverse) moves the preview: reversing the row would
+  // also swap the two editor panes when the split is open.
+  ui.workspace.dataset.pdfSide = state.settings.pdfSide;
   ui.sidebar.classList.toggle("collapsed", !state.settings.sidebarOpen);
   ui.editorHost.style.setProperty("--editor-font-size", `${state.settings.fontSize}px`);
   renderTabsUI();
@@ -1622,6 +1646,22 @@ function buildMenus(): Menu[] {
         },
         { separator: true },
         {
+          label: "PDF on the right",
+          checked: () => state.settings.pdfSide === "right",
+          run: () => {
+            state.settings.pdfSide = "right";
+            applySettings();
+          },
+        },
+        {
+          label: "PDF on the left",
+          checked: () => state.settings.pdfSide === "left",
+          run: () => {
+            state.settings.pdfSide = "left";
+            applySettings();
+          },
+        },
+        {
           label: "Show editor tabs",
           checked: () => state.settings.showTabs,
           run: () => {
@@ -2603,21 +2643,33 @@ function wireSplitter(): void {
   let dragging = false;
   ui.divider.addEventListener("pointerdown", (event) => {
     dragging = true;
-    ui.divider.setPointerCapture(event.pointerId);
+    try {
+      ui.divider.setPointerCapture(event.pointerId);
+    } catch {
+      // A synthetic pointer (the probe) has nothing to capture.
+    }
   });
   ui.divider.addEventListener("pointermove", (event) => {
     if (!dragging) return;
     const bounds = ui.workspace.getBoundingClientRect();
-    const ratio = Math.min(0.85, Math.max(0.15, (event.clientX - bounds.left) / bounds.width));
-    const left = ui.workspace.querySelector<HTMLElement>(".editor-pane");
-    const right = ui.workspace.querySelector<HTMLElement>(".pdf-pane");
-    if (!left || !right) return;
-    left.style.flex = `0 0 ${ratio * 100}%`;
-    right.style.flex = "1 1 auto";
+    // The divider's distance from the preview's outer edge is the preview's
+    // width, whichever side it is on.
+    const fromEdge =
+      state.settings.pdfSide === "left" ? event.clientX - bounds.left : bounds.right - event.clientX;
+    const ratio = Math.min(0.85, Math.max(0.15, fromEdge / bounds.width));
+    const pdf = ui.workspace.querySelector<HTMLElement>(".pdf-pane");
+    const editors = ui.workspace.querySelectorAll<HTMLElement>(".editor-pane");
+    if (!pdf) return;
+    pdf.style.flex = `0 0 ${ratio * 100}%`;
+    for (const editor of editors) editor.style.flex = "1 1 0";
   });
   ui.divider.addEventListener("pointerup", (event) => {
     dragging = false;
-    ui.divider.releasePointerCapture(event.pointerId);
+    try {
+      ui.divider.releasePointerCapture(event.pointerId);
+    } catch {
+      // Nothing captured.
+    }
   });
 }
 
@@ -3687,11 +3739,21 @@ async function runUiProbe(outputPath: string): Promise<void> {
   };
   const steps: Record<string, string> = {};
   report.steps = steps;
+  /** WebKitGTK exposes the prefixed property only, so read both. */
+  const userSelectOf = (node: Element | null): string => {
+    if (!node) return "missing";
+    const style = getComputedStyle(node);
+    return style.userSelect || style.getPropertyValue("-webkit-user-select") || "inherit";
+  };
+  const trail: { step: string; anchor: number; head: number }[] = [];
+  report.selectionTrail = trail;
   const guard = async (name: string, run: () => Promise<void> | void): Promise<void> => {
     try {
       await run();
+      const main = editor.view.state.selection.main;
+      trail.push({ step: name, anchor: main.anchor, head: main.head });
     } catch (error) {
-      steps[name] = String(error);
+      steps[name] = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
     }
   };
 
@@ -3968,12 +4030,140 @@ async function runUiProbe(outputPath: string): Promise<void> {
       };
     });
 
+    // ---- 12. preview side, and dragging the divider from that side
+    await guard("pdfSide", async () => {
+      state.settings.pdfSide = "left";
+      applySettings();
+      await wait(150);
+      const pdfBox = ui.pdfPane.getBoundingClientRect();
+      const editorBox = ui.editorHost.getBoundingClientRect();
+      const leftOrder = pdfBox.left < editorBox.left;
+
+      const before = pdfBox.width;
+      const y = ui.divider.getBoundingClientRect().top + 24;
+      ui.divider.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, pointerId: 31, button: 0, clientX: pdfBox.right - 2, clientY: y }),
+      );
+      ui.divider.dispatchEvent(
+        new PointerEvent("pointermove", { bubbles: true, pointerId: 31, clientX: pdfBox.right - 140, clientY: y }),
+      );
+      ui.divider.dispatchEvent(
+        new PointerEvent("pointerup", { bubbles: true, pointerId: 31, clientX: pdfBox.right - 140, clientY: y }),
+      );
+      await wait(150);
+      const afterDrag = ui.pdfPane.getBoundingClientRect().width;
+
+      state.settings.pdfSide = "right";
+      applySettings();
+      await wait(120);
+      const rightOrder = ui.pdfPane.getBoundingClientRect().left > ui.editorHost.getBoundingClientRect().left;
+      report.pdfSide = { leftOrder, rightOrder, before, afterDrag, shrank: afterDrag < before - 40 };
+    });
+
+    // ---- 13. drag a tab to the end of the strip
+    await guard("tabOrder", async () => {
+      if (!state.root) throw new Error("open a project first");
+      for (const name of ["main.tex", "body.tex", "refs.bib"]) {
+        await openDocument(`${state.root}/${name}`);
+      }
+      await wait(120);
+      const order = (): string[] => state.docs.map((doc) => doc.name);
+      const before = order();
+      const tabs = [...ui.tabs.querySelectorAll<HTMLElement>(".tab")];
+      if (tabs.length < 3) throw new Error(`only ${tabs.length} tabs`);
+
+      const first = tabs[0];
+      const last = tabs[tabs.length - 1];
+      const a = first.getBoundingClientRect();
+      const b = last.getBoundingClientRect();
+      const y = a.top + a.height / 2;
+      const activeBefore = state.activePath;
+
+      first.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, pointerId: 41, button: 0, clientX: a.left + 6, clientY: y }),
+      );
+      window.dispatchEvent(
+        new PointerEvent("pointermove", { bubbles: true, pointerId: 41, clientX: b.right - 3, clientY: y }),
+      );
+      const indicator = ui.tabs.querySelectorAll(".drop-before, .drop-after").length;
+      // Dragging a tab must not paint a text selection over its label.
+      const selectionRanges = window.getSelection()?.rangeCount ?? 0;
+      const userSelect = userSelectOf(first);
+      window.dispatchEvent(
+        new PointerEvent("pointerup", { bubbles: true, pointerId: 41, clientX: b.right - 3, clientY: y }),
+      );
+      await wait(120);
+      const after = order();
+      const activeAfterDrag = state.activePath;
+
+      // A plain click still selects: the drag guard must not eat it.
+      const second = [...ui.tabs.querySelectorAll<HTMLElement>(".tab")][1];
+      second?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      await wait(80);
+
+      report.tabOrder = {
+        before,
+        after,
+        indicator,
+        movedToEnd: after[after.length - 1] === before[0],
+        keptAll: after.length === before.length,
+        activeUnchanged: activeAfterDrag === activeBefore,
+        clickStillSelects: (state.activePath ?? "").endsWith(second?.dataset.path?.split("/").pop() ?? "\u0000"),
+        selectedPath: state.activePath,
+        selectionRanges,
+        userSelect,
+      };
+    });
+
+    // ---- 11b. a backwards selection is not a crash
+    await guard("backwardsSelection", async () => {
+      const doc = editor.view.state.doc;
+      const from = doc.line(1).from;
+      const to = doc.line(2).to;
+      // anchor at the end, head at the start: what dragging right-to-left gives.
+      editor.view.dispatch({ selection: { anchor: to, head: from } });
+      const selected = editor.selectionText();
+      const before = editor.getText();
+      editor.insert("X");
+      const after = editor.getText();
+      report.backwardsSelection = {
+        selected: selected.slice(0, 24),
+        replaced: after.length === before.length - (to - from) + 1,
+        insertedAtStart: after.slice(0, 8).startsWith("X"),
+      };
+    });
+
+    // ---- 11c. chrome is not selectable
+    await guard("chrome", async () => {
+      const none = (selector: string): string => userSelectOf(document.querySelector(selector));
+      menubar.open(0);
+      await wait(120);
+      const dropdown = none(".menu-dropdown .menu-item .menu-label");
+      menubar.close();
+      await wait(80);
+
+      report.chrome = {
+        menubar: none(".menubar"),
+        menuLabel: none(".menubar .menu-button, .menubar button"),
+        dropdown,
+        rail: none(".rail-btn"),
+        tab: none(".tab"),
+        status: none(".statusbar"),
+        // The places a user copies from must stay selectable.
+        editor: userSelectOf(editor.view.contentDOM),
+        log: none(".compile-log"),
+      };
+    });
+
     // ---- 12. autosave
     await guard("autosave", async () => {
       state.settings.autoSave = true;
       const doc = activeDoc();
       if (!doc) throw new Error("no active document");
       const marker = `% autosave ${Date.now()}`;
+      // Put the caret at the end: the step is about saving, not about where the
+      // cursor happened to be after a reorder.
+      editor.view.dispatch({ selection: { anchor: editor.view.state.doc.length } });
       editor.insert(`\n${marker}`);
       await wait(AUTOSAVE_MS + 700);
       const onDisk = await readDocument(doc.path);
