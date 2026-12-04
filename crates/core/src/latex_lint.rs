@@ -557,3 +557,191 @@ mod table_tests {
         assert!(diags.is_empty(), "dash markup was linted: {diags:?}");
     }
 }
+
+#[cfg(test)]
+mod harper_coverage {
+    use super::*;
+
+    /// Does some diagnostic cover `needle`? Matching on the cited span rather
+    /// than the message, so a rule rename cannot make the test pass by accident.
+    fn flags(src: &str, needle: &str) -> bool {
+        let lowered = needle.to_lowercase();
+        lint_latex(src).iter().any(|diagnostic| {
+            src.get(diagnostic.start..diagnostic.end)
+                .is_some_and(|cited| cited.to_lowercase().contains(&lowered))
+        })
+    }
+
+    fn misses(cases: &[(&str, &str)]) -> Vec<String> {
+        cases
+            .iter()
+            .filter(|(text, needle)| !flags(text, needle))
+            .map(|(text, needle)| format!("{needle:?} in {text:?}"))
+            .collect()
+    }
+
+    /// The misspellings that show up in student prose, one per rule path.
+    #[test]
+    fn catches_common_misspellings() {
+        let cases: &[(&str, &str)] = &[
+            ("I went to teh shop.", "teh"),
+            ("We recieve the data.", "recieve"),
+            ("A seperate file.", "seperate"),
+            ("This is definately true.", "definately"),
+            ("An error occured.", "occured"),
+            ("Wait untill tomorrow.", "untill"),
+            ("The one wich works.", "wich"),
+            ("Thier paper is here.", "thier"),
+            ("Becuase of this.", "becuase"),
+            ("A wierd result.", "wierd"),
+            ("Can you accomodate this?", "accomodate"),
+            ("It is neccessary.", "neccessary"),
+            ("The enviroment changes.", "enviroment"),
+            ("See you tommorow.", "tommorow"),
+            ("My freind said so.", "freind"),
+            ("We acheive the goal.", "acheive"),
+            ("I beleive so.", "beleive"),
+            ("Check the calender.", "calender"),
+            ("My collegue agrees.", "collegue"),
+            ("A concious choice.", "concious"),
+            ("Do not embarass them.", "embarass"),
+            ("The goverment decided.", "goverment"),
+            ("An independant study.", "independant"),
+            ("On this occassion.", "occassion"),
+            ("A priviledge to work.", "priviledge"),
+            ("I recomend this.", "recomend"),
+            ("As refered above.", "refered"),
+            ("A succesful run.", "succesful"),
+            ("An unforseen problem.", "unforseen"),
+            ("I do not know wether it works.", "wether"),
+            ("Send it to this adress.", "adress"),
+            ("We dont have it.", "dont"),
+            ("It isnt clear.", "isnt"),
+            ("It wouldnt help.", "wouldnt"),
+            ("We shouldnt try.", "shouldnt"),
+            ("It hasnt finished.", "hasnt"),
+            ("They arent ready.", "arent"),
+            ("Youre going to need this.", "youre"),
+        ];
+        let missed = misses(cases);
+        assert!(
+            missed.is_empty(),
+            "Harper missed {}/{}: {missed:#?}",
+            missed.len(),
+            cases.len()
+        );
+    }
+
+    /// Doubled words, which are the error people make most while editing.
+    #[test]
+    fn catches_repeated_words() {
+        let cases: &[(&str, &str)] = &[
+            ("The the results are clear.", "the the"),
+            ("We want to to check.", "to to"),
+            ("A lot of of data.", "of of"),
+            ("Data and and results.", "and and"),
+            ("We ran the the test.", "the the"),
+        ];
+        let missed = misses(cases);
+        assert!(missed.is_empty(), "Harper missed: {missed:#?}");
+    }
+
+    /// Word choice and grammar, not just spelling.
+    #[test]
+    fn catches_word_choice_and_grammar() {
+        let cases: &[(&str, &str)] = &[
+            ("We should of checked.", "should of"),
+            ("It could of worked.", "could of"),
+            ("This is more better than before.", "more better"),
+            ("A very unique case.", "unique"),
+            ("Irregardless, we proceed.", "irregardless"),
+            ("This will effect the outcome.", "effect"),
+            ("Their going to the lab.", "their"),
+            ("Its a good result overall.", "its"),
+            ("Better then before.", "then"),
+            ("She dont agree with that.", "dont"),
+            ("This is one. this is two.", "this"),
+            ("We have alot of data.", "alot"),
+            ("He go to the lab.", "go"),
+        ];
+        let missed = misses(cases);
+        assert!(missed.is_empty(), "Harper missed: {missed:#?}");
+    }
+
+    /// The article rule cites only the article, so check the fix it offers
+    /// rather than the span: "a apple" must suggest "an".
+    #[test]
+    fn suggests_the_right_article() {
+        let found = lint_latex("This is a apple.");
+        let fixes: Vec<&str> = found
+            .iter()
+            .flat_map(|diagnostic| diagnostic.suggestions.iter())
+            .map(|fix| fix.replacement.as_str())
+            .collect();
+        assert!(fixes.contains(&"an"), "suggestions were {fixes:?}");
+    }
+
+    /// Correct prose must come back clean — a linter that cries wolf is worse
+    /// than none, and this is the test that would catch a masker regression.
+    #[test]
+    fn leaves_clean_prose_alone() {
+        let text = "Dataset splits follow the procedure of Smith et al. The model \
+                    improves accuracy by four points over the baseline, and the gain \
+                    holds across both corpora. We therefore report the mean of five runs.";
+        let found = lint_latex(text);
+        assert!(found.is_empty(), "false positives: {found:#?}");
+    }
+
+    /// LaTeX is not English: commands, maths, labels and citations are masked
+    /// before Harper sees anything, or every macro would be a misspelling.
+    #[test]
+    fn leaves_latex_alone() {
+        let text = r#"\documentclass{article}
+\usepackage{amsmath}
+\begin{document}
+\section{Results}\label{sec:results}
+See Figure~\ref{fig:plot} and \cite{smith2024,ojas2025}.
+\begin{equation}
+  \mathcal{L}(\theta) = \sum_{i=1}^{n} \log p(x_i \mid \theta)
+\end{equation}
+\begin{itemize}
+  \item The first result.
+  \item The second result.
+\end{itemize}
+\url{https://example.org/paper?id=7}
+\end{document}
+"#;
+        let found = lint_latex(text);
+        assert!(found.is_empty(), "LaTeX flagged: {found:#?}");
+    }
+
+    /// A page of real mistakes: every planted error should be found, and the
+    /// count should track the number planted (no collapse on a long input).
+    #[test]
+    fn finds_every_planted_error_in_a_long_document() {
+        let broken = [
+            "We recieve teh data from a seperate source.",
+            "This is definately an error that occured yesterday.",
+            "The the results are clear and and consistent.",
+            "We should of checked the the calender first.",
+            "My collegue said it is neccessary.",
+        ];
+        let mut text = String::new();
+        for _ in 0..12 {
+            for line in broken {
+                text.push_str(line);
+                text.push(' ');
+            }
+        }
+        let found = lint_latex(&text);
+        // 5 lines × 12 repeats × at least one error each.
+        assert!(
+            found.len() >= 60,
+            "only {} diagnostics on {} bytes",
+            found.len(),
+            text.len()
+        );
+        // And every one points inside the text.
+        assert!(found.iter().all(|d| d.end <= text.len() && d.start < d.end));
+    }
+}

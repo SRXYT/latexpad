@@ -619,6 +619,23 @@ document.addEventListener(
   true,
 );
 
+/**
+ * The bottom strip holds one panel at a time.
+ *
+ * Both panels dock to the same edge, so two open at once means one of them is
+ * covering the editor for no reason; opening either closes the other, and the
+ * chips in the status bar keep working as toggles.
+ */
+function setGrammarPanelVisible(visible: boolean): void {
+  ui.grammarPanel.hidden = !visible;
+  if (visible) ui.problemsPanel.hidden = true;
+}
+
+function setProblemsPanelVisible(visible: boolean): void {
+  ui.problemsPanel.hidden = !visible;
+  if (visible) ui.grammarPanel.hidden = true;
+}
+
 /** Timer behind the compile-on-edit debounce. */
 let autoCompileTimer = 0;
 
@@ -1097,11 +1114,11 @@ function showCompileResult(result: CompileResponse): void {
   // A failure is worth interrupting for; warnings are not. Every path that
   // shows a result gets this, including auto-compile on save.
   if (!result.ok || summary.errors.length > 0) {
-    ui.problemsPanel.hidden = false;
+    setProblemsPanelVisible(true);
   } else if (hadErrors) {
     // Nothing left to fix: the list has done its job and gets out of the way,
     // warnings or no warnings. A panel opened by hand for the log stays open.
-    ui.problemsPanel.hidden = true;
+    setProblemsPanelVisible(false);
   }
   if (result.ok) {
     const label = describeCompile(summary, true);
@@ -1613,10 +1630,6 @@ function showSettings(): void {
     // Same treatment as the document picker in the top bar: no native arrow,
     // a theme-drawn chevron, and options that follow the palette.
     themeSelect.className = "file-select theme-select";
-    const systemOption = document.createElement("option");
-    systemOption.value = "system";
-    systemOption.textContent = "System";
-    themeSelect.append(systemOption);
     for (const theme of THEMES) {
       const option = document.createElement("option");
       option.value = theme.id;
@@ -1965,18 +1978,16 @@ function buildMenus(): Menu[] {
 
 /** Accent reported by the desktop session, if the shell could read it. */
 let desktopAccent: string | null = null;
-/** Whether the desktop session is dark, for the "System" theme. */
-let desktopDark = false;
 /** The theme currently painted, so the top bar and the editor can follow it. */
 let activeTheme: Theme = themeById("default-light");
 
 /**
- * Resolve a settings id to a theme. `"system"` has no palette of its own: it
- * follows the desktop's light/dark preference and the two default themes.
+ * Resolve a settings id to a theme. An id that no longer exists — an old
+ * `"system"` choice, or a palette that was renamed — falls back to the default
+ * rather than leaving the window unpainted.
  */
 function resolveTheme(id: string): Theme {
-  if (id === "system") return themeById(desktopDark ? "default-dark" : "default-light");
-  return themeById(id);
+  return themeById(id) ?? themeById("default-dark");
 }
 
 /** Paint the palette onto `<html>`; `<html data-theme>` drives native widgets. */
@@ -2008,9 +2019,9 @@ function chooseTheme(id: string): void {
 function restoreTheme(): void {
   // Migrate the old standalone key, which only ever held "light" or "dark".
   const legacy = localStorage.getItem("latexpad.theme");
-  if (legacy === "light" || legacy === "dark") {
-    if (state.settings.theme === "system") state.settings.theme = `default-${legacy}`;
-    localStorage.removeItem("latexpad.theme");
+  if ((legacy === "light" || legacy === "dark") && !themeById(state.settings.theme)) {
+    state.settings.theme = `default-${legacy}`;
+    localStorage.setItem("latexpad.theme", state.settings.theme);
   }
   applyTheme(state.settings.theme);
 }
@@ -2057,32 +2068,8 @@ function showThemes(): void {
       grid.append(card);
     }
 
-    // "System" is a choice, not a palette: it follows the desktop.
-    const system = document.createElement("button");
-    system.type = "button";
-    system.className = "theme-card";
-    system.dataset.themeId = "system";
-    system.title = "Follow the desktop's light/dark preference";
-    const systemPreview = document.createElement("span");
-    systemPreview.className = "theme-preview system";
-    const systemName = document.createElement("span");
-    systemName.className = "theme-name";
-    systemName.textContent = "System";
-    system.append(systemPreview, systemName);
-    system.addEventListener("click", () => {
-      chooseTheme("system");
-      for (const item of [system, ...cards]) {
-        item.classList.toggle("active", item.dataset.themeId === "system");
-      }
-    });
-    cards.push(system);
-    grid.append(system);
-
     for (const item of cards) {
-      item.classList.toggle(
-        "active",
-        item.dataset.themeId === (state.settings.theme === "system" ? "system" : activeTheme.id),
-      );
+      item.classList.toggle("active", item.dataset.themeId === activeTheme.id);
     }
 
     const note = document.createElement("p");
@@ -2139,12 +2126,6 @@ async function applyDesktopTheme(): Promise<void> {
   style.setProperty("--font-ui", `"${family(theme.font)}", system-ui, sans-serif`);
   style.setProperty("--font-mono", `"${family(theme.mono)}", ui-monospace, monospace`);
   desktopAccent = theme.accent;
-  desktopDark = theme.dark;
-  // Before the theme pass, keep a "system" choice consistent with the desktop
-  // so the first paint does not flash the other scheme.
-  if (state.settings.theme === "system") {
-    document.documentElement.dataset.theme = theme.dark ? "dark" : "light";
-  }
 }
 
 /** Show or hide the file sidebar (and remember it in settings). */
@@ -3376,20 +3357,16 @@ async function boot(): Promise<void> {
   ui.sidebarRefresh.addEventListener("click", () => void refreshTree());
   ui.compileBtn.addEventListener("click", () => void compile());
   ui.grammarStatus.addEventListener("click", () => {
-    const show = ui.grammarPanel.hidden;
-    ui.grammarPanel.hidden = !show;
+    const show = Boolean(ui.grammarPanel.hidden);
+    setGrammarPanelVisible(show);
     if (show && state.diagnostics.length === 0 && state.activePath) scheduleLint();
   });
-  ui.grammarClose.addEventListener("click", () => {
-    ui.grammarPanel.hidden = true;
-  });
+  ui.grammarClose.addEventListener("click", () => setGrammarPanelVisible(false));
   // The readout is the way into the problems list, like the grammar chip.
-  ui.compileStatus.addEventListener("click", () => {
-    ui.problemsPanel.hidden = !ui.problemsPanel.hidden;
-  });
-  ui.problemsClose.addEventListener("click", () => {
-    ui.problemsPanel.hidden = true;
-  });
+  ui.compileStatus.addEventListener("click", () =>
+    setProblemsPanelVisible(Boolean(ui.problemsPanel.hidden)),
+  );
+  ui.problemsClose.addEventListener("click", () => setProblemsPanelVisible(false));
   ui.dictToggle.addEventListener("click", () => showDictionary(ui.dictView.hidden === true));
   const submitWord = () => {
     const word = ui.dictInput.value;
@@ -3880,7 +3857,7 @@ async function runThemeProbe(outputPath: string): Promise<void> {
   );
   applyingText = false;
   try {
-    for (const id of [...THEMES.map((theme) => theme.id), "system"]) {
+    for (const id of THEMES.map((theme) => theme.id)) {
       chooseTheme(id);
       await wait(40);
       (report.themes as Record<string, unknown>)[id] = {
@@ -4534,6 +4511,89 @@ async function runUiProbe(outputPath: string): Promise<void> {
       };
     });
 
+    // ---- 11c2. the bottom strip holds one panel at a time
+    await guard("onePanel", async () => {
+      const snap = () => ({
+        grammar: !ui.grammarPanel.hidden,
+        problems: !ui.problemsPanel.hidden,
+      });
+      const settle = () => wait(70);
+
+      setGrammarPanelVisible(true);
+      await settle();
+      const grammar = snap();
+
+      setProblemsPanelVisible(true);
+      await settle();
+      const problems = snap();
+
+      // The status chips are toggles into the same rule.
+      ui.grammarStatus.click();
+      await settle();
+      const chipGrammar = snap();
+      ui.compileStatus.click();
+      await settle();
+      const chipProblems = snap();
+
+      // Closing one leaves the other closed — nothing reopens behind it.
+      ui.problemsClose.click();
+      await settle();
+      const afterClose = snap();
+
+      report.onePanel = {
+        grammar,
+        problems,
+        chipGrammar,
+        chipProblems,
+        afterClose,
+        neverBoth: [grammar, problems, chipGrammar, chipProblems].every(
+          (state) => !(state.grammar && state.problems),
+        ),
+        alwaysOne: [grammar, problems, chipGrammar, chipProblems].every(
+          (state) => state.grammar || state.problems,
+        ),
+      };
+    });
+
+    // ---- 11c3. Harper really flags what is typed into the editor
+    await guard("grammarList", async () => {
+      const doc = activeDoc();
+      if (!doc) throw new Error("no active document");
+      const original = editor.getText();
+      // One mistake per rule path the linter covers: spelling, repetition,
+      // word choice, and a second spelling further down.
+      editor.setText(
+        "We recieve teh data. The the results are clear. We should of checked. A seperate file is here.",
+      );
+      await wait(1800);
+
+      const rows = [...ui.grammarList.querySelectorAll<HTMLElement>(".grammar-item")];
+      const kinds = [...ui.grammarList.querySelectorAll<HTMLElement>(".grammar-kind")].map(
+        (node) => node.textContent ?? "",
+      );
+      const messages = rows.map((row) => row.querySelector(".grammar-msg")?.textContent ?? "");
+
+      setGrammarPanelVisible(true);
+      await wait(80);
+      rows[rows.length - 1]?.click();
+      await wait(140);
+      const jumpedTo = editor.view.state.doc.lineAt(editor.view.state.selection.main.head).number;
+
+      report.grammar = {
+        rows: rows.length,
+        kinds,
+        messages: messages.slice(0, 4),
+        indicator: ui.grammarLabel.textContent,
+        jumpedTo,
+        panelOpen: !ui.grammarPanel.hidden,
+      };
+
+      editor.setText(original);
+      await savePath(doc.path, { autoCompile: false });
+      await wait(900);
+      setGrammarPanelVisible(false);
+    });
+
     // ---- 11d. context menus
     await guard("contextMenu", async () => {
       const tab = ui.tabs.querySelector<HTMLElement>(".tab");
@@ -4712,33 +4772,59 @@ async function runUiProbe(outputPath: string): Promise<void> {
       };
     });
 
-    // ---- 11e2. the System theme swatch is two crisp panes, not a gradient
-    await guard("themeSwatch", async () => {
+    // ---- 11e2. the theme gallery: every palette, no "System"
+    await guard("themeGallery", async () => {
       showThemes();
-      await wait(120);
-      const card = [...document.querySelectorAll<HTMLElement>(".theme-card")].find(
-        (item) => item.dataset.themeId === "system",
+      await wait(140);
+      const cards = [...document.querySelectorAll<HTMLElement>(".theme-card")];
+      const ids = cards.map((card) => card.dataset.themeId ?? "");
+      const previewsPainted = cards.every((card) => {
+        const preview = card.querySelector<HTMLElement>(".theme-preview");
+        if (!preview) return false;
+        const style = getComputedStyle(preview);
+        return style.backgroundColor !== "rgba(0, 0, 0, 0)" && style.backgroundImage === "none";
+      });
+      const selectOptions = [...document.querySelectorAll<HTMLOptionElement>(".theme-select option")].map(
+        (option) => option.value,
       );
-      const preview = card?.querySelector<HTMLElement>(".theme-preview.system");
-      if (!preview) throw new Error("no System swatch");
-
-      const before = getComputedStyle(preview, "::before");
-      const after = getComputedStyle(preview, "::after");
-      const style = getComputedStyle(preview);
-      const box = preview.getBoundingClientRect();
-      // The light pane ends where the dark one begins, with a gap between.
-      const lightWidth = Number.parseFloat(after.width);
-      const darkWidth = Number.parseFloat(before.width);
-
-      report.themeSwatch = {
-        backgroundImage: style.backgroundImage,
-        light: after.backgroundColor,
-        dark: before.backgroundColor,
-        lightPaneWidth: Math.round(lightWidth),
-        darkPaneWidth: Math.round(darkWidth),
-        gap: Math.round(box.width - lightWidth - darkWidth),
-        halvesMatch: Math.abs(lightWidth - darkWidth) <= 1,
-        noBlend: style.backgroundImage === "none",
+      // Contrast, computed from the tokens themselves: a palette that looks
+      // good in the gallery but leaves muted text unreadable is a bug.
+      const luminance = (hex: string): number => {
+        const value = hex.replace("#", "");
+        const channels = [0, 2, 4]
+          .map((index) => parseInt(value.slice(index, index + 2), 16) / 255)
+          .map((channel) => (channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4));
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+      };
+      const contrast = (a: string, b: string): number => {
+        const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+        return (high + 0.05) / (low + 0.05);
+      };
+      const ratios = THEMES.map((theme) => ({
+        id: theme.id,
+        text: Math.round(contrast(theme.tokens.text, theme.tokens.bg) * 10) / 10,
+        accent: Math.round(contrast(theme.tokens.accentText, theme.tokens.accent) * 10) / 10,
+        muted: Math.round(contrast(theme.tokens.muted, theme.tokens.bg) * 10) / 10,
+      }));
+      report.themes = ratios;
+      const added = ["monokai", "rose-pine", "synthwave-84", "cyberpunk", "gruvbox-light"];
+      report.themeContrast = {
+        // Everything below WCAG AA for body text, for information: the Solarized
+        // palettes are designed to sit around 5:1 and are left as they are.
+        underText: ratios.filter((row) => row.text < 4.5).map((row) => row.id),
+        underAccent: ratios.filter((row) => row.accent < 4.5).map((row) => row.id),
+        // The five themes added with the vibrant set must clear AA themselves.
+        addedUnderText: ratios.filter((row) => added.includes(row.id) && row.text < 4.5).map((row) => row.id),
+        addedUnderAccent: ratios.filter((row) => added.includes(row.id) && row.accent < 4.5).map((row) => row.id),
+      };
+      report.themeGallery = {
+        cards: cards.length,
+        ids,
+        hasSystem: ids.includes("system") || selectOptions.includes("system"),
+        previewsPainted,
+        // An old "system" choice must still paint something rather than nothing.
+        legacyFallsBack: resolveTheme("system").id,
+        unknownFallsBack: resolveTheme("no-such-theme").id,
       };
       closeModal();
       await wait(160);
@@ -5127,7 +5213,7 @@ async function runDebugHarness(): Promise<void> {
     return hit ? hit.slice(name.length + 1) : null;
   };
   if (has("compile")) void compile();
-  if (has("grammar")) ui.grammarPanel.hidden = false;
+  if (has("grammar")) setGrammarPanelVisible(true);
   // Theme checks: `light` / `dark` pick the default pair, `theme:<id>` any one.
   if (has("light")) chooseTheme("default-light");
   if (has("dark")) chooseTheme("default-dark");

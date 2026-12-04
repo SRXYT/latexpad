@@ -5,7 +5,7 @@
  */
 export interface Settings {
   layout: "split" | "editor" | "pdf";
-  /** Palette id, or "system" to follow the desktop's light/dark preference. */
+  /** Palette id; every theme is an explicit choice the user made. */
   theme: string;
   showTabs: boolean;
   equationPreview: boolean;
@@ -42,7 +42,7 @@ const LEGACY_KEYS = [
 
 const DEFAULTS: Settings = {
   layout: "split",
-  theme: "system",
+  theme: "default-dark",
   showTabs: true,
   equationPreview: true,
   autoCompileOnSave: true,

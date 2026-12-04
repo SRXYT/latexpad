@@ -152,11 +152,21 @@ clicking one applies it immediately and remembers it.
 
 | Theme | |
 | --- | --- |
-| System | Follows the desktop's light/dark preference and borrows its accent |
 | Light · Dark | The two originals, still borrowing the desktop accent |
 | One Dark · Dracula · Nord · Gruvbox Dark · Tokyo Night · Catppuccin Mocha | The dark palettes people ask for by name |
+| Monokai · Rosé Pine · Synthwave '84 · Cyberpunk | The vibrant set: hot pink, rose, neon and vermilion accents |
 | Solarized Light · Solarized Dark | Schoonover's pair |
-| GitHub Light | GitHub's own light palette |
+| GitHub Light · Gruvbox Light | Two light palettes, the second with the classic red accent |
+
+There is no "follow the desktop" entry: a theme is a choice the user made, and
+one that silently repaints itself is a theme the user cannot reason about. An
+id that no longer exists — an old `system` choice, a palette that was dropped —
+falls back to the first theme rather than leaving the window unpainted.
+
+Contrast is measured, not assumed: `uiprobe` computes WCAG ratios from the
+tokens for every theme and the five added above all clear AA for body text and
+for text on the accent (Solarized's pair sit at 3.7:1 on the accent by design,
+which is why they are reported rather than "fixed").
 
 A theme is 13 chrome colours **plus** 7 syntax colours, and the same palette paints the editor:
 choosing Dracula no longer leaves the light theme's magenta keywords behind (the old build did
@@ -367,10 +377,10 @@ Alongside those: one accent focus ring (2 px, offset) instead of the browser
 halo, and chrome-wide `user-select: none` with an explicit allow-list (editor,
 PDF text layer, log, dialog bodies).
 
-The theme picker's "System" card is the exception to "preview the palette": it
-has no palette of its own, so it shows the two it switches between as two crisp
-miniature windows rather than a blended gradient, which at 46 px tall reads as a
-smear.
+The bottom strip holds one panel at a time — the problem list or the spelling and
+grammar suggestions — because both dock to the same edge and two open at once
+means one of them is covering the editor for nothing. Opening either closes the
+other, whether from the status chips, a failed compile, or a close button.
 
 The window is created hidden and revealed from Rust on page load — after the
 theme and layout are applied, so there is no white flash — with its remembered
@@ -680,7 +690,7 @@ bar, because a click overwrites the status bar.
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
 | `stressprobe:<file>` | On a hostile project (322 files, a 3 MB document, a 5 000-entry `.bib`, a book that compiles to ~150 pages): time the tree, outline, search, palette build and query, opening the big file, a citation completion inside it, switching documents, the compile and `wordAt` on the rendered pages. Measured on this machine: tree 32 ms, outline 319 ms, search 727 ms (200 lines in 60 files), palette 78 ms for 1 057 entries, 3.1 M-character file open 352 ms, citation completion 96 ms for 5 000 keys, tab switch 52 ms, compile 4.0 s for a 167-page PDF |
 | `paletteprobe:<file>` | Send the real `Ctrl+P`, record the blur and veil, then quiz a command, a symbol, a theme and a file; check `Tab`/`Shift+Tab` walk and wrap, that a `Tab` pressed inside the editor moves the palette instead of indenting, and that a press outside dismisses it |
-| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, the four context menus (tab, tree, keyboard navigation, cancelled native menu), menu-bar tracking (one dropdown while walking the bar, `→` to the next, none after Escape), the System theme swatch (two 96 px panes, 6 px gap, no gradient), instant surfaces and overscroll/scrollbar measurements, window geometry persistence, a backwards selection, and that chrome is not selectable while the editor and log are |
+| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, the four context menus (tab, tree, keyboard navigation, cancelled native menu), menu-bar tracking (one dropdown while walking the bar, `→` to the next, none after Escape), the bottom strip keeping one panel at a time, the theme gallery (every palette painted, no "System"), instant surfaces and overscroll/scrollbar measurements, window geometry persistence, a backwards selection, and that chrome is not selectable while the editor and log are |
 | `modalprobe:<file>` | Close a dialog and open another in the same task (the File/View menu pattern), then dismiss by Escape: proves the first dialog's fade cannot blank the second and that a dismissed promise settles |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |
