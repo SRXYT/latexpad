@@ -24,16 +24,20 @@ export interface Settings {
   pdfInvert: boolean;
   /** Write the buffer shortly after typing stops (never triggers a compile). */
   autoSave: boolean;
+  /** Reopen the last project and its tabs on launch. */
+  reopenLast: boolean;
 }
 
 // Versioned key: a stale shape from an older build must not silently turn
-// features off (it did: the sidebar came back collapsed). v6 added the sidebar
+// features off (it did: the sidebar came back collapsed). v7 added reopening
+// the last project; v6 added the sidebar
 // side; v5 the preview side; v4 autosave; v3 the PDF zoom and colour settings;
 // v2 had a bad `pdfZoom: 129` written by a blur handler.
-const KEY = "latexpad.settings.v6";
+const KEY = "latexpad.settings.v7";
 
 /** Keys read from earlier versions so an older record is not thrown away. */
 const LEGACY_KEYS = [
+  "latexpad.settings.v6",
   "latexpad.settings.v5",
   "latexpad.settings.v4",
   "latexpad.settings.v3",
@@ -54,6 +58,7 @@ const DEFAULTS: Settings = {
   pdfZoom: "fit-width",
   pdfInvert: false,
   autoSave: false,
+  reopenLast: true,
 };
 
 /**

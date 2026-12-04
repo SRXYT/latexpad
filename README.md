@@ -175,6 +175,73 @@ the completion list, the grammar panel and the PDF pane all read those tokens, s
 stale colour. `<html data-theme="light|dark">` stays in sync regardless, because that is what tells
 WebKitGTK to draw native scrollbars and select popups in the right scheme.
 
+## The main document
+
+A LaTeX project has one document that compiles; chapters are fragments. `Ctrl+Enter`
+compiles that document even when you are editing a chapter — the case where the
+old build compiled whatever tab happened to be focused, which either failed or
+produced a PDF of a fragment.
+
+Which file is the main one is decided in this order:
+
+1. `.latexpad/project.json` → `main`, if that file still exists;
+2. otherwise the file containing `\documentclass`, preferring `main.tex`, then
+   `paper.tex` / `thesis.tex` / `report.tex` / `document.tex` at the root, then
+   the shallowest path, then alphabetical.
+
+The status bar names the result ("Compiled main.tex in 525 ms") and the compile
+button's tooltip names the document. A right-click on any tab or tree row offers
+**Compile this file**, which compiles that one file once — the override is
+per-action, never remembered, so a stuck setting cannot keep compiling the wrong
+document.
+
+## Per-project settings
+
+**File ▸ Project settings…** holds the three things that belong to the project
+rather than to this machine, in `.latexpad/project.json`:
+
+| Setting | What it does |
+| --- | --- |
+| Main document | Which file `Ctrl+Enter` compiles; "Use detected" adopts the guess |
+| Engine | Automatic (Tectonic, else latexmk) · Tectonic · latexmk (pdfLaTeX / XeLaTeX / LuaLaTeX) |
+| Extra arguments | Passed through to the engine, e.g. `-shell-escape` |
+
+The engine choice is honoured literally: if you pick XeLaTeX and latexmk is not
+installed, the compile fails and says so, rather than quietly falling back to
+something that produces a different PDF than the one your settings describe.
+Options whose binary is missing are disabled in the dialog, with a warning in the
+error colour.
+
+The build directory is not configurable, deliberately: `.latexpad/` holds the
+PDF, the log and the SyncTeX index, and the preview, the problem list and both
+jump directions read from there. A second output location would only mean two
+places to look for a file that the app already owns.
+
+## Exporting a project
+
+**File ▸ Export project as .zip…** writes a zip you can upload to Overleaf or
+arXiv. It skips what a build leaves behind — `.latexpad`, `.git`, hidden
+directories, `__MACOSX`, `.aux/.log/.out/.toc/.bbl/.blg/.fls/.fdb_latexmk/.synctex`
+and the compiled `<main>.pdf` — while keeping other PDFs, which are figures.
+Every entry's timestamp is pinned to the zip epoch, so two exports of the same
+tree are byte-identical and a user can diff them.
+
+## Reopening the last project
+
+On launch with no folder argument, the app reopens the project you had open and
+its tabs, with the same tab active. Only the paths are stored
+(`latexpad.session.v1` in local storage), so the text on disk is always the
+truth and a stale buffer can never win. **File ▸ Settings ▸ Reopen the last
+project on launch** turns it off if you prefer an empty window.
+
+Most of this is in the Rust core, where it can be tested without a window:
+
+| Module | What it decides |
+| --- | --- |
+| `project_settings.rs` | Load/save `.latexpad/project.json`, reject paths that escape the project, detect the main document |
+| `export.rs` | What a project zip contains, and that two exports are identical |
+| `compiler.rs` | The command line per engine, as a pure function, so the flags are tested without TeX installed |
+
 ## Menus
 
 The menu bar mirrors a familiar LaTeX editor, minus anything that needs a cloud
@@ -372,6 +439,11 @@ the app does not read as a browser:
 - **No overscroll.** `overscroll-behavior: none` on the document and `contain`
   inside every pane: on macOS a webview rubber-bands the whole page, which no
   native window does.
+- **Corners that survive overlays.** The undecorated window paints its own
+  rounded surface on `#app`, but `position: fixed` overlays — the command
+  palette and dialogs — escape the `overflow: hidden` that clips everything
+  else, so they carry the same radius from `--window-radius` (and drop it when
+  maximised). Without that, opening the palette squared off the window.
 
 Alongside those: one accent focus ring (2 px, offset) instead of the browser
 halo, and chrome-wide `user-select: none` with an explicit allow-list (editor,
@@ -690,8 +762,9 @@ bar, because a click overwrites the status bar.
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
 | `stressprobe:<file>` | On a hostile project (322 files, a 3 MB document, a 5 000-entry `.bib`, a book that compiles to ~150 pages): time the tree, outline, search, palette build and query, opening the big file, a citation completion inside it, switching documents, the compile and `wordAt` on the rendered pages. Measured on this machine: tree 32 ms, outline 319 ms, search 727 ms (200 lines in 60 files), palette 78 ms for 1 057 entries, 3.1 M-character file open 352 ms, citation completion 96 ms for 5 000 keys, tab switch 52 ms, compile 4.0 s for a 167-page PDF |
 | `paletteprobe:<file>` | Send the real `Ctrl+P`, record the blur and veil, then quiz a command, a symbol, a theme and a file; check `Tab`/`Shift+Tab` walk and wrap, that a `Tab` pressed inside the editor moves the palette instead of indenting, and that a press outside dismisses it |
-| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, the four context menus (tab, tree, keyboard navigation, cancelled native menu), menu-bar tracking (one dropdown while walking the bar, `→` to the next, none after Escape), the bottom strip keeping one panel at a time, the theme gallery (every palette painted, no "System"), instant surfaces and overscroll/scrollbar measurements, window geometry persistence, a backwards selection, and that chrome is not selectable while the editor and log are |
+| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, the four context menus (tab, tree, keyboard navigation, cancelled native menu), menu-bar tracking (one dropdown while walking the bar, `→` to the next, none after Escape), the window's corners under the palette and a dialog (same radius as `#app`, square when maximised), the bottom strip keeping one panel at a time, the theme gallery (every palette painted, no "System"), instant surfaces and overscroll/scrollbar measurements, window geometry persistence, the main document (a chapter active, `main.tex` compiled, a saved `main` override honoured), a project zip export, the project settings dialog (themed card, engine list, saved values), the session round trip, a backwards selection, and that chrome is not selectable while the editor and log are |
 | `modalprobe:<file>` | Close a dialog and open another in the same task (the File/View menu pattern), then dismiss by Escape: proves the first dialog's fade cannot blank the second and that a dismissed promise settles |
+| `bootprobe:<file>` | Launch with **no folder argument** and report what the app opened 1.6 s later: the relaunch test for the session restore. Expected `{"root":"<project>","tabs":[…]}` |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |
 | `searchprobe:<query>:<file>` | Click the Search section, type the query as a real input event, then record the status, the grouped rows, the marked matches, the file and line a row opens, and the rail/panel state before and after |
 | `probe` / `dump` | Report window, tab-strip and sidebar geometry |

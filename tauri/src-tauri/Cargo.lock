@@ -3922,6 +3922,7 @@ dependencies = [
  "flate2",
  "harper-core",
  "serde",
+ "zip 8.6.0",
 ]
 
 [[package]]

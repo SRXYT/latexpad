@@ -63,8 +63,34 @@ export const saveDocument = (path: string, contents: string) =>
 export const lintDocument = (text: string) =>
   invoke<Diagnostic[]>("lint_document", { text });
 
-export const compileDocument = (path: string) =>
-  invoke<CompileResponse>("compile_document", { path });
+/** Per-project engine options; the engine string is one of `ENGINES`. */
+export interface CompileOptions {
+  engine: string;
+  extraArgs: string[];
+}
+
+export const compileDocument = (path: string, options?: CompileOptions) =>
+  invoke<CompileResponse>("compile_document", { path, options: options ?? null });
+
+export const projectSettingsLoad = (root: string) =>
+  invoke<{ main: string | null; engine: string; extra_args: string[] }>("project_settings_load", {
+    root,
+  });
+
+export const projectSettingsSave = (
+  root: string,
+  settings: { main: string | null; engine: string; extra_args: string[] },
+) => invoke<void>("project_settings_save", { root, settings });
+
+/** The document Ctrl+Enter compiles: the saved main file, else the detected one. */
+export const projectMain = (root: string) => invoke<string | null>("project_main", { root });
+
+/** Keyed by binary name (`tectonic`, `latexmk`), not by engine id. */
+export const engineAvailability = () =>
+  invoke<Record<string, boolean>>("engine_availability");
+
+export const exportProjectZip = (root: string, dest: string, mainStem: string | null) =>
+  invoke<{ files: number; bytes: number }>("project_export_zip", { root, dest, mainStem });
 
 export const syncForward = (path: string, line: number) =>
   invoke<ForwardHit | null>("sync_forward", { path, line });

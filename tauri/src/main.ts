@@ -25,10 +25,15 @@ import {
   createDocument,
   createFolder,
   duplicateDocument,
+  engineAvailability,
   engineStatus,
+  exportProjectZip,
   lintDocument,
   listHistory,
   personalWords,
+  projectMain,
+  projectSettingsLoad,
+  projectSettingsSave,
   importFigure,
   importFile,
   importImageBytes,
@@ -69,6 +74,7 @@ import {
   showContextMenu,
   type MenuEntry,
 } from "./ui/contextmenu";
+import { openProjectSettingsDialog } from "./ui/projectsettings";
 import { openRecentDialog, recentProjects, rememberProject } from "./ui/recent";
 import { openTableWizard } from "./ui/tablewizard";
 import { countWords, sectionSpan, statsFor } from "./ui/wordstats";
@@ -492,9 +498,10 @@ function tabMenu(path: string): MenuEntry[] {
     { label: "Reveal in Files", run: () => revealInTree(path) },
     { separator: true },
     {
-      label: "Compile this file",
+      label: mainPath === path ? "Compile (this is the main document)" : "Compile this file",
       disabled: !path.endsWith(".tex"),
       run: () => {
+        compileOverride = path;
         void openDocument(path).then(() => compile());
       },
     },
@@ -506,7 +513,14 @@ function treeMenu(path: string): MenuEntry[] {
   const isTex = /\.tex$/i.test(path);
   return [
     { label: "Open", run: () => void openDocument(path) },
-    { label: "Compile this file", disabled: !isTex, run: () => void openDocument(path).then(() => compile()) },
+    {
+      label: mainPath === path ? "Compile (main document)" : "Compile this file",
+      disabled: !isTex,
+      run: () => {
+        compileOverride = path;
+        void openDocument(path).then(() => compile());
+      },
+    },
     { separator: true },
     { label: "Copy path", run: () => copyPath(path) },
     { label: "Reveal in Files", run: () => revealInTree(path) },
@@ -749,6 +763,218 @@ function applySettings(): void {
 
 // ---------------------------------------------------------------- documents
 
+/* ------------------------------------------------------- project settings */
+
+/**
+ * Per-project settings, cached for the compile path.
+ *
+ * They live in `.latexpad/project.json` rather than in localStorage: which
+ * document is the main one is a property of the project, so it travels with the
+ * folder (and with a copy of it), not with this machine's browser storage.
+ */
+interface ProjectConfig {
+  main: string;
+  engine: string;
+  extraArgs: string;
+}
+
+const DEFAULT_PROJECT_CONFIG: ProjectConfig = { main: "", engine: "auto", extraArgs: "" };
+let projectConfig: ProjectConfig = { ...DEFAULT_PROJECT_CONFIG };
+/** Absolute path of the document Ctrl+Enter compiles, or null when unknown. */
+let mainPath: string | null = null;
+/** One-shot override: File ▸ Compile this file compiles the active document. */
+let compileOverride: string | null = null;
+/** Bumped per compile so a superseded run cannot install its PDF. */
+let compileToken = 0;
+
+/** Load `.latexpad/project.json` and resolve the main document for `root`. */
+async function loadProjectConfig(root: string): Promise<void> {
+  projectConfig = { ...DEFAULT_PROJECT_CONFIG };
+  mainPath = null;
+  try {
+    const stored = await projectSettingsLoad(root);
+    projectConfig = {
+      main: stored.main ?? "",
+      engine: stored.engine,
+      extraArgs: stored.extra_args.join(" "),
+    };
+  } catch {
+    // A missing or unreadable file means "no settings yet": the defaults compile.
+  }
+  mainPath = await projectMain(root).catch(() => null);
+}
+
+/** Which document a compile should run. */
+function compileTarget(): string | null {
+  if (compileOverride) {
+    const path = compileOverride;
+    compileOverride = null;
+    return path;
+  }
+  // The main document wins: a chapter is not a document, and compiling one
+  // produces either a fragment or the same project anyway.
+  return mainPath ?? state.activePath;
+}
+
+/** `main.tex` for messages, without the directory. */
+function describeMain(): string {
+  return mainPath ? baseName(mainPath) : "the active file";
+}
+
+/** Path relative to the project root, with forward slashes, for the dialog. */
+function relativeToRoot(path: string): string {
+  const root = state.root ?? "";
+  const prefix = root.endsWith("/") ? root : `${root}/`;
+  return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+}
+
+/* -------------------------------------------------------------- session */
+
+const SESSION_KEY = "latexpad.session.v1";
+
+interface Session {
+  root: string;
+  active: string | null;
+  tabs: string[];
+}
+
+/**
+ * Remember the open project and its tabs.
+ *
+ * Restoring a session is what separates an application from a page: the
+ * documents you were reading are still there in the morning. Only paths are
+ * stored — the text on disk is the truth, and a stale buffer must never win.
+ */
+function saveSession(): void {
+  if (!state.root) return;
+  const session: Session = {
+    root: state.root,
+    active: state.activePath,
+    tabs: state.docs.map((doc) => doc.path),
+  };
+  try {
+    localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // Storage full or disabled: a session is a convenience, not data.
+  }
+}
+
+let sessionTimer = 0;
+function scheduleSessionSave(): void {
+  clearTimeout(sessionTimer);
+  sessionTimer = window.setTimeout(saveSession, 400);
+}
+
+function readSession(): Session | null {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<Session>;
+    if (typeof parsed.root !== "string" || parsed.root === "") return null;
+    return {
+      root: parsed.root,
+      active: typeof parsed.active === "string" ? parsed.active : null,
+      tabs: Array.isArray(parsed.tabs)
+        ? parsed.tabs.filter((tab): tab is string => typeof tab === "string")
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reopen the remembered project, then its tabs.
+ *
+ * `loadProject` has already opened one document by the time this runs, so the
+ * saved tabs are opened on top of it and the saved one is activated last: the
+ * caret lands where the user left it, not on the main file.
+ */
+async function restoreSession(session: Session): Promise<void> {
+  await loadProject(session.root);
+  if (state.root !== session.root) return;
+  for (const path of session.tabs) await openDocument(path);
+  if (session.active) activate(session.active);
+  if (state.docs.length > 0) {
+    setStatus(`Reopened ${baseName(state.root)} — ${state.docs.length} tab${state.docs.length === 1 ? "" : "s"}`);
+  }
+}
+
+/* --------------------------------------------------------------- export */
+
+/** Export the project as a zip that Overleaf or arXiv will accept. */
+async function exportProject(): Promise<void> {
+  const root = state.root;
+  if (!root) {
+    setStatus("Open a project first");
+    return;
+  }
+  const dest = await save({
+    title: "Export project as…",
+    defaultPath: `${baseName(root)}.zip`,
+    filters: [{ name: "Zip archive", extensions: ["zip"] }],
+  });
+  if (typeof dest !== "string") return;
+  try {
+    const stem = mainPath ? baseName(mainPath).replace(/\.tex$/i, "") : null;
+    const report = await exportProjectZip(root, dest, stem);
+    const size = report.bytes >= 1_048_576
+      ? `${(report.bytes / 1_048_576).toFixed(1)} MB`
+      : `${Math.max(1, Math.round(report.bytes / 1024))} kB`;
+    setStatus(`Exported ${report.files} files (${size}) to ${baseName(dest)}`);
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
+/** Save the dialog's values and re-resolve the main document. */
+async function saveProjectConfig(next: ProjectConfig): Promise<void> {
+  const root = state.root;
+  if (!root) return;
+  try {
+    const extraArgs = next.extraArgs.split(/\s+/).filter(Boolean);
+    await projectSettingsSave(root, {
+      main: next.main ? next.main : null,
+      engine: next.engine,
+      extra_args: extraArgs,
+    });
+    projectConfig = { ...next, extraArgs: extraArgs.join(" ") };
+    mainPath = await projectMain(root).catch(() => null);
+    setStatus(
+      mainPath
+        ? `Project settings saved — Ctrl+Enter compiles ${baseName(mainPath)}`
+        : "Project settings saved — no main document detected yet",
+    );
+  } catch (error) {
+    setStatus(String(error));
+  }
+}
+
+/** View ▸ Project settings… */
+async function openProjectSettings(): Promise<void> {
+  const root = state.root;
+  if (!root) {
+    setStatus("Open a project first");
+    return;
+  }
+  const texFiles = state.tree
+    .filter((row) => !row.is_dir && /\.tex$/i.test(row.name))
+    .map((row) => relativeToRoot(row.path))
+    .sort((a, b) => a.localeCompare(b));
+  const available = await engineAvailability().catch(() => ({}));
+  openProjectSettingsDialog({
+    current: {
+      main: projectConfig.main || (mainPath ? relativeToRoot(mainPath) : ""),
+      engine: projectConfig.engine,
+      extraArgs: projectConfig.extraArgs,
+    },
+    texFiles,
+    detected: mainPath ? relativeToRoot(mainPath) : "",
+    available,
+    onSave: (next) => void saveProjectConfig(next),
+  });
+}
+
 async function openFolderFlow(): Promise<void> {
   const picked = await open({ directory: true, multiple: false, title: "Open a LaTeX folder" });
   if (typeof picked === "string") await loadProject(picked);
@@ -772,6 +998,8 @@ async function loadProject(root: string): Promise<void> {
     setCompileIndicator("idle");
 
     state.tree = await projectTree(root);
+    // Before picking a document: the project decides which one is the root.
+    await loadProjectConfig(root);
     // Remembered only once the folder really opened: the picker must not offer
     // a path that has since been deleted.
     rememberProject(root);
@@ -793,12 +1021,18 @@ async function loadProject(root: string): Promise<void> {
       return;
     }
 
-    // Prefer a document that actually compiles (contains \documentclass).
+    // The project's main document, then a file that declares a document class,
+    // then anything: opening a fragment in a project that has a real root is
+    // the wrong first impression.
+    const fromSettings = mainPath ? texFiles.find((row) => row.path === mainPath) : undefined;
     const preferred =
+      fromSettings ??
       texFiles.find((r) => r.name === "main.tex") ??
       (await firstRootDocument(texFiles)) ??
       texFiles[0];
     await openDocument(preferred.path);
+    ui.compileBtn.title = `Compile ${describeMain()} (Ctrl+Enter)`;
+    saveSession();
   } catch (error) {
     setStatus(String(error));
   }
@@ -837,6 +1071,7 @@ async function openDocument(path: string): Promise<void> {
 
 /** Make an already-open document the active tab (no disk access). */
 function activate(path: string): void {
+  scheduleSessionSave();
   const doc = state.docs.find((d) => d.path === path);
   if (!doc) return;
 
@@ -1137,42 +1372,46 @@ let compiling = false;
 
 async function compile(): Promise<void> {
   if (compiling) return;
-  const doc = activeDoc();
-  if (!doc) {
+  const target = compileTarget();
+  if (!target) {
     setStatus("Open a document first");
     return;
   }
-  if (doc.dirty) {
-    const saved = await saveActive({ autoCompile: false });
-    if (!saved) return;
-  }
-  if (secondPath && docFor(secondPath)?.dirty) {
-    const saved = await savePath(secondPath, { autoCompile: false });
+  // Save every buffer the engine will read, not just the one on screen: the
+  // main document is often a file the user is not looking at, and compiling a
+  // stale one silently ships yesterday's text.
+  for (const doc of [...state.docs]) {
+    if (!doc.dirty) continue;
+    const saved = await savePath(doc.path, { autoCompile: false });
     if (!saved) return;
   }
   compiling = true;
-  lastCompilePath = doc.path;
+  const token = ++compileToken;
+  lastCompilePath = target;
 
-  setStatus("Compiling…");
+  setStatus(`Compiling ${baseName(target)}…`);
   setCompileIndicator("compiling");
   ui.compileBtn.disabled = true;
   try {
-    const result: CompileResponse = await compileDocument(doc.path);
-    // The user may have switched documents while the engine ran: installing
-    // this PDF and these errors under another document showed the wrong
-    // preview and made problem rows jump into the wrong file.
-    if (state.activePath === doc.path) {
-      lastPdfPath = result.pdf_path;
-      if (result.pdf) await pdf.load(result.pdf);
-      showCompileResult(result);
-      // The document is a new PDF: keep an open find bar pointed at it.
-      if (!ui.pdfFind.hidden && ui.pdfFindInput.value.trim()) void runPdfFind();
-    }
+    const result: CompileResponse = await compileDocument(target, {
+      engine: projectConfig.engine,
+      extraArgs: projectConfig.extraArgs.split(/\s+/).filter(Boolean),
+    });
+    // A newer compile started, or the project was closed while this one ran:
+    // its PDF is not the document on screen any more.
+    if (token !== compileToken) return;
+    lastPdfPath = result.pdf_path;
+    if (result.pdf) await pdf.load(result.pdf);
+    showCompileResult(result);
+    // The document is a new PDF: keep an open find bar pointed at it.
+    if (!ui.pdfFind.hidden && ui.pdfFindInput.value.trim()) void runPdfFind();
     setStatus(
-      result.ok ? `Compiled in ${result.duration_ms} ms` : `Compile failed — ${describeCompile(parseCompileLog(result.log), false)}`,
+      result.ok
+        ? `Compiled ${baseName(target)} in ${result.duration_ms} ms`
+        : `Compile failed — ${describeCompile(parseCompileLog(result.log), false)}`,
     );
   } catch (error) {
-    if (state.activePath === doc.path) {
+    if (token === compileToken) {
       setStatus(String(error));
       setCompileIndicator("error", "Compile failed");
     }
@@ -1579,7 +1818,13 @@ function showSettings(): void {
   openModal("Settings", (body) => {
     const makeToggle = (
       label: string,
-      key: "showTabs" | "equationPreview" | "autoCompileOnSave" | "autoComplete" | "autoSave",
+      key:
+        | "showTabs"
+        | "equationPreview"
+        | "autoCompileOnSave"
+        | "autoComplete"
+        | "autoSave"
+        | "reopenLast",
     ) => {
       const row = document.createElement("label");
       row.className = "setting-row";
@@ -1602,6 +1847,7 @@ function showSettings(): void {
       makeToggle("Tab autocomplete", "autoComplete"),
       // Saving and edits both rebuild, so the label says what it does.
       makeToggle("Compile automatically", "autoCompileOnSave"),
+      makeToggle("Reopen the last project on launch", "reopenLast"),
       makeToggle("Save automatically", "autoSave"),
     );
 
@@ -1761,6 +2007,8 @@ function buildMenus(): Menu[] {
         { label: "Save PDF as…", run: () => void savePdfAs() },
         { label: "Print…", run: () => void printPdf() },
         { separator: true },
+        { label: "Project settings…", run: () => void openProjectSettings() },
+        { label: "Export project as .zip…", run: () => void exportProject() },
         { label: "Show version history…", run: () => void showHistory() },
         { label: "Word count…", run: showWordCount },
         { label: "Settings…", run: showSettings },
@@ -3473,8 +3721,16 @@ async function boot(): Promise<void> {
   ui.engineStatus.textContent = await engineStatus().catch(() => "no engine found");
 
   const folder = await invokeInitialFolder();
-  if (folder) await loadProject(folder);
-  else setStatus("Ready — open a folder");
+  if (folder) {
+    await loadProject(folder);
+  } else {
+    // No folder on the command line: the remembered project is what the user
+    // was working on, and reopening it is the difference between an app and a
+    // page. The setting exists so that "start empty" stays possible.
+    const session = state.settings.reopenLast ? readSession() : null;
+    if (session) await restoreSession(session);
+    else setStatus("Ready — open a folder");
+  }
 
   // Two frames after the first paint: the content is there, the theme is
   // applied, and only now is the window shown and its saved geometry restored.
@@ -4511,6 +4767,57 @@ async function runUiProbe(outputPath: string): Promise<void> {
       };
     });
 
+    // ---- 11c0. the window keeps its rounded corners under the overlays
+    await guard("windowCorners", async () => {
+      const shell = document.getElementById("app");
+      if (!shell) throw new Error("no app shell");
+      const radiusOf = (node: Element | null): string =>
+        node ? getComputedStyle(node).borderTopLeftRadius : "missing";
+
+      const appRadius = radiusOf(shell);
+
+      // The palette is `position: fixed`, so it escapes the `overflow: hidden`
+      // that rounds everything else: it has to round itself or it squares off
+      // the window.
+      await showPalette();
+      await wait(160);
+      const paletteVisible = !ui.palette.hidden;
+      const paletteRadius = radiusOf(ui.palette);
+      palette.close();
+      await wait(120);
+
+      showSettings();
+      await wait(160);
+      const modalNode = document.querySelector<HTMLElement>(".modal");
+      const modalRadius = radiusOf(modalNode);
+      closeModal();
+      await wait(160);
+
+      // A maximised window has square corners, and the overlays must follow.
+      document.body.classList.add("maximized");
+      await wait(60);
+      const maxApp = radiusOf(shell);
+      showPalette();
+      await wait(120);
+      const maxPalette = radiusOf(ui.palette);
+      palette.close();
+      document.body.classList.remove("maximized");
+      await wait(60);
+
+      report.windowCorners = {
+        appRadius,
+        paletteVisible,
+        paletteRadius,
+        modalRadius,
+        paletteMatches: paletteRadius === appRadius,
+        modalMatches: modalRadius === appRadius,
+        maximizedApp: maxApp,
+        maximizedPalette: maxPalette,
+        maximizedSquare: maxApp === "0px" && maxPalette === "0px",
+        restored: radiusOf(shell) === appRadius,
+      };
+    });
+
     // ---- 11c2. the bottom strip holds one panel at a time
     await guard("onePanel", async () => {
       const snap = () => ({
@@ -4592,6 +4899,153 @@ async function runUiProbe(outputPath: string): Promise<void> {
       await savePath(doc.path, { autoCompile: false });
       await wait(900);
       setGrammarPanelVisible(false);
+    });
+
+    // ---- 11c4. the project decides which document compiles
+    await guard("mainDocument", async () => {
+      const root = state.root;
+      if (!root) throw new Error("no project open");
+      const detected = mainPath ? (mainPath.split("/").pop() ?? "") : "";
+
+      // body.tex is a fragment — no \documentclass — so compiling it alone
+      // cannot produce a PDF. The project's main document has to win.
+      await openDocument(`${root}/body.tex`);
+      const activeBefore = activeDoc()?.path.split("/").pop() ?? "";
+      const targetName = compileTarget()?.split("/").pop() ?? "";
+
+      await compileIdle();
+      await compile();
+      await compileIdle();
+      const compiledName = lastCompilePath ? (lastCompilePath.split("/").pop() ?? "") : "";
+      const pdfReady = Boolean(lastPdfPath);
+
+      // A saved main document is consulted, and asking for the fragment really
+      // moves the target: the selection is the thing under test here, not
+      // whether a fragment compiles.
+      await projectSettingsSave(root, { main: "body.tex", engine: "auto", extra_args: [] });
+      await loadProjectConfig(root);
+      const overridden = compileTarget()?.split("/").pop() ?? "";
+      await projectSettingsSave(root, { main: null, engine: "auto", extra_args: [] });
+      await loadProjectConfig(root);
+      const afterReset = compileTarget()?.split("/").pop() ?? "";
+
+      report.mainDocument = {
+        detected,
+        activeBefore,
+        targetName,
+        compiledName,
+        pdfReady,
+        overridden,
+        afterReset,
+      };
+    });
+
+    // ---- 11c5. export the project as a zip Overleaf would accept
+    await guard("exportZip", async () => {
+      const root = state.root;
+      if (!root) throw new Error("no project open");
+      const dest = `${root}/../export-probe.zip`;
+      const stem = mainPath ? (mainPath.split("/").pop() ?? "").replace(/\.tex$/i, "") : null;
+      const result = await exportProjectZip(root, dest, stem);
+      const size = await pathSize(dest);
+      // `bytes` is the uncompressed total; the zip on disk carries a header per
+      // entry, so on a project of tiny text files it can be *larger*. Report
+      // both rather than assert a relationship that does not hold.
+      report.exportZip = {
+        files: result.files,
+        uncompressed: result.bytes,
+        zipOnDisk: size,
+        written: size > 0,
+        dest: dest.split("/").pop(),
+      };
+    });
+
+    // ---- 11c6. the project settings dialog, themed and saved
+    await guard("projectSettings", async () => {
+      const root = state.root;
+      if (!root) throw new Error("no project open");
+
+      // The dialog draws with the same tokens as the rest of the shell: compare
+      // its background against a swatch painted with var(--panel).
+      const swatch = document.createElement("div");
+      swatch.style.cssText = "position:absolute;left:-9999px;top:0;width:10px;height:10px";
+      swatch.style.background = "var(--panel)";
+      document.body.append(swatch);
+      const panelColor = getComputedStyle(swatch).backgroundColor;
+      swatch.remove();
+
+      await openProjectSettings();
+      await wait(260);
+      const modal = document.querySelector<HTMLElement>(".modal");
+      const card = document.querySelector<HTMLElement>(".modal-card");
+      if (!modal || !card) throw new Error("the settings dialog did not open");
+
+      const selects = [...modal.querySelectorAll<HTMLSelectElement>("select.field-input")];
+      const args = modal.querySelector<HTMLInputElement>("input.field-input");
+      const engineOptions = selects[1] ? [...selects[1].options].map((o) => o.value) : [];
+      const disabled = selects[1]
+        ? [...selects[1].options].filter((o) => o.disabled).map((o) => o.value)
+        : [];
+      const opensWithCurrent = selects[1]?.value ?? "";
+
+      // Save a real change through the dialog's own button.
+      const pick = engineOptions.find((value) => value !== "auto" && !disabled.includes(value));
+      if (args) args.value = "-shell-escape";
+      if (selects[1] && pick) selects[1].value = pick;
+      modal.querySelector<HTMLButtonElement>(".btn.primary")?.click();
+      await wait(320);
+
+      const stored = await projectSettingsLoad(root);
+      const closed = !document.querySelector(".modal:not([hidden])");
+
+      report.projectSettings = {
+        mainOptions: selects[0]?.options.length ?? 0,
+        engineOptions,
+        disabled,
+        opensWithCurrent,
+        argsField: Boolean(args),
+        cardBackground: getComputedStyle(card).backgroundColor,
+        panelToken: panelColor,
+        themed: getComputedStyle(card).backgroundColor === panelColor,
+        textTokenReads: getComputedStyle(card).color !== getComputedStyle(document.body).backgroundColor,
+        storedEngine: stored.engine,
+        storedArgs: stored.extra_args,
+        saved: stored.engine === (pick ?? "auto") && stored.extra_args.includes("-shell-escape"),
+        closedAfterSave: closed,
+      };
+
+      // Leave the project as it was found: automatic engine, no extra flags.
+      await projectSettingsSave(root, { main: null, engine: "auto", extra_args: [] });
+      await loadProjectConfig(root);
+    });
+
+    // ---- 11c7. the session reopens the project it left
+    await guard("session", async () => {
+      const root = state.root;
+      if (!root) throw new Error("no project open");
+      const tabsBefore = state.docs.map((doc) => doc.path);
+      const activeBefore = state.activePath;
+      saveSession();
+      const stored = readSession();
+      const roundTrips =
+        stored !== null &&
+        stored.root === root &&
+        stored.active === activeBefore &&
+        stored.tabs.length === tabsBefore.length;
+
+      if (stored) await restoreSession(stored);
+      await wait(120);
+      const tabsAfter = state.docs.map((doc) => doc.path);
+
+      report.session = {
+        roundTrips,
+        tabs: tabsBefore.length,
+        stored: stored?.tabs.length ?? 0,
+        afterRestore: tabsAfter.length,
+        sameTabs: tabsBefore.every((path) => tabsAfter.includes(path)),
+        activeAfter: state.activePath ? (state.activePath.split("/").pop() ?? "") : null,
+        activeMatches: state.activePath === activeBefore,
+      };
     });
 
     // ---- 11d. context menus
@@ -4761,6 +5215,7 @@ async function runUiProbe(outputPath: string): Promise<void> {
         modalTransition: modal ? getComputedStyle(modal).transitionDuration : null,
         paletteTransition: getComputedStyle(paletteBackdrop).transitionDuration,
         dropdownTransition,
+        sidebarTransition: getComputedStyle(ui.sidebar).transitionDuration,
         menuVisibleAt: Math.round(visibleAt),
         menuVisible,
         overscroll: getComputedStyle(document.documentElement).overscrollBehavior,
@@ -5212,6 +5667,21 @@ async function runDebugHarness(): Promise<void> {
     const hit = flags.find((f) => f.startsWith(`${name}:`));
     return hit ? hit.slice(name.length + 1) : null;
   };
+  const bootValue = flagValue("bootprobe");
+  if (bootValue !== null) {
+    // Prove the session restore by relaunching the app with no folder
+    // argument and reading back what it opened. Waiting past the first paint
+    // is the point: the restore happens during boot, not on demand.
+    window.setTimeout(() => {
+      const report = {
+        root: state.root ? (state.root.split("/").pop() ?? state.root) : null,
+        tabs: state.docs.map((doc) => doc.path.split("/").pop() ?? ""),
+        active: state.activePath ? (state.activePath.split("/").pop() ?? "") : null,
+        status: ui.status.textContent,
+      };
+      void saveDocument(bootValue, JSON.stringify(report, null, 2)).finally(() => reportProbe("bootprobe done"));
+    }, 1600);
+  }
   if (has("compile")) void compile();
   if (has("grammar")) setGrammarPanelVisible(true);
   // Theme checks: `light` / `dark` pick the default pair, `theme:<id>` any one.

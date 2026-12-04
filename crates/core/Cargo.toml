@@ -12,3 +12,7 @@ harper-core = "3.2"
 flate2 = "1"
 # Serialisation for diagnostics sent to the UI layer.
 serde = { version = "1", features = ["derive"] }
+# ZIP container for project export. Same version and features Harper already
+# links, so this adds no build cost; see `export.rs` for why the writer is not
+# hand-rolled.
+zip = { version = "8", default-features = false, features = ["deflate"] }

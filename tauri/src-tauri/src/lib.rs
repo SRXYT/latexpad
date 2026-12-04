@@ -16,7 +16,9 @@ use latexpad_core::latex_lint::{self, Diagnostic};
 use latexpad_core::assets::{self, ImportedAsset};
 use latexpad_core::bib::{self, BibEntry};
 use latexpad_core::outline::{self, OutlineEntry};
+use latexpad_core::export;
 use latexpad_core::project::{self, DocEntry};
+use latexpad_core::project_settings::{self, ProjectSettings};
 use latexpad_core::replace::{self, ReplaceOutcome};
 use latexpad_core::search::{self, SearchHit};
 use latexpad_core::synctex::{ForwardHit, ReverseHit, SyncTeX};
@@ -178,15 +180,31 @@ fn remove_personal_word(word: String, state: tauri::State<'_, AppState>) -> Vec<
 }
 
 /// Compile the document, cache its SyncTeX index, and return the PDF as base64.
+/// Engine options as the frontend sends them (`extraArgs` in JSON).
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompileRequest {
+    engine: Option<String>,
+    extra_args: Option<Vec<String>>,
+}
+
 #[tauri::command]
 async fn compile_document(
     path: String,
+    options: Option<CompileRequest>,
     state: tauri::State<'_, AppState>,
 ) -> Result<CompileResponse, String> {
     let root = PathBuf::from(path);
-    let output = tauri::async_runtime::spawn_blocking(move || compiler::compile(&root))
-        .await
-        .map_err(|e| e.to_string())??;
+    let request = options.unwrap_or_default();
+    let compile_options = compiler::CompileOptions {
+        engine: compiler::EngineChoice::parse(request.engine.as_deref().unwrap_or("auto")),
+        extra_args: request.extra_args.unwrap_or_default(),
+    };
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        compiler::compile_with(&root, &compile_options)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     let has_synctex = output.synctex.is_some();
     if let Ok(mut guard) = state.synctex.lock() {
@@ -206,6 +224,63 @@ async fn compile_document(
         pdf_path,
         has_synctex,
     })
+}
+
+/// Per-project settings: which document is the main one, which engine, what else
+/// to pass. Stored in the project so it travels with the folder.
+#[tauri::command]
+fn project_settings_load(root: String) -> ProjectSettings {
+    project_settings::load(Path::new(&root))
+}
+
+#[tauri::command]
+fn project_settings_save(root: String, settings: ProjectSettings) -> Result<(), String> {
+    project_settings::save(Path::new(&root), &settings)
+}
+
+/// The document Ctrl+Enter compiles: the saved main file if it still exists,
+/// else the one that declares a document class.
+#[tauri::command]
+fn project_main(root: String) -> Option<String> {
+    let root = Path::new(&root);
+    project_settings::resolve_main(root, &project_settings::load(root))
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Export the project as a zip Overleaf or arXiv will accept.
+#[tauri::command]
+fn project_export_zip(
+    root: String,
+    dest: String,
+    main_stem: Option<String>,
+) -> Result<export::ExportReport, String> {
+    export::export_zip(
+        Path::new(&root),
+        Path::new(&dest),
+        &export::ExportOptions { main_stem },
+    )
+}
+
+/// Which engine *binaries* this machine can run, keyed by binary name.
+///
+/// Keyed by binary rather than by engine id because the three latexmk flavours
+/// are one binary: the settings dialog maps `latexmk-xelatex` to `latexmk` and
+/// disables the option when that binary is missing, instead of hiding it.
+#[tauri::command]
+fn engine_availability() -> std::collections::HashMap<String, bool> {
+    use compiler::EngineChoice;
+    [
+        ("tectonic", EngineChoice::Tectonic),
+        ("latexmk", EngineChoice::Latexmk),
+    ]
+    .into_iter()
+    .map(|(name, choice)| {
+        (
+            name.to_string(),
+            compiler::find_engine_for(choice).is_ok(),
+        )
+    })
+    .collect()
 }
 
 /// Extract an Overleaf-style archive into the project root.
@@ -720,6 +795,11 @@ pub fn run() {
             save_document,
             lint_document,
             compile_document,
+            project_settings_load,
+            project_settings_save,
+            project_main,
+            project_export_zip,
+            engine_availability,
             sync_forward,
             sync_reverse,
             engine_status,

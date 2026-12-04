@@ -18,6 +18,8 @@
   --accent: #2f6fed;
   --accent-text: #ffffff;
   --selection: #ffe58a;
+  /* The window's corner radius, shared by #app and the full-window overlays. */
+  --window-radius: 10px;
   --error: #b3261e;
   /* Grammar-warning tint: the middle ground between chrome grey and error red. */
   --warn: #b45309;
@@ -93,10 +95,28 @@ body {
   /* The window is undecorated and transparent, so the app paints its own
      surface — and rounds it, like a GTK window with client-side decoration. */
   background: var(--bg);
-  border-radius: 10px;
+  border-radius: var(--window-radius);
   overflow: hidden;
 }
 body.maximized #app {
+  border-radius: 0;
+}
+
+/*
+ * Full-window overlays repaint the same corner.
+ *
+ * `.palette-backdrop` and `.modal` are `position: fixed`, which escapes the
+ * `overflow: hidden` that clips everything else to the window's radius — so
+ * opening the palette painted a square over the rounded corners and the window
+ * looked undecorated again. Rounding the overlays themselves keeps the corner
+ * transparent with whatever is behind it.
+ */
+.modal,
+.palette-backdrop {
+  border-radius: var(--window-radius);
+}
+body.maximized .modal,
+body.maximized .palette-backdrop {
   border-radius: 0;
 }
 
@@ -1111,7 +1131,9 @@ body.maximized #app {
   background: var(--panel);
   border-right: 1px solid var(--border);
   overflow: hidden;
-  transition: flex-basis 0.18s ease, width 0.18s ease, opacity 0.18s ease;
+  /* No transition: the sidebar is a panel, not a slide. A 180 ms ease on a
+     control people press constantly reads as lag, and every other surface in
+     the app already appears in one frame. */
 }
 .sidebar.collapsed {
   flex-basis: 0;
@@ -1974,6 +1996,17 @@ body.maximized #app {
 .theme-name {
   padding: 0 2px 1px;
   font-size: 12px;
+}
+
+/* Project settings: a missing engine is a warning, not an error — the file is
+   still saved, and the next compile says so in its own words. */
+.project-settings-warning {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--error);
+}
+.project-settings-warning[hidden] {
+  display: none;
 }
 
 .theme-select {

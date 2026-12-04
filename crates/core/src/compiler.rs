@@ -23,6 +23,60 @@ pub enum EngineKind {
     Latexmk,
 }
 
+/// Which engine the user asked for.
+///
+/// `latexmk` drives pdfLaTeX by default, but a thesis with `fontspec` needs
+/// XeLaTeX and one with Lua callbacks needs LuaLaTeX — asking latexmk for the
+/// right one is far more reliable than discovering a bare `xelatex` binary and
+/// reproducing latexmk's multi-pass logic ourselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EngineChoice {
+    #[default]
+    Auto,
+    Tectonic,
+    Latexmk,
+    LatexmkXe,
+    LatexmkLua,
+}
+
+impl EngineChoice {
+    /// Parse the value stored in `project.json`. An unknown string is `Auto`
+    /// rather than an error: the settings file can outlive a renamed option,
+    /// and a document still has to compile.
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "tectonic" => Self::Tectonic,
+            "latexmk" => Self::Latexmk,
+            "latexmk-xelatex" => Self::LatexmkXe,
+            "latexmk-lualatex" => Self::LatexmkLua,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Tectonic => "tectonic",
+            Self::Latexmk => "latexmk",
+            Self::LatexmkXe => "latexmk-xelatex",
+            Self::LatexmkLua => "latexmk-lualatex",
+        }
+    }
+
+    /// True for every choice that latexmk can serve, whatever its flavour.
+    pub fn is_latexmk(self) -> bool {
+        matches!(self, Self::Latexmk | Self::LatexmkXe | Self::LatexmkLua)
+    }
+}
+
+/// What to pass to the engine, beyond the document itself.
+#[derive(Debug, Clone, Default)]
+pub struct CompileOptions {
+    pub engine: EngineChoice,
+    /// Passed through verbatim, e.g. `-shell-escape`.
+    pub extra_args: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Engine {
     pub kind: EngineKind,
@@ -45,7 +99,55 @@ pub struct CompileOutput {
 }
 
 /// Locate a usable engine, or explain what to install.
+///
+/// The automatic order is Tectonic first: it fetches only the packages a
+/// document needs, so a fresh machine can compile without a 3 GB TeX Live.
 pub fn find_engine() -> Result<Engine, String> {
+    find_named("tectonic", EngineKind::Tectonic)
+        .or_else(|_| find_named("latexmk", EngineKind::Latexmk))
+        .map_err(|_| {
+            "No LaTeX engine found. Install Tectonic (https://tectonic-typesetting.github.io) \
+         or set LATEXPAD_TECTONIC to the path of the tectonic binary."
+                .to_string()
+        })
+}
+
+/// The engine the user asked for. A choice that is not installed is an error
+/// naming that engine, not a silent fallback: compiling with a different engine
+/// than the one in the project's settings would produce a PDF that disagrees
+/// with the settings the user can see.
+pub fn find_engine_for(choice: EngineChoice) -> Result<Engine, String> {
+    resolve_choice(choice, find_named)
+}
+
+/// The choice-to-binary mapping, with the lookup injected so the error message
+/// can be tested on a machine that does have an engine installed.
+fn resolve_choice(
+    choice: EngineChoice,
+    lookup: impl Fn(&str, EngineKind) -> Result<Engine, String>,
+) -> Result<Engine, String> {
+    match choice {
+        EngineChoice::Auto => lookup("tectonic", EngineKind::Tectonic)
+            .or_else(|_| lookup("latexmk", EngineKind::Latexmk))
+            .map_err(|_| {
+                "No LaTeX engine found. Install Tectonic (https://tectonic-typesetting.github.io) \
+                 or set LATEXPAD_TECTONIC to the path of the tectonic binary."
+                    .to_string()
+            }),
+        EngineChoice::Tectonic => lookup("tectonic", EngineKind::Tectonic).map_err(|_| {
+            "Tectonic is selected in the project settings but is not installed.".to_string()
+        }),
+        EngineChoice::Latexmk | EngineChoice::LatexmkXe | EngineChoice::LatexmkLua => {
+            lookup("latexmk", EngineKind::Latexmk).map_err(|_| {
+                "latexmk is selected in the project settings but is not installed.".to_string()
+            })
+        }
+    }
+}
+
+/// Find one engine by binary name: environment override, then `PATH`, then the
+/// usual install locations.
+fn find_named(name: &str, kind: EngineKind) -> Result<Engine, String> {
     let exe = |name: &str| -> String {
         if cfg!(windows) {
             format!("{name}.exe")
@@ -53,32 +155,20 @@ pub fn find_engine() -> Result<Engine, String> {
             name.to_string()
         }
     };
-
-    // 1. Explicit overrides.
-    for (var, kind) in [
-        ("LATEXPAD_TECTONIC", EngineKind::Tectonic),
-        ("LATEXPAD_LATEXMK", EngineKind::Latexmk),
-    ] {
-        if let Some(p) = std::env::var_os(var) {
-            let path = PathBuf::from(p);
-            if path.is_file() {
-                return Ok(Engine { kind, path });
-            }
+    let override_var = match kind {
+        EngineKind::Tectonic => "LATEXPAD_TECTONIC",
+        EngineKind::Latexmk => "LATEXPAD_LATEXMK",
+    };
+    if let Some(p) = std::env::var_os(override_var) {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Ok(Engine { kind, path });
         }
     }
 
-    // 2. PATH lookup.
-    let definitions = [
-        ("tectonic", EngineKind::Tectonic),
-        ("latexmk", EngineKind::Latexmk),
-    ];
-    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-
-    for (name, kind) in definitions {
-        let file = exe(name);
-        for dir in &path_dirs {
+    let file = exe(name);
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(&file);
             if is_executable(&candidate) {
                 return Ok(Engine {
@@ -89,45 +179,77 @@ pub fn find_engine() -> Result<Engine, String> {
         }
     }
 
-    // 3. Common install locations (best effort; missing ones are skipped).
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut candidates: Vec<(PathBuf, EngineKind)> = vec![
-        (
-            PathBuf::from("/usr/local/bin/tectonic"),
-            EngineKind::Tectonic,
-        ),
-        (
-            PathBuf::from("/opt/homebrew/bin/tectonic"),
-            EngineKind::Tectonic,
-        ),
-        (PathBuf::from("/usr/bin/tectonic"), EngineKind::Tectonic),
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from(format!("/usr/local/bin/{name}")),
+        PathBuf::from(format!("/opt/homebrew/bin/{name}")),
+        PathBuf::from(format!("/usr/bin/{name}")),
     ];
     if let Some(home) = home {
-        candidates.push((home.join(".cargo/bin/tectonic"), EngineKind::Tectonic));
-        candidates.push((home.join(".local/bin/tectonic"), EngineKind::Tectonic));
+        candidates.push(home.join(format!(".cargo/bin/{name}")));
+        candidates.push(home.join(format!(".local/bin/{name}")));
     }
     if cfg!(windows) {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            candidates.push((
-                PathBuf::from(local).join("Programs/tectonic/tectonic.exe"),
-                EngineKind::Tectonic,
-            ));
+            candidates.push(PathBuf::from(local).join(format!("Programs/{name}/{name}.exe")));
         }
     }
-    for (candidate, kind) in candidates {
-        if is_executable(&candidate) {
-            return Ok(Engine {
-                kind,
-                path: candidate,
-            });
-        }
-    }
+    candidates
+        .into_iter()
+        .find(|candidate| is_executable(candidate))
+        .map(|path| Ok(Engine { kind, path }))
+        .unwrap_or_else(|| Err(format!("{name} not found")))
+}
 
-    Err(
-        "No LaTeX engine found. Install Tectonic (https://tectonic-typesetting.github.io) \
-         or set LATEXPAD_TECTONIC to the path of the tectonic binary."
-            .to_string(),
-    )
+/// The engine's command line, as a pure function so the flags can be tested on
+/// a machine with no TeX installed.
+///
+/// Extra arguments go before the file name: both engines treat the last bare
+/// argument as the document, so anything after it would be parsed as another.
+fn engine_args(
+    kind: EngineKind,
+    choice: EngineChoice,
+    file_name: &std::ffi::OsStr,
+    outdir: &Path,
+    extra: &[String],
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    match kind {
+        EngineKind::Tectonic => {
+            args.push("-X".into());
+            args.push("compile".into());
+            // Emit .synctex.gz next to the PDF for bidirectional jumps.
+            args.push("--synctex".into());
+            // Keep the .log so we can show real TeX diagnostics.
+            args.push("--keep-logs".into());
+            args.push("--outdir".into());
+            args.push(outdir.as_os_str().to_os_string());
+            for arg in extra {
+                args.push(arg.into());
+            }
+            args.push(file_name.to_os_string());
+        }
+        EngineKind::Latexmk => {
+            args.push(
+                match choice {
+                    EngineChoice::LatexmkXe => "-xelatex",
+                    EngineChoice::LatexmkLua => "-lualatex",
+                    // `-pdf` is latexmk's default, but say it: a project that
+                    // switches back from XeLaTeX must not keep xelatex.
+                    _ => "-pdf",
+                }
+                .into(),
+            );
+            args.push("-interaction=nonstopmode".into());
+            args.push("-synctex=1".into());
+            args.push(format!("-outdir={}", outdir.display()).into());
+            for arg in extra {
+                args.push(arg.into());
+            }
+            args.push(file_name.to_os_string());
+        }
+    }
+    args
 }
 
 /// A file counts as executable if it exists; on Unix we also check the mode bit.
@@ -149,10 +271,22 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// Compile `root` into `<project>/.latexpad/`, returning the PDF bytes and
-/// the parsed SyncTeX index.
+/// Compile with the automatic engine and no extra arguments.
 pub fn compile(root: &Path) -> Result<CompileOutput, String> {
-    let engine = find_engine()?;
+    compile_with(root, &CompileOptions::default())
+}
+
+/// Compile `root` into `<project>/.latexpad/`, returning the PDF bytes and the
+/// parsed SyncTeX index.
+///
+/// The build directory stays `.latexpad` whatever the settings say: it is the
+/// app's own scratch space (PDF, log, SyncTeX all land there and the preview
+/// reads them from there), so a user-chosen output directory would only mean
+/// two places to look. The document's *directory* is the working directory, so
+/// `\input{chapters/x}` and `\includegraphics{figures/y}` resolve the same way
+/// the author wrote them.
+pub fn compile_with(root: &Path, options: &CompileOptions) -> Result<CompileOutput, String> {
+    let engine = find_engine_for(options.engine)?;
     let project_dir = root
         .parent()
         .ok_or_else(|| "Document has no parent directory".to_string())?;
@@ -164,29 +298,18 @@ pub fn compile(root: &Path) -> Result<CompileOutput, String> {
         .ok_or_else(|| "Document has no file name".to_string())?;
 
     let started = Instant::now();
-    let output = match engine.kind {
-        EngineKind::Tectonic => Command::new(&engine.path)
-            .current_dir(project_dir)
-            .arg("-X")
-            .arg("compile")
-            .arg(file_name)
-            // Emit .synctex.gz next to the PDF for bidirectional jumps.
-            .arg("--synctex")
-            // Keep the .log so we can show real TeX diagnostics.
-            .arg("--keep-logs")
-            .arg("--outdir")
-            .arg(&outdir)
-            .output(),
-        EngineKind::Latexmk => Command::new(&engine.path)
-            .current_dir(project_dir)
-            .arg("-pdf")
-            .arg("-interaction=nonstopmode")
-            .arg("-synctex=1")
-            .arg(format!("-outdir={}", outdir.display()))
-            .arg(file_name)
-            .output(),
-    }
-    .map_err(|e| format!("failed to run {}: {e}", engine.path.display()))?;
+    let args = engine_args(
+        engine.kind,
+        options.engine,
+        file_name,
+        &outdir,
+        &options.extra_args,
+    );
+    let output = Command::new(&engine.path)
+        .current_dir(project_dir)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", engine.path.display()))?;
 
     let duration_ms = started.elapsed().as_millis();
 
@@ -226,9 +349,15 @@ pub fn compile(root: &Path) -> Result<CompileOutput, String> {
     Ok(CompileOutput {
         ok,
         log,
-        engine: match engine.kind {
-            EngineKind::Tectonic => format!("tectonic ({})", engine.path.display()),
-            EngineKind::Latexmk => format!("latexmk ({})", engine.path.display()),
+        engine: match (engine.kind, options.engine) {
+            (EngineKind::Tectonic, _) => format!("tectonic ({})", engine.path.display()),
+            (EngineKind::Latexmk, EngineChoice::LatexmkXe) => {
+                format!("latexmk xelatex ({})", engine.path.display())
+            }
+            (EngineKind::Latexmk, EngineChoice::LatexmkLua) => {
+                format!("latexmk lualatex ({})", engine.path.display())
+            }
+            (EngineKind::Latexmk, _) => format!("latexmk ({})", engine.path.display()),
         },
         duration_ms,
         pdf_path: pdf.as_ref().map(|_| pdf_path.clone()),
@@ -240,6 +369,105 @@ pub fn compile(root: &Path) -> Result<CompileOutput, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The flags are the part that can be wrong on a machine with no TeX, so
+    /// they are tested as a pure function.
+    #[test]
+    fn latexmk_flags_follow_the_requested_engine() {
+        let outdir = Path::new("/tmp/build");
+        let file = std::ffi::OsStr::new("main.tex");
+        let flags = |choice| {
+            engine_args(EngineKind::Latexmk, choice, file, outdir, &[])
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert!(flags(EngineChoice::Latexmk).contains(&"-pdf".to_string()));
+        assert!(flags(EngineChoice::LatexmkXe).contains(&"-xelatex".to_string()));
+        assert!(flags(EngineChoice::LatexmkLua).contains(&"-lualatex".to_string()));
+        assert!(!flags(EngineChoice::LatexmkXe).contains(&"-pdf".to_string()));
+
+        // SyncTeX and non-stop mode are not optional: the preview and the
+        // problem list both depend on them.
+        let pdf = flags(EngineChoice::Latexmk);
+        assert!(pdf.contains(&"-synctex=1".to_string()));
+        assert!(pdf.contains(&"-interaction=nonstopmode".to_string()));
+        assert!(pdf.contains(&"-outdir=/tmp/build".to_string()));
+    }
+
+    #[test]
+    fn extra_arguments_are_passed_through_before_the_file() {
+        let outdir = Path::new("/tmp/build");
+        let file = std::ffi::OsStr::new("main.tex");
+        let extra = vec!["-shell-escape".to_string()];
+        for kind in [EngineKind::Latexmk, EngineKind::Tectonic] {
+            let args = engine_args(kind, EngineChoice::Auto, file, outdir, &extra);
+            let rendered: Vec<String> = args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                rendered.iter().any(|arg| arg == "-shell-escape"),
+                "{kind:?} dropped the extra argument: {rendered:?}"
+            );
+            assert_eq!(
+                rendered.last().map(String::as_str),
+                Some("main.tex"),
+                "the document must be the last argument: {rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tectonic_keeps_synctex_and_an_outdir() {
+        let outdir = Path::new("/tmp/build");
+        let args = engine_args(
+            EngineKind::Tectonic,
+            EngineChoice::Tectonic,
+            std::ffi::OsStr::new("thesis.tex"),
+            outdir,
+            &[],
+        );
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(rendered[..2], ["-X", "compile"]);
+        assert!(rendered.contains(&"--synctex".to_string()));
+        assert!(rendered.contains(&"/tmp/build".to_string()));
+    }
+
+    #[test]
+    fn an_unknown_engine_setting_means_automatic() {
+        assert_eq!(EngineChoice::parse("tectonic"), EngineChoice::Tectonic);
+        assert_eq!(
+            EngineChoice::parse("latexmk-xelatex"),
+            EngineChoice::LatexmkXe
+        );
+        assert_eq!(
+            EngineChoice::parse("LaTeXmk-LuaLaTeX"),
+            EngineChoice::LatexmkLua
+        );
+        // A settings file can outlive an option that was renamed or removed.
+        assert_eq!(EngineChoice::parse("nonesuch"), EngineChoice::Auto);
+        assert_eq!(EngineChoice::parse(""), EngineChoice::Auto);
+        assert_eq!(EngineChoice::Auto.as_str(), "auto");
+    }
+
+    #[test]
+    fn a_missing_engine_is_named_in_the_error() {
+        // The lookup is injected, so this holds whether or not the machine has
+        // TeX installed: a settings file naming an engine that is missing must
+        // say which engine, not fall back silently.
+        let none = |_: &str, _: EngineKind| Err::<Engine, String>("not installed".to_string());
+        let latexmk = resolve_choice(EngineChoice::LatexmkXe, none).unwrap_err();
+        assert!(latexmk.contains("latexmk"), "{latexmk}");
+        let tectonic = resolve_choice(EngineChoice::Tectonic, none).unwrap_err();
+        assert!(tectonic.contains("Tectonic"), "{tectonic}");
+        let automatic = resolve_choice(EngineChoice::Auto, none).unwrap_err();
+        assert!(automatic.contains("No LaTeX engine found"), "{automatic}");
+    }
 
     /// End-to-end backend check: write a small document, compile it, and make
     /// sure the PDF and SyncTeX index are usable. Skipped automatically when no
