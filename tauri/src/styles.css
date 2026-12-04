@@ -2899,14 +2899,18 @@ div.cm-panel.cm-search::after {
   font-size: 11.5px;
 }
 .recent-remove {
+  /* Layout only: `.btn.tiny.ghost` already supplies the chip's shape and
+     colours, so the row's own button and this one stay one design. Visible at
+     rest, because an action that only appears on hover is an action nobody
+     finds. */
   flex: 0 0 auto;
-  padding: 1px 6px;
-  border-radius: 6px;
-  color: var(--muted);
+  margin-left: 4px;
+  padding: 1px 8px;
   font-size: 11px;
 }
 .recent-remove:hover {
   color: var(--error);
+  border-color: var(--error);
 }
 .recent-empty {
   margin: 0;

@@ -4133,6 +4133,42 @@ async function runUiProbe(outputPath: string): Promise<void> {
       };
     });
 
+    // ---- 11b2. the recent dialog's Remove chip uses the app's own button
+    await guard("recentStyle", async () => {
+      if (state.root) rememberProject(state.root);
+      openRecentDialog(() => {});
+      await wait(150);
+      const read = (node: Element | null) => {
+        if (!node) return null;
+        const style = getComputedStyle(node);
+        return {
+          background: style.backgroundColor,
+          borderColor: style.borderTopColor,
+          borderWidth: style.borderTopWidth,
+          radius: style.borderTopLeftRadius,
+          color: style.color,
+          fontSize: style.fontSize,
+          opacity: style.opacity,
+        };
+      };
+      const remove = read(document.querySelector(".recent-remove"));
+      // The dialog's own close button is the reference ghost chip.
+      const reference = read(document.querySelector(".modal-head .btn"));
+      closeModal();
+      await wait(120);
+      report.recentStyle = {
+        remove,
+        reference,
+        sameShape:
+          remove !== null &&
+          reference !== null &&
+          remove.background === reference.background &&
+          remove.borderWidth === reference.borderWidth &&
+          remove.radius === reference.radius,
+        visible: remove?.opacity === "1",
+      };
+    });
+
     // ---- 11c. chrome is not selectable
     await guard("chrome", async () => {
       const none = (selector: string): string => userSelectOf(document.querySelector(selector));

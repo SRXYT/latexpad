@@ -171,7 +171,10 @@ export function openRecentDialog(onPick: (path: string) => void): void {
 
         const remove = document.createElement("button");
         remove.type = "button";
-        remove.className = "recent-remove";
+        // The app's own ghost button: a bare <button> with only padding set
+        // rendered as the webview's default grey chip, which read as a foreign
+        // control inside the dialog.
+        remove.className = "btn tiny ghost recent-remove";
         remove.textContent = "Remove";
         remove.setAttribute("aria-label", `Remove ${project.name} from recent projects`);
         // The row opens a project; a remove must not also open the one it just
