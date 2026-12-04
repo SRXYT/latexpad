@@ -37,7 +37,11 @@ import {
   HighlightStyle,
   StreamLanguage,
   bracketMatching,
+  foldAll as foldAllCommand,
+  foldCode,
+  foldedRanges,
   syntaxHighlighting,
+  unfoldAll as unfoldAllCommand,
 } from "@codemirror/language";
 import { openSearchPanel, searchKeymap } from "@codemirror/search";
 import {
@@ -54,6 +58,7 @@ import { tags as t } from "@lezer/highlight";
 
 import type { Diagnostic } from "./api";
 import { latexCompletionSource } from "./completions";
+import { latexFolding } from "./folding";
 import type { SyntaxColors } from "./themes";
 import { FALLBACK_SYNTAX } from "./themes";
 
@@ -210,6 +215,12 @@ export interface Editor {
   view: EditorView;
   setText: (text: string) => void;
   getText: () => string;
+  /** Fold every environment and heading; returns how many ranges are closed. */
+  foldAll: () => number;
+  unfoldAll: () => number;
+  /** Fold the range starting on `line` (1-based); false when there is none. */
+  foldAtLine: (line: number) => boolean;
+  foldedCount: () => number;
   /** Move the caret to `line` (1-based), highlight it, and scroll to it. */
   jumpToLine: (line: number, anchor?: number) => void;
   /** Same, but `column` is 1-based within the line (SyncTeX reverse hits). */
@@ -520,6 +531,7 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
     extensions: [
       lineNumbers(),
       highlightActiveLineGutter(),
+      latexFolding(),
       highlightSpecialChars(),
       history(),
       // Native browser selection on purpose: CodeMirror's own drawSelection
@@ -583,6 +595,28 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       });
     },
     getText: () => view.state.doc.toString(),
+    /**
+     * Fold every range the service reports, and return how many are folded.
+     * `foldedRanges` is a state field, so this is the count the editor itself
+     * will render — not a number this file keeps in parallel.
+     */
+    foldAll() {
+      foldAllCommand(view);
+      return foldedRanges(view.state).size;
+    },
+    unfoldAll() {
+      unfoldAllCommand(view);
+      return foldedRanges(view.state).size;
+    },
+    /** Fold or unfold the range that starts on `line` (1-based). */
+    foldAtLine(line: number) {
+      const target = view.state.doc.line(clamp(line, 1, view.state.doc.lines));
+      view.dispatch({ selection: { anchor: target.from } });
+      const before = foldedRanges(view.state).size;
+      foldCode(view);
+      return foldedRanges(view.state).size > before;
+    },
+    foldedCount: () => foldedRanges(view.state).size,
     jumpToLine(line: number, anchor?: number) {
       const doc = view.state.doc;
       const target = doc.line(clamp(line, 1, doc.lines));

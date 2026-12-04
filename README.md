@@ -145,6 +145,25 @@ after a 40 ms debounce (stock is 100 ms) and `Tab` is honoured 25 ms after the l
 completing a name inside `\ref{`/`\cite{` — costs about 0.3 ms for a document with a few hundred
 labels, and is cached per document revision.
 
+## Folding
+
+The gutter carries a chevron for anything foldable, and closed ranges show a `⋯`
+that reopens them. `stex` is a stream mode with no syntax tree, so the ranges
+come from two rules that match how LaTeX is written:
+
+- **Environments** fold from `\begin{name}` to the matching
+  `\end{name}`, counting nested environments of the same name — a `figure`
+  inside a `figure` folds to its own `\end`, not the inner one.
+- **Headings** fold from a `\section` (or part/chapter/subsection… line) to the
+  line before the next heading of the same or a higher level, so folding a
+  chapter swallows its sections. A heading with nothing under it gets no
+  chevron.
+
+Every scan stops after 5 000 lines. The fold service is asked about each line
+the gutter draws, so an unbounded walk on a multi-megabyte document would run
+hundreds of full passes while scrolling; a range longer than that is simply not
+offered.
+
 ## Themes
 
 View ▸ Theme… (or File ▸ Settings) opens a gallery where every card paints its own palette;
@@ -486,6 +505,8 @@ heading and caption text is kept, so `\section{Results}` contributes its word.
 | `Ctrl/Cmd+Shift+F` | Search across the project's files |
 | `Ctrl/Cmd+L` | Locate: scroll the PDF to the cursor line |
 | `Ctrl/Cmd+F` | Search in the document — or in the PDF when the preview has focus |
+| `Ctrl/Cmd+Shift+[` · `]` | Fold · unfold the range at the cursor |
+| `Ctrl/Cmd+Alt+[` · `]` | Fold all · unfold all |
 | `Ctrl/Cmd+G` | Go to line |
 | `Ctrl/Cmd+/` | Comment or uncomment the selected lines |
 | `Ctrl/Cmd+Shift+E` | Show/hide the second editor |
@@ -762,7 +783,7 @@ bar, because a click overwrites the status bar.
 | `completiondemo` | Leave the completion list open on a formula, for a screenshot |
 | `stressprobe:<file>` | On a hostile project (322 files, a 3 MB document, a 5 000-entry `.bib`, a book that compiles to ~150 pages): time the tree, outline, search, palette build and query, opening the big file, a citation completion inside it, switching documents, the compile and `wordAt` on the rendered pages. Measured on this machine: tree 32 ms, outline 319 ms, search 727 ms (200 lines in 60 files), palette 78 ms for 1 057 entries, 3.1 M-character file open 352 ms, citation completion 96 ms for 5 000 keys, tab switch 52 ms, compile 4.0 s for a 167-page PDF |
 | `paletteprobe:<file>` | Send the real `Ctrl+P`, record the blur and veil, then quiz a command, a symbol, a theme and a file; check `Tab`/`Shift+Tab` walk and wrap, that a `Tab` pressed inside the editor moves the palette instead of indenting, and that a press outside dismisses it |
-| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, the four context menus (tab, tree, keyboard navigation, cancelled native menu), menu-bar tracking (one dropdown while walking the bar, `→` to the next, none after Escape), the window's corners under the palette and a dialog (same radius as `#app`, square when maximised), the bottom strip keeping one panel at a time, the theme gallery (every palette painted, no "System"), instant surfaces and overscroll/scrollbar measurements, window geometry persistence, the main document (a chapter active, `main.tex` compiled, a saved `main` override honoured), a project zip export, the project settings dialog (themed card, engine list, saved values), the session round trip, a backwards selection, and that chrome is not selectable while the editor and log are |
+| `uiprobe:<file>` | One run over find-in-PDF, save-PDF, the print guard, go-to-line through `Ctrl+G`, the comment toggle, recent projects, drag-and-drop import (a `.tex`, an image and a `.zip` with a `../escape.txt` entry), the table wizard, a log-line jump, the three word counts, the second editor, the preview and sidebar sides (both orders each), the rail toggle (clicking the active section closes the panel, clicking again reopens it, the hamburger is gone), a divider drag from the flipped side, dragging a tab to the end of the strip, the four context menus (tab, tree, keyboard navigation, cancelled native menu), menu-bar tracking (one dropdown while walking the bar, `→` to the next, none after Escape), folding (a chevron per environment and heading, the body leaving the DOM when closed, fold-all and unfold-all), the window's corners under the palette and a dialog (same radius as `#app`, square when maximised), the bottom strip keeping one panel at a time, the theme gallery (every palette painted, no "System"), instant surfaces and overscroll/scrollbar measurements, window geometry persistence, the main document (a chapter active, `main.tex` compiled, a saved `main` override honoured), a project zip export, the project settings dialog (themed card, engine list, saved values), the session round trip, a backwards selection, and that chrome is not selectable while the editor and log are |
 | `modalprobe:<file>` | Close a dialog and open another in the same task (the File/View menu pattern), then dismiss by Escape: proves the first dialog's fade cannot blank the second and that a dismissed promise settles |
 | `bootprobe:<file>` | Launch with **no folder argument** and report what the app opened 1.6 s later: the relaunch test for the session restore. Expected `{"root":"<project>","tabs":[…]}` |
 | `parityprobe:<file>` | Open the outline, follow a heading, insert a figure (image from `parityimg:<path>`), replace through the panel, flip to the log tab and complete `\cite{` from `.bib` — one report per feature |

@@ -2089,6 +2089,8 @@ function buildMenus(): Menu[] {
         { label: "Command palette…", hint: "Ctrl+P", run: () => void showPalette() },
         { separator: true },
         { label: "Find in PDF…", hint: "Ctrl+F", run: openPdfFind },
+        { label: "Fold all", hint: "Ctrl+Alt+[", run: () => activeEditor().foldAll() },
+        { label: "Unfold all", hint: "Ctrl+Alt+]", run: () => activeEditor().unfoldAll() },
         {
           label: "Split editor",
           hint: "Ctrl+Shift+E",
@@ -5046,6 +5048,68 @@ async function runUiProbe(outputPath: string): Promise<void> {
         activeAfter: state.activePath ? (state.activePath.split("/").pop() ?? "") : null,
         activeMatches: state.activePath === activeBefore,
       };
+    });
+
+    // ---- 11c8. folding hides what it says it hides
+    await guard("folding", async () => {
+      const doc = activeDoc();
+      if (!doc) throw new Error("no active document");
+      const original = editor.getText();
+      editor.setText(
+        [
+          "\\section{One}",
+          "First paragraph of the section.",
+          "\\begin{itemize}",
+          "\\item alpha",
+          "\\item beta",
+          "\\end{itemize}",
+          "\\section{Two}",
+          "Second paragraph, long enough to be worth hiding.",
+          "",
+        ].join("\n"),
+      );
+      editor.unfoldAll();
+      await wait(140);
+
+      const markers = ui.editorHost.querySelectorAll(".cm-foldGutter .cm-gutterElement").length;
+      const visible = (): string => ui.editorHost.textContent ?? "";
+
+      // The environment folds from its own line, and its body leaves the DOM.
+      const foldedEnv = editor.foldAtLine(3);
+      await wait(140);
+      const envHidden = !visible().includes("alpha");
+      const placeholder = Boolean(ui.editorHost.querySelector(".cm-foldPlaceholder"));
+      const countAfterFold = editor.foldedCount();
+
+      // Fold all closes both sections as well.
+      const all = editor.foldAll();
+      await wait(140);
+      const sectionsHidden = !visible().includes("First paragraph") && !visible().includes("Second paragraph");
+
+      // Unfolding brings every line back.
+      const afterUnfold = editor.unfoldAll();
+      await wait(140);
+      const restored = visible().includes("First paragraph") && visible().includes("alpha");
+
+      report.folding = {
+        markers,
+        foldedEnv,
+        countAfterFold,
+        envHidden,
+        placeholder,
+        all,
+        sectionsHidden,
+        afterUnfold,
+        restored,
+        gutterStyled: (() => {
+          const gutter = ui.editorHost.querySelector<HTMLElement>(".cm-foldGutter");
+          return gutter ? getComputedStyle(gutter).width : "missing";
+        })(),
+      };
+
+      editor.setText(original);
+      editor.unfoldAll();
+      await savePath(doc.path, { autoCompile: false });
     });
 
     // ---- 11d. context menus
