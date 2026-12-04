@@ -3108,10 +3108,33 @@ function reportProbe(text: string): void {
  * printed line, and SyncTeX gives the source line for that position. The editor
  * then picks the same occurrence within the line (see `selectWordInLine`).
  */
+/**
+ * Freeze selection for the duration of a handle drag.
+ *
+ * `preventDefault` on pointerdown stops the browser starting a selection, but
+ * a drag that leaves the handle can still extend one, so while `body.resizing`
+ * is set CSS turns selection off for the whole window and pins the cursor. The
+ * divider between the editor and the preview is dragged *across the editor*,
+ * which is exactly where a stray selection is most visible.
+ */
+function beginResize(cursor: "col-resize" | "row-resize"): void {
+  document.body.classList.add("resizing");
+  document.body.classList.toggle("resizing-col", cursor === "col-resize");
+  document.body.classList.toggle("resizing-row", cursor === "row-resize");
+}
+
+function endResize(): void {
+  document.body.classList.remove("resizing", "resizing-col", "resizing-row");
+}
+
 function wireSplitter(): void {
   let dragging = false;
   ui.divider.addEventListener("pointerdown", (event) => {
     dragging = true;
+    // Without this the platform starts a text selection on the press and the
+    // drag over the editor extends it — the whole pane turns blue mid-drag.
+    event.preventDefault();
+    beginResize("col-resize");
     // The grip turns accent while dragging, the same signal the panel handles
     // give, so the pointer has confirmation that it grabbed something.
     ui.divider.classList.add("dragging");
@@ -3137,6 +3160,7 @@ function wireSplitter(): void {
   });
   ui.divider.addEventListener("pointerup", (event) => {
     dragging = false;
+    endResize();
     ui.divider.classList.remove("dragging");
     try {
       ui.divider.releasePointerCapture(event.pointerId);
@@ -3187,6 +3211,7 @@ function wirePanelResize(panel: HTMLElement, handle: HTMLElement, key: string, m
     startHeight = rect.height;
     panel.style.height = `${Math.round(rect.height)}px`;
     handle.classList.add("dragging");
+    beginResize("row-resize");
     try {
       handle.setPointerCapture(event.pointerId);
     } catch {
@@ -3203,6 +3228,7 @@ function wirePanelResize(panel: HTMLElement, handle: HTMLElement, key: string, m
   const stop = (event: PointerEvent) => {
     if (!dragging) return;
     dragging = false;
+    endResize();
     handle.classList.remove("dragging");
     try {
       handle.releasePointerCapture(event.pointerId);
@@ -5148,6 +5174,66 @@ async function runUiProbe(outputPath: string): Promise<void> {
       };
     });
 
+    // ---- 11c10. dragging the divider must not select the document
+    await guard("dragSelection", async () => {
+      const divider = ui.divider;
+      const box = divider.getBoundingClientRect();
+      const pane = ui.workspace.querySelector<HTMLElement>(".pdf-pane");
+      const flexBefore = pane?.style.flex ?? "";
+      const before = editor.selectionText().length;
+      const domBefore = window.getSelection()?.toString().length ?? 0;
+
+      divider.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 21,
+          clientX: box.left + 1,
+          clientY: box.top + 20,
+        }),
+      );
+      await wait(60);
+      const resizing = document.body.classList.contains("resizing");
+      // The editor keeps `text` normally; during a resize gesture it must not.
+      const editorUserSelect = userSelectOf(editor.view.contentDOM);
+
+      // Drag across the editor, the way the pointer really moves.
+      for (const dx of [40, 90, 130]) {
+        divider.dispatchEvent(
+          new PointerEvent("pointermove", {
+            bubbles: true,
+            pointerId: 21,
+            clientX: box.left - dx,
+            clientY: box.top + 20,
+          }),
+        );
+        await wait(40);
+      }
+      const duringDom = window.getSelection()?.toString().length ?? 0;
+      const duringEditor = editor.selectionText().length;
+
+      divider.dispatchEvent(
+        new PointerEvent("pointerup", { bubbles: true, pointerId: 21, clientX: box.left - 130 }),
+      );
+      await wait(80);
+      const released = !document.body.classList.contains("resizing");
+
+      // Put the pane back where it was: this step is about the gesture, not the
+      // split ratio.
+      if (pane) pane.style.flex = flexBefore;
+
+      report.dragSelection = {
+        before,
+        domBefore,
+        resizing,
+        editorUserSelect,
+        duringDom,
+        duringEditor,
+        noNewSelection: duringDom <= domBefore && duringEditor === before,
+        released,
+      };
+    });
+
     // ---- 11d. context menus
     await guard("contextMenu", async () => {
       const tab = ui.tabs.querySelector<HTMLElement>(".tab");
@@ -5316,6 +5402,11 @@ async function runUiProbe(outputPath: string): Promise<void> {
         paletteTransition: getComputedStyle(paletteBackdrop).transitionDuration,
         dropdownTransition,
         sidebarTransition: getComputedStyle(ui.sidebar).transitionDuration,
+        // Expanding a folder re-renders the whole tree; a per-row entrance
+        // animation made every existing row replay it.
+        treeRowAnimation: ui.tree.querySelector(".tree-row")
+          ? getComputedStyle(ui.tree.querySelector(".tree-row") as Element).animationName
+          : "missing",
         menuVisibleAt: Math.round(visibleAt),
         menuVisible,
         overscroll: getComputedStyle(document.documentElement).overscrollBehavior,

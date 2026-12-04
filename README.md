@@ -381,7 +381,11 @@ draggable from whichever edge it lands on — it measures the preview's width fr
 the outside of the window, so dragging away from the preview always widens it. It
 carries the same pill grip as the bottom panel handles, turned on its side (3×44
 instead of 48×4) and turning accent while dragged: a 5 px seam is not obviously
-draggable, and the grip is what says "handle" rather than "border".
+draggable, and the grip is what says "handle" rather than "border". Grabbing
+either handle puts the window in a resize gesture (`body.resizing`): selection is
+off for every element and the cursor is pinned, because the divider is dragged
+across the editor and without that the press started a text selection which the
+drag then extended.
 
 ### Reordering tabs
 
@@ -454,7 +458,10 @@ the app does not read as a browser:
   expect.
 - **Instant surfaces.** Dialogs, menus and the palette appear in one frame (2 ms
   measured); only the dialog's *dismissal* fades, for 90 ms. A fade-in is the
-  loudest "web app" tell in a dialog, and Adwaita does not have one.
+  loudest "web app" tell in a dialog, and Adwaita does not have one. The file
+  tree has no per-row entrance animation either: it re-renders on every
+  expand/collapse, so a row fade replayed on rows that were already on screen and
+  the whole panel shimmered each time a folder opened.
 - **Overlay scrollbars.** A 10 px thumb on a transparent track, brightening on
   hover. WebKitGTK cannot auto-hide, so the bar is made thin and trackless to
   read as an overlay rather than a widget.

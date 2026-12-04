@@ -257,6 +257,23 @@ body.maximized .palette-backdrop {
   touch-action: none;
 }
 
+/* While a handle is dragged the window is in a resize gesture: nothing may be
+   selected (the editor's own text selection was the visible bug) and the
+   cursor must not flicker as the pointer crosses other elements. */
+body.resizing,
+body.resizing * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+body.resizing-col,
+body.resizing-col * {
+  cursor: col-resize !important;
+}
+body.resizing-row,
+body.resizing-row * {
+  cursor: row-resize !important;
+}
+
 /* The same pill the bottom panels use, turned on its side: a 5px border is not
    obviously draggable, and the grip is what makes the divider read as a handle
    rather than as a seam between two panes. */
@@ -1239,7 +1256,9 @@ body.maximized .palette-backdrop {
   padding: 5px 8px;
   cursor: pointer;
   text-align: left;
-  animation: row-in 0.14s ease-out;
+  /* No entrance animation: the tree re-renders on every expand/collapse, so a
+     per-row fade played on rows that were already on screen — the whole panel
+     shimmered each time a folder opened. */
 }
 .tree-row:hover {
   background: var(--panel-2);
@@ -1680,17 +1699,6 @@ body.maximized .palette-backdrop {
   word-break: break-word;
   color: var(--text);
   tab-size: 4;
-}
-
-@keyframes row-in {
-  from {
-    opacity: 0;
-    transform: translateX(-4px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
 }
 
 /* ---------- tabs ---------- */
