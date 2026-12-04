@@ -248,9 +248,31 @@ body.maximized .palette-backdrop {
 
 .divider {
   width: 5px;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   cursor: col-resize;
   background: var(--border);
-  flex: 0 0 auto;
+  touch-action: none;
+}
+
+/* The same pill the bottom panels use, turned on its side: a 5px border is not
+   obviously draggable, and the grip is what makes the divider read as a handle
+   rather than as a seam between two panes. */
+.divider::before {
+  content: "";
+  width: 3px;
+  height: 44px;
+  border-radius: 2px;
+  background: var(--muted);
+  opacity: 0.8;
+}
+.divider:hover::before,
+.divider:focus-visible::before,
+.divider.dragging::before {
+  background: var(--accent);
+  opacity: 1;
 }
 
 #editor {

@@ -378,7 +378,10 @@ the editors, remembered across sessions, independently of the sidebar's side. It
 than a reversed flex row: reversing the row would also swap the two editor
 panes when the split is open, and turn their borders inside out. The divider is
 draggable from whichever edge it lands on — it measures the preview's width from
-the outside of the window, so dragging away from the preview always widens it.
+the outside of the window, so dragging away from the preview always widens it. It
+carries the same pill grip as the bottom panel handles, turned on its side (3×44
+instead of 48×4) and turning accent while dragged: a 5 px seam is not obviously
+draggable, and the grip is what says "handle" rather than "border".
 
 ### Reordering tabs
 

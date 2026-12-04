@@ -3112,6 +3112,9 @@ function wireSplitter(): void {
   let dragging = false;
   ui.divider.addEventListener("pointerdown", (event) => {
     dragging = true;
+    // The grip turns accent while dragging, the same signal the panel handles
+    // give, so the pointer has confirmation that it grabbed something.
+    ui.divider.classList.add("dragging");
     try {
       ui.divider.setPointerCapture(event.pointerId);
     } catch {
@@ -3134,6 +3137,7 @@ function wireSplitter(): void {
   });
   ui.divider.addEventListener("pointerup", (event) => {
     dragging = false;
+    ui.divider.classList.remove("dragging");
     try {
       ui.divider.releasePointerCapture(event.pointerId);
     } catch {
@@ -5110,6 +5114,38 @@ async function runUiProbe(outputPath: string): Promise<void> {
       editor.setText(original);
       editor.unfoldAll();
       await savePath(doc.path, { autoCompile: false });
+    });
+
+    // ---- 11c9. the editor/preview divider carries a grip like the panels
+    await guard("dividerGrip", async () => {
+      const divider = ui.divider;
+      const pill = getComputedStyle(divider, "::before");
+      const idle = pill.backgroundColor;
+
+      divider.dispatchEvent(
+        new PointerEvent("pointerdown", { bubbles: true, cancelable: true, pointerId: 7 }),
+      );
+      await wait(80);
+      const grabbing = divider.classList.contains("dragging");
+      const grabbed = getComputedStyle(divider, "::before").backgroundColor;
+
+      divider.dispatchEvent(
+        new PointerEvent("pointerup", { bubbles: true, cancelable: true, pointerId: 7 }),
+      );
+      await wait(80);
+      const released = !divider.classList.contains("dragging");
+
+      // The pill is the panel grip rotated: 3x44, not 48x4.
+      report.dividerGrip = {
+        width: pill.width,
+        height: pill.height,
+        radius: pill.borderTopLeftRadius,
+        idle,
+        grabbing,
+        grabbed,
+        turnsAccent: grabbed !== idle,
+        released,
+      };
     });
 
     // ---- 11d. context menus
