@@ -198,6 +198,16 @@ pub fn menus() -> Vec<Menu> {
                     keys: "Ctrl+B",
                 },
                 Item {
+                    label: "Fold All",
+                    command: "fold.all",
+                    keys: "",
+                },
+                Item {
+                    label: "Unfold All",
+                    command: "fold.none",
+                    keys: "",
+                },
+                Item {
                     label: "Sidebar on the Other Side",
                     command: "view.sidebar_side",
                     keys: "",

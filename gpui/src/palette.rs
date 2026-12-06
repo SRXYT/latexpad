@@ -219,6 +219,16 @@ pub fn commands() -> &'static [Command] {
             keys: "",
         },
         Command {
+            id: "fold.all",
+            title: "Fold All",
+            keys: "",
+        },
+        Command {
+            id: "fold.none",
+            title: "Unfold All",
+            keys: "",
+        },
+        Command {
             id: "project.settings",
             title: "Project Settings…",
             keys: "",

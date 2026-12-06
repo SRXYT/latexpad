@@ -33,6 +33,8 @@ pub struct Settings {
     pub window_height: f32,
     /// Whether the window was maximised.
     pub window_maximised: bool,
+    /// Projects opened this run, most recent first.
+    pub recent_projects: Vec<String>,
     /// Documents to reopen, most recent first.
     pub open_documents: Vec<String>,
     /// The document that had focus.
@@ -54,6 +56,7 @@ impl Default for Settings {
             window_width: 1280.0,
             window_height: 820.0,
             window_maximised: false,
+            recent_projects: Vec::new(),
             open_documents: Vec::new(),
             active_document: None,
         }
@@ -141,6 +144,13 @@ impl Settings {
                         }
                     }
                 }
+                "recent_projects" => {
+                    settings.recent_projects = value
+                        .split('\u{1f}')
+                        .filter(|entry| !entry.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                }
                 "open_documents" => {
                     settings.open_documents = value
                         .split('\u{1f}')
@@ -175,6 +185,10 @@ impl Settings {
         out.push_str(&format!("window_width = {}\n", self.window_width));
         out.push_str(&format!("window_height = {}\n", self.window_height));
         out.push_str(&format!("window_maximised = {}\n", self.window_maximised));
+        out.push_str(&format!(
+            "recent_projects = {}\n",
+            self.recent_projects.join("\u{1f}")
+        ));
         out.push_str(&format!(
             "open_documents = {}\n",
             self.open_documents.join("\u{1f}")
@@ -222,6 +236,7 @@ mod tests {
             window_width: 1600.0,
             window_height: 900.0,
             window_maximised: true,
+            recent_projects: vec!["/tmp/one".to_string(), "/tmp/two".to_string()],
             open_documents: vec!["/tmp/a.tex".to_string(), "/tmp/b.tex".to_string()],
             active_document: Some("/tmp/b.tex".to_string()),
         };

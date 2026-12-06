@@ -299,6 +299,17 @@ struct Latexpad {
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     lint_scroll: ScrollHandle,
+    /// The row range the source list last painted: `(first row, rows on screen)`.
+    /// The scrollbar is drawn from this rather than from a second model of the
+    /// scroll position that could disagree with the list that owns it.
+    scroll_view: std::rc::Rc<std::cell::Cell<(usize, usize)>>,
+    /// The editor viewport's top and height in window pixels, reported by a
+    /// canvas that always paints behind the list.
+    editor_box: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
+    /// Whether the scrollbar is being dragged.
+    scroll_drag: Option<()>,
+    /// Which document the second pane shows, when it is not the active one.
+    split_document: Option<PathBuf>,
     /// This project's build settings: root document, engine, extra arguments.
     project: project_settings::ProjectSettings,
     /// The project-settings sheet, when it is open.
@@ -472,6 +483,10 @@ impl Latexpad {
             sync_marker: None,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             lint_scroll: ScrollHandle::new(),
+            scroll_view: std::rc::Rc::new(std::cell::Cell::new((0, 0))),
+            editor_box: std::rc::Rc::new(std::cell::Cell::new(None)),
+            scroll_drag: None,
+            split_document: None,
             project: project_settings::ProjectSettings::default(),
             project_sheet: false,
             context_menu: None,
@@ -544,6 +559,41 @@ impl Latexpad {
             }
             app.open_project(root, cx);
         }
+        // Dev hook: drag the scrollbar to a fraction of the document.
+        if let Ok(fraction) = std::env::var("LATEXPAD_SCROLL") {
+            if let Ok(fraction) = fraction.parse::<f32>() {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1200))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some((top, height)) = this.editor_box.get() {
+                            this.scroll_to_pointer(top + height * fraction, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+
+        // Dev hook: split the editor, choosing the other open document.
+        if std::env::var_os("LATEXPAD_SPLIT").is_some() {
+            println!(
+                "PROBE split_hook tabs={:?} active={:?}",
+                app.tabs
+                    .iter()
+                    .map(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect::<Vec<_>>(),
+                app.buffer.as_ref().map(|buffer| buffer
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()))
+            );
+            app.run_command("editor.split", cx);
+            println!("PROBE split_hook_after second={:?}", app.split_document);
+        }
+
         // Dev hook: open the project sheet.
         if std::env::var_os("LATEXPAD_PROJECT").is_some() {
             app.project_sheet = true;
@@ -680,6 +730,18 @@ impl Latexpad {
         if let Some(path) = session_active {
             app.activate_tab(&path, cx);
         }
+        if std::env::var_os("LATEXPAD_PROBE").is_some() {
+            println!(
+                "PROBE session tabs={:?} active={:?}",
+                app.tabs
+                    .iter()
+                    .map(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect::<Vec<_>>(),
+                app.buffer
+                    .as_ref()
+                    .map(|b| b.path.file_name().map(|n| n.to_string_lossy().into_owned()))
+            );
+        }
         // The tab list is the session now; write it back so an ordinary quit
         // leaves the same list behind.
         app.persist();
@@ -720,6 +782,14 @@ impl Latexpad {
         // drifts from what is saved. It costs ~10 ms on a normal project and
         // ~300 ms on a 300-file book; that lands on the open path, once.
         self.outline = latexpad_core::outline::outline_of_project(&root).unwrap_or_default();
+        let root = {
+            let path = root.to_string_lossy().into_owned();
+            self.settings.recent_projects.retain(|entry| entry != &path);
+            self.settings.recent_projects.insert(0, path);
+            self.settings.recent_projects.truncate(8);
+            root
+        };
+        self.persist();
         self.root = Some(root);
         // A project may name its root document; detection is the fallback, not
         // the rule.
@@ -1185,25 +1255,60 @@ impl Latexpad {
 }
 
 impl Latexpad {
-    /// A second, read-only view of the same document.
+    /// A second, read-only view of another open document.
     ///
-    /// Deliberately simpler than the main pane: no caret and no selection tint,
-    /// because there is one caret and showing it twice would be a lie about
-    /// where typing goes. What it does have is its own scroll handle, so an
-    /// author can keep the preamble in view while working on the body.
-    fn split_pane(&self) -> gpui::AnyElement {
+    /// The pane can show any open tab, not just the one being edited: two views
+    /// of the same text is a feature of a diff tool, not of an editor. It carries
+    /// no caret — there is one caret — and its own scroll position, so the
+    /// preamble can stay in view while the body is edited.
+    fn split_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let tokens = self.tokens;
         let syntax = self.theme.syntax;
-        let Some(buffer) = self.buffer.as_ref() else {
-            return div().into_any_element();
+        let active_path = self.buffer.as_ref().map(|buffer| buffer.path.clone());
+
+        // What the pane shows: the chosen tab, or the active one.
+        let chosen = self
+            .split_document
+            .clone()
+            .filter(|path| self.tabs.contains(path))
+            .or_else(|| active_path.clone());
+        let Some(chosen) = chosen else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(rgb(tokens.muted))
+                .child("No document")
+                .into_any_element();
         };
-        let lines: Vec<(usize, String)> = self
-            .visible
-            .iter()
-            .map(|line| (*line, buffer.line(*line).to_string()))
-            .collect();
+
+        let lines: Vec<(usize, String)> = if Some(&chosen) == active_path.as_ref() {
+            let Some(buffer) = self.buffer.as_ref() else {
+                return div().into_any_element();
+            };
+            self.visible
+                .iter()
+                .map(|line| (*line, buffer.line(*line).to_string()))
+                .collect()
+        } else {
+            match self.parked.get(&chosen) {
+                Some(buffer) => (0..buffer.line_count())
+                    .map(|line| (line, buffer.line(line).to_string()))
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
+
+        let name = chosen
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "document".to_string());
+        let tabs = self.tabs.clone();
         let items = lines.clone();
-        uniform_list(
+
+        let list = uniform_list(
             "source-split",
             lines.len(),
             move |range: std::ops::Range<usize>, _window, _cx| {
@@ -1237,7 +1342,7 @@ impl Latexpad {
                                     .w(px(52.0))
                                     .pl_3()
                                     .text_right()
-                                    .text_size(px(11.0))
+                                    .text_size(px(11.5))
                                     .text_color(rgb(tokens.muted))
                                     .child(format!("{}", number + 1)),
                             )
@@ -1247,8 +1352,60 @@ impl Latexpad {
                 rows
             },
         )
-        .flex_1()
-        .into_any_element()
+        .flex_1();
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .overflow_hidden()
+            // The pane head: which document this side shows, and a click to
+            // cycle through the open ones — the webview's select, without a
+            // native picker this frontend cannot draw.
+            .child(
+                div()
+                    .id("split-head")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .bg(rgb(tokens.panel))
+                    .border_b_1()
+                    .border_color(rgb(tokens.border))
+                    .text_size(px(11.5))
+                    .text_color(rgb(tokens.muted))
+                    .child(name)
+                    .child(div().flex_1())
+                    .child(format!("{} open", tabs.len()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.cycle_split_document(cx);
+                        }),
+                    ),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    /// Step the second pane to the next open tab.
+    fn cycle_split_document(&mut self, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let current = self
+            .split_document
+            .clone()
+            .or_else(|| self.buffer.as_ref().map(|buffer| buffer.path.clone()));
+        let index = current
+            .as_ref()
+            .and_then(|path| self.tabs.iter().position(|tab| tab == path))
+            .map(|index| (index + 1) % self.tabs.len())
+            .unwrap_or(0);
+        self.split_document = Some(self.tabs[index].clone());
+        cx.notify();
     }
 }
 
@@ -1432,6 +1589,7 @@ impl Render for Latexpad {
                 "source",
                 count,
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    this.scroll_view.set((range.start, range.len()));
                     let mut rows = Vec::with_capacity(range.len());
                     let Some(buffer) = this.buffer.as_ref() else {
                         return rows;
@@ -1740,7 +1898,7 @@ impl Render for Latexpad {
                     // The lists are direct flex children: wrapping them in a div
                     // with `h_full` makes their height circular and they resolve
                     // to zero, which paints an empty editor.
-                    let second = self.split_pane();
+                    let second = self.split_pane(cx);
                     div()
                         .flex()
                         .flex_row()
@@ -1751,7 +1909,34 @@ impl Render for Latexpad {
                         .child(second)
                         .into_any_element()
                 } else {
-                    list.into_any_element()
+                    // The list and its scrollbar share a relative box, so the
+                    // bar can float over the right edge of the text.
+                    let height = self.editor_box.clone();
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .overflow_hidden()
+                        // Behind the list: reports the viewport height without
+                        // taking a single click away from the text.
+                        .child(
+                            canvas(
+                                move |bounds, _window, _cx| {
+                                    height.set(Some((
+                                        f32::from(bounds.origin.y),
+                                        f32::from(bounds.size.height),
+                                    )));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        )
+                        .child(list)
+                        .children(self.scrollbar(cx))
+                        .into_any_element()
                 })
                 .when(!self.problems.problems.is_empty(), |column| {
                     column.child(self.problems_strip(cx))
@@ -1773,6 +1958,11 @@ impl Render for Latexpad {
             // The divider is dragged from anywhere on the window, because the
             // pointer leaves a 3 px strip immediately.
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                if this.scroll_drag.is_some() {
+                    this.scroll_to_pointer(f32::from(event.position.y), cx);
+                    cx.notify();
+                    return;
+                }
                 let Some((start_x, start_w)) = this.divider_drag else {
                     return;
                 };
@@ -1788,8 +1978,11 @@ impl Render for Latexpad {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
+                    let was_scrolling = this.scroll_drag.take().is_some();
                     if this.divider_drag.take().is_some() {
                         this.persist();
+                    }
+                    if was_scrolling {
                         cx.notify();
                     }
                 }),
@@ -1921,7 +2114,11 @@ impl Render for Latexpad {
                         } else {
                             tokens.warn
                         },
-                        &format!("Grammar {}", self.lint_diagnostics.len()),
+                        &if self.lint_diagnostics.len() == 1 {
+                            "1 suggestion".to_string()
+                        } else {
+                            format!("{} suggestions", self.lint_diagnostics.len())
+                        },
                         self.lint_diagnostics.len(),
                         cx,
                     ))
@@ -2733,9 +2930,32 @@ impl Latexpad {
                 self.persist();
                 cx.notify();
             }
+            "fold.all" => {
+                self.refresh_folds();
+                self.folded = self.folds.iter().map(|range| range.start_line).collect();
+                self.visible.clear();
+                self.refresh_folds();
+                cx.notify();
+            }
+            "fold.none" => {
+                self.folded.clear();
+                self.visible.clear();
+                self.refresh_folds();
+                cx.notify();
+            }
             // The menu says "editor.split"; both ids mean the same toggle.
             "editor.split" | "split.toggle" => {
                 self.split = !self.split;
+                if self.split && self.split_document.is_none() {
+                    // Open on a different document: two views of the same text
+                    // is what a diff tool does, not what a split editor is for.
+                    let active = self.buffer.as_ref().map(|buffer| buffer.path.clone());
+                    self.split_document = self
+                        .tabs
+                        .iter()
+                        .find(|tab| Some(*tab) != active.as_ref())
+                        .cloned();
+                }
                 self.persist();
                 cx.notify();
             }
@@ -3807,6 +4027,109 @@ impl Latexpad {
         )
     }
 
+    /// A minimal scrollbar for the source pane, which can also be dragged.
+    ///
+    /// The thumb is placed in *fractions* of the track — `relative()` heights —
+    /// so the bar is correct on the first frame, before anything has measured a
+    /// pixel. Only the pointer needs real numbers, and those come from the
+    /// track's own bounds, reported while it paints.
+    fn scrollbar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let _tokens = self.tokens;
+        let (top, shown) = self.scroll_view.get();
+        let total = self.visible.len();
+        let fraction_on_screen = shown as f32 / total.max(1) as f32;
+        // A bar on a document that fits is a lie about its length.
+        if total == 0 || shown == 0 || fraction_on_screen >= 0.999 {
+            return None;
+        }
+
+        // Pixel geometry from the track's own measured box: percentages inside a
+        // flex column resolved against the wrong basis, which put the thumb two
+        // thirds down a document that was scrolled to the top.
+        let (_track_top, track_h) = self.editor_box.get()?;
+        if track_h <= 1.0 {
+            return None;
+        }
+        let dragging = self.scroll_drag.is_some();
+        let viewport_rows = ((track_h / ROW_H).floor() as usize).max(1);
+        if total <= viewport_rows {
+            return None;
+        }
+        let thumb_h = (viewport_rows as f32 / total as f32 * track_h).clamp(28.0, track_h);
+        let first = top
+            .saturating_sub(shown.saturating_sub(viewport_rows) / 2)
+            .min(total - viewport_rows);
+        let thumb_y =
+            (first as f32 / (total - viewport_rows) as f32).clamp(0.0, 1.0) * (track_h - thumb_h);
+        Some(
+            div()
+                .id("source-scrollbar")
+                .absolute()
+                .right(px(1.0))
+                .top_0()
+                .w(px(10.0))
+                .h_full()
+                .relative()
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(thumb_y))
+                        .left(px(2.0))
+                        .w(px(6.0))
+                        .h(px(thumb_h))
+                        .rounded_full()
+                        .bg(gpui::rgba(if dragging { 0xb4b4c0cc } else { 0x8a8a96aa })),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                        this.scroll_drag = Some(());
+                        this.scroll_to_pointer(f32::from(event.position.y), cx);
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Scroll so `row` is the first visible line.
+    fn scroll_to_row(&mut self, row: usize) {
+        self.source_scroll.scroll_to_item(row, ScrollStrategy::Top);
+    }
+
+    /// Centre the document on the pointer's row, which is what clicking or
+    /// dragging a track means.
+    fn scroll_to_pointer(&mut self, y: f32, cx: &mut Context<Self>) {
+        let Some((top, height)) = self.editor_box.get() else {
+            return;
+        };
+
+        if height <= 1.0 {
+            return;
+        }
+        let total = self.visible.len();
+        let (_, shown) = self.scroll_view.get();
+        if total <= shown {
+            return;
+        }
+        let fraction = ((y - top) / height).clamp(0.0, 1.0);
+        // Centre the viewport on the pointer rather than putting the pointer at
+        // the top: a thumb follows the hand, it does not lead it.
+        let row = (fraction * total as f32 - shown as f32 / 2.0).max(0.0) as usize;
+        let row = row.min(total.saturating_sub(shown));
+        self.scroll_to_row(row);
+        // The list applies the scroll at its next prepaint, so the range the
+        // scrollbar draws from is only updated by the frame after that. One
+        // extra frame keeps the thumb under the pointer instead of behind it.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let _ = this.update(cx, |_this, cx| cx.notify());
+        })
+        .detach();
+    }
+
     /// The icon rail. It travels with the sidebar, so it is built once and
     /// placed on whichever side the layout asks for.
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4066,7 +4389,9 @@ impl Latexpad {
             .bg(rgb(tokens.panel))
             .shadow_lg();
 
-        for item in menu.items {
+        let items = menu.items.clone();
+
+        for item in items {
             if item.is_separator() {
                 card = card.child(div().my_1().h(px(1.0)).bg(rgb(tokens.border)));
                 continue;
@@ -4100,6 +4425,48 @@ impl Latexpad {
                         }),
                     ),
             );
+        }
+
+        if index == 0 {
+            // Recent projects are data, not menu text: they get real handlers
+            // rather than a command id that would have to encode a path.
+            let recent: Vec<std::path::PathBuf> = self
+                .settings
+                .recent_projects
+                .iter()
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_dir())
+                .take(5)
+                .collect();
+            if !recent.is_empty() {
+                card = card.child(div().my_1().h(px(1.0)).bg(rgb(tokens.border)));
+            }
+            for path in recent {
+                let label = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                let target = path.clone();
+                card = card.child(
+                    div()
+                        .px(px(10.0))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.5))
+                        .text_color(rgb(tokens.muted))
+                        .hover(|row| row.bg(rgb(tokens.panel2)))
+                        .child(label)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                this.open_menu = None;
+                                this.open_project(target.clone(), cx);
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
         }
 
         Some(
@@ -5047,7 +5414,10 @@ fn source_text(text: &str, color: u32) -> gpui::Div {
 /// The caret: a bar the height of a row's text, drawn inside the run so its
 /// position needs no text measurement (see the row builder in `render`).
 fn caret_bar(tokens: ThemeTokens) -> impl IntoElement {
-    div().w(px(1.5)).h(px(15.0)).bg(rgb(tokens.accent))
+    // The full height of the row, in the text colour: a short accent stub reads
+    // as a bullet, not as an I-beam, and a caret is a place between characters,
+    // not an ornament in the palette's accent.
+    div().w(px(1.5)).h(px(ROW_H)).bg(rgb(tokens.text))
 }
 
 /// Page count before the first render, read from the PDF bytes: `/Type /Page`
@@ -5245,6 +5615,16 @@ fn probe(cx: &mut App) {
             buffer.move_to(editor::Point::new(0, 0), false);
         }
 
+        // 4a-bis. fold-all and unfold-all
+        this.run_command("fold.all", cx);
+        let rows_all = this.visible.len();
+        let folded_all = this.folded.len();
+        this.run_command("fold.none", cx);
+        let rows_none = this.visible.len();
+        println!(
+            "PROBE fold_all folded={folded_all} rows={rows_all} rows_after_unfold={rows_none}"
+        );
+
         // 4b. folding: the document environment folds, and collapsing it hides rows
         this.refresh_folds();
         let fold_count = this.folds.len();
@@ -5341,6 +5721,15 @@ fn probe(cx: &mut App) {
             }
         }
         println!("PROBE tabs {tab_report}");
+        println!(
+            "PROBE split split={} second={:?} tabs={:?}",
+            this.split,
+            this.split_document,
+            this.tabs
+                .iter()
+                .map(|path| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect::<Vec<_>>()
+        );
 
         // 4d. save as: a new file appears and opens, then the original is back
         let original = this.buffer.as_ref().map(|buffer| buffer.path.clone());
@@ -5485,6 +5874,31 @@ fn probe(cx: &mut App) {
             .await;
         let _ = cx.update(|cx| {
             let _ = view.update(cx, |this, _window, _cx| {
+                // Dragging: the same call the mouse handler makes, aimed at
+                // three quarters down the track.
+                let before = this.scroll_view.get().0;
+                if let Some((top, height)) = this.editor_box.get() {
+                    // The probe has an `App`, not a `Context`; the row maths is
+                    // the same one the pointer handler uses.
+                    let total = this.visible.len();
+                    let (_, shown) = this.scroll_view.get();
+                    let fraction = 0.75_f32;
+                    let row = (fraction * total as f32 - shown as f32 / 2.0).max(0.0) as usize;
+                    let row = row.min(total.saturating_sub(shown));
+                    let _ = (top, height);
+                    this.scroll_to_row(row);
+                }
+                println!(
+                    "PROBE scroll_before={} requested box={:?}",
+                    before,
+                    this.editor_box.get()
+                );
+                println!(
+                    "PROBE scroll view={:?} box={:?} rows={}",
+                    this.scroll_view.get(),
+                    this.editor_box.get(),
+                    this.visible.len()
+                );
                 println!(
                     "PROBE late pages_rendered={} page_count={}",
                     this.pages.len(),
