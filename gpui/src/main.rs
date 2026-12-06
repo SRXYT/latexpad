@@ -42,9 +42,9 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     anchored, canvas, deferred, div, point, px, rgb, size, uniform_list, App, Application, Bounds,
-    Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, ScrollHandle,
-    ScrollStrategy, SharedString, UniformListScrollHandle, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowOptions,
+    Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
 };
 
 use editor::{Buffer, Point};
@@ -123,6 +123,37 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("}", "\\}"),
 ];
 
+/// Which side of the body a pane sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    fn from_setting(value: &str, fallback: Side) -> Side {
+        match value {
+            "left" => Side::Left,
+            "right" => Side::Right,
+            _ => fallback,
+        }
+    }
+
+    fn as_setting(self) -> &'static str {
+        match self {
+            Side::Left => "left",
+            Side::Right => "right",
+        }
+    }
+
+    fn opposite(self) -> Side {
+        match self {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+        }
+    }
+}
+
 /// What the prompt bar is asking for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
@@ -187,6 +218,8 @@ const ROW_H: f32 = 20.0;
 /// "the page fits the pane" rather than a nominal 96 dpi — which is what a
 /// reader expects from a pane this narrow.
 const PREVIEW_W: f32 = 430.0;
+/// The narrowest the preview can be dragged: below this a page is a thumbnail.
+const MIN_PREVIEW_W: f32 = 240.0;
 /// Breathing room between the page and the pane's edges.
 const PAGE_INSET: f32 = 16.0;
 const MONO: &str = "Hack";
@@ -238,6 +271,15 @@ struct Latexpad {
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     lint_scroll: ScrollHandle,
+    /// Which side the sidebar sits on, and which side the preview sits on.
+    sidebar_side: Side,
+    preview_side: Side,
+    /// Width of the preview pane, dragged from the divider.
+    preview_width: f32,
+    /// While the divider is being dragged: the pointer x it started at and the
+    /// width it started from, so the pane follows the pointer, not the delta of
+    /// a frame.
+    divider_drag: Option<(f32, f32)>,
     /// The window size last written to settings.
     saved_window: (f32, f32),
     /// The window's current mode, remembered for `persist`, which has no window.
@@ -396,6 +438,10 @@ impl Latexpad {
             sync_marker: None,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             lint_scroll: ScrollHandle::new(),
+            sidebar_side: Side::from_setting(&saved.sidebar_side, Side::Left),
+            preview_side: Side::from_setting(&saved.preview_side, Side::Right),
+            preview_width: saved.preview_width.clamp(MIN_PREVIEW_W, 1200.0),
+            divider_drag: None,
             saved_window: (saved.window_width, saved.window_height),
             window_mode: None,
             words_open: false,
@@ -1600,6 +1646,30 @@ impl Render for Latexpad {
                 this.handle_key(event, window, cx);
                 cx.notify();
             }))
+            // The divider is dragged from anywhere on the window, because the
+            // pointer leaves a 3 px strip immediately.
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+                let Some((start_x, start_w)) = this.divider_drag else {
+                    return;
+                };
+                let dx = f32::from(event.position.x) - start_x;
+                let delta = if this.preview_side == Side::Right {
+                    -dx
+                } else {
+                    dx
+                };
+                this.preview_width = (start_w + delta).clamp(MIN_PREVIEW_W, 1200.0);
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.divider_drag.take().is_some() {
+                        this.persist();
+                        cx.notify();
+                    }
+                }),
+            )
             // Title bar: the title centred and the window controls at the right,
             // exactly as the webview build has it. The menus live in the bar
             // below, because that is where the webview puts them.
@@ -1663,48 +1733,33 @@ impl Render for Latexpad {
                     .child(compile_button(tokens, cx)),
             )
             .children(self.menu_dropdown(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .overflow_hidden()
-                    // Icon rail.
-                    .child(
-                        div()
-                            .w(px(46.0))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .py_3()
-                            .items_center()
-                            .bg(rgb(tokens.panel))
-                            .border_r_1()
-                            .border_color(rgb(tokens.border))
-                            .child(self.rail_button(
-                                SidebarPane::Files,
-                                "icons/files.svg",
-                                "Files",
-                                cx,
-                            ))
-                            .child(self.rail_button(
-                                SidebarPane::Outline,
-                                "icons/outline.svg",
-                                "Outline",
-                                cx,
-                            ))
-                            .child(self.rail_button(
-                                SidebarPane::Search,
-                                "icons/search.svg",
-                                "Search",
-                                cx,
-                            )), // Three sections, as the webview has: the lint pane is
-                                // reached from the grammar chip, not the rail.
-                    )
-                    .when(sidebar_open, |row| row.child(self.sidebar(cx)))
-                    .child(source)
-                    .child(self.preview(window, cx)),
-            )
+            .child({
+                // The body row, in the order the layout asks for: the sidebar
+                // (with its rail) and the preview can each sit on either side.
+                let mut row = div().flex().flex_row().flex_1().overflow_hidden();
+                let sidebar_open = self.sidebar_open;
+
+                if self.sidebar_side == Side::Left {
+                    row = row.child(self.rail(cx));
+                    if sidebar_open {
+                        row = row.child(self.sidebar(cx));
+                    }
+                }
+                if self.preview_side == Side::Left {
+                    row = row.child(self.preview(window, cx)).child(self.divider(cx));
+                }
+                row = row.child(source);
+                if self.preview_side == Side::Right {
+                    row = row.child(self.divider(cx)).child(self.preview(window, cx));
+                }
+                if self.sidebar_side == Side::Right {
+                    if sidebar_open {
+                        row = row.child(self.sidebar(cx));
+                    }
+                    row = row.child(self.rail(cx));
+                }
+                row
+            })
             // Status bar: the message on the left; the compile and grammar chips,
             // the engine and the cursor on the right — the webview's order.
             .child(
@@ -2511,6 +2566,9 @@ impl Latexpad {
         .to_string();
         self.settings.split = self.split;
         self.settings.autosave = self.autosave;
+        self.settings.sidebar_side = self.sidebar_side.as_setting().to_string();
+        self.settings.preview_side = self.preview_side.as_setting().to_string();
+        self.settings.preview_width = self.preview_width;
         self.settings.window_width = self.saved_window.0;
         self.settings.window_height = self.saved_window.1;
         self.settings.window_maximised = matches!(
@@ -2646,6 +2704,16 @@ impl Latexpad {
             }
             "doc.open" => self.open_prompt(PromptKind::OpenPath, cx),
             "project.open" => self.open_prompt(PromptKind::OpenProject, cx),
+            "view.sidebar_side" => {
+                self.sidebar_side = self.sidebar_side.opposite();
+                self.persist();
+                cx.notify();
+            }
+            "view.preview_side" => {
+                self.preview_side = self.preview_side.opposite();
+                self.persist();
+                cx.notify();
+            }
             "autosave.toggle" => {
                 self.autosave = !self.autosave;
                 self.persist();
@@ -3286,6 +3354,71 @@ impl Latexpad {
 
     /// A rail button: the active section is filled with the accent, and
     /// clicking the section that is already showing closes the panel.
+    /// The icon rail. It travels with the sidebar, so it is built once and
+    /// placed on whichever side the layout asks for.
+    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.tokens;
+        let side = self.sidebar_side;
+        div()
+            .w(px(46.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .py(px(6.0))
+            .items_center()
+            .bg(rgb(tokens.panel))
+            .when(side == Side::Left, |rail| {
+                rail.border_r_1().border_color(rgb(tokens.border))
+            })
+            .when(side == Side::Right, |rail| {
+                rail.border_l_1().border_color(rgb(tokens.border))
+            })
+            .child(self.rail_button(SidebarPane::Files, "icons/files.svg", "Files", cx))
+            .child(self.rail_button(SidebarPane::Outline, "icons/outline.svg", "Outline", cx))
+            .child(self.rail_button(SidebarPane::Search, "icons/search.svg", "Search", cx))
+    }
+
+    /// The divider between the editor and the preview: a 3 px grip that resizes
+    /// the pane it borders, and reports the accent while it is being dragged.
+    fn divider(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.tokens;
+        let dragging = self.divider_drag.is_some();
+        div()
+            .id("divider")
+            .w(px(3.0))
+            .flex_none()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(if dragging {
+                tokens.accent
+            } else {
+                tokens.border
+            }))
+            .hover(|divider| divider.bg(rgb(tokens.accent)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    this.divider_drag = Some((f32::from(event.position.x), this.preview_width));
+                    cx.notify();
+                }),
+            )
+            .child(
+                // The grip: a short accent bar, so the divider reads as something
+                // to grab rather than a seam.
+                div()
+                    .h(px(44.0))
+                    .w(px(3.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(if dragging {
+                        tokens.accent_text
+                    } else {
+                        tokens.accent
+                    })),
+            )
+    }
+
     /// A sidebar header: the section's name, an optional status line, and the
     /// refresh button the files pane carries.
     fn sidebar_head(
@@ -3904,10 +4037,11 @@ impl Latexpad {
     /// positioning means those bounds cannot be computed from constants.
     fn preview(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens;
+        let pane_w = self.preview_width;
         let _ = window;
         let zoom = self.zoom;
         let count = self.page_count.max(self.pages.len()).max(1);
-        let avail = PREVIEW_W - PAGE_INSET * 2.0;
+        let avail = (pane_w - PAGE_INSET * 2.0).max(120.0);
         let shown_w = avail * zoom;
 
         // Bounds of each page, refreshed every frame by the canvases below.
@@ -4061,7 +4195,8 @@ impl Latexpad {
         };
 
         div()
-            .w(px(PREVIEW_W))
+            .w(px(pane_w))
+            .flex_none()
             .flex()
             .flex_col()
             .relative()

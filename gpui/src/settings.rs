@@ -23,6 +23,11 @@ pub struct Settings {
     pub split: bool,
     /// Save the document a moment after typing stops.
     pub autosave: bool,
+    /// Which side the sidebar and the preview sit on.
+    pub sidebar_side: String,
+    pub preview_side: String,
+    /// Width of the preview pane in logical pixels.
+    pub preview_width: f32,
     /// Window size, so the next run opens where this one was left.
     pub window_width: f32,
     pub window_height: f32,
@@ -43,6 +48,9 @@ impl Default for Settings {
             sidebar_pane: "files".to_string(),
             split: false,
             autosave: false,
+            sidebar_side: "left".to_string(),
+            preview_side: "right".to_string(),
+            preview_width: 430.0,
             window_width: 1280.0,
             window_height: 820.0,
             window_maximised: false,
@@ -116,6 +124,23 @@ impl Settings {
                     }
                 }
                 "window_maximised" => settings.window_maximised = value == "true",
+                "sidebar_side" => {
+                    if matches!(value, "left" | "right") {
+                        settings.sidebar_side = value.to_string();
+                    }
+                }
+                "preview_side" => {
+                    if matches!(value, "left" | "right") {
+                        settings.preview_side = value.to_string();
+                    }
+                }
+                "preview_width" => {
+                    if let Ok(width) = value.parse::<f32>() {
+                        if (240.0..=1200.0).contains(&width) {
+                            settings.preview_width = width;
+                        }
+                    }
+                }
                 "open_documents" => {
                     settings.open_documents = value
                         .split('\u{1f}')
@@ -144,6 +169,9 @@ impl Settings {
         out.push_str(&format!("sidebar_pane = {}\n", self.sidebar_pane));
         out.push_str(&format!("split = {}\n", self.split));
         out.push_str(&format!("autosave = {}\n", self.autosave));
+        out.push_str(&format!("sidebar_side = {}\n", self.sidebar_side));
+        out.push_str(&format!("preview_side = {}\n", self.preview_side));
+        out.push_str(&format!("preview_width = {}\n", self.preview_width));
         out.push_str(&format!("window_width = {}\n", self.window_width));
         out.push_str(&format!("window_height = {}\n", self.window_height));
         out.push_str(&format!("window_maximised = {}\n", self.window_maximised));
@@ -188,6 +216,9 @@ mod tests {
             sidebar_pane: "search".to_string(),
             split: true,
             autosave: true,
+            sidebar_side: "right".to_string(),
+            preview_side: "left".to_string(),
+            preview_width: 512.0,
             window_width: 1600.0,
             window_height: 900.0,
             window_maximised: true,

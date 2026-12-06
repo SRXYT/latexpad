@@ -193,6 +193,16 @@ pub fn menus() -> Vec<Menu> {
                     keys: "Ctrl+B",
                 },
                 Item {
+                    label: "Sidebar on the Other Side",
+                    command: "view.sidebar_side",
+                    keys: "",
+                },
+                Item {
+                    label: "Preview on the Other Side",
+                    command: "view.preview_side",
+                    keys: "",
+                },
+                Item {
                     label: "Word Count…",
                     command: "word.count",
                     keys: "",

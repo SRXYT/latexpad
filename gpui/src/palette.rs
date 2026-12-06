@@ -219,6 +219,16 @@ pub fn commands() -> &'static [Command] {
             keys: "",
         },
         Command {
+            id: "view.sidebar_side",
+            title: "Move Sidebar to the Other Side",
+            keys: "",
+        },
+        Command {
+            id: "view.preview_side",
+            title: "Move Preview to the Other Side",
+            keys: "",
+        },
+        Command {
             id: "word.count",
             title: "Word Count…",
             keys: "",
