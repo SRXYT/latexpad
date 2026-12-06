@@ -163,6 +163,9 @@ struct Latexpad {
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     lint_scroll: ScrollHandle,
+    /// Save a moment after typing stops, and the revision last saved.
+    autosave: bool,
+    autosave_revision: u64,
     /// The theme gallery, when it is open.
     theme_picker: bool,
     /// The prompt bar, when it is open.
@@ -295,6 +298,8 @@ impl Latexpad {
             sync_marker: None,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             lint_scroll: ScrollHandle::new(),
+            autosave: saved.autosave,
+            autosave_revision: u64::MAX,
             theme_picker: false,
             prompt: None,
             folds: Vec::new(),
@@ -889,6 +894,7 @@ impl Latexpad {
         .detach();
     }
 
+    #[allow(dead_code)] // kept for the tab title once tabs carry renames
     fn document_name(&self) -> String {
         self.buffer
             .as_ref()
@@ -1004,6 +1010,7 @@ impl Render for Latexpad {
         // on most frames and a walk of the document only after an edit.
         self.refresh_stats();
         self.schedule_lint(cx);
+        self.schedule_autosave(cx);
         let word_count_label = format!(
             "{} words · {}",
             self.stats.words,
@@ -1017,7 +1024,6 @@ impl Render for Latexpad {
         let sidebar_open = self.sidebar_open;
         let status = self.status.clone();
         let engine = self.engine.clone();
-        let document_name = self.document_name();
         let dirty = self.buffer.as_ref().map(|b| b.dirty).unwrap_or(false);
         let compile_ms = self.compile_ms;
         let theme_name = self.theme.name;
@@ -1260,7 +1266,6 @@ impl Render for Latexpad {
                             .file_name()
                             .map(|name| name.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "document".to_string());
-                        let close_target = path.clone();
                         strip = strip.child(
                             div()
                                 .flex()
@@ -1715,6 +1720,51 @@ impl Latexpad {
         cx.notify();
     }
 
+    /// Save the buffer a moment after typing stops, if the author asked for it.
+    ///
+    /// Off by default: an editor that writes to disk without being told is a
+    /// surprise, and in LaTeX a half-typed environment is a broken compile. When
+    /// it is on, it fires once per burst of typing, not once per keystroke.
+    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        if !self.autosave {
+            return;
+        }
+        let Some(buffer) = self.buffer.as_ref() else {
+            return;
+        };
+        if !buffer.dirty || buffer.revision == self.autosave_revision {
+            return;
+        }
+        let revision = buffer.revision;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let still = this.buffer.as_ref().map(|buffer| buffer.revision) == Some(revision);
+                if still {
+                    let Some(buffer) = this.buffer.as_mut() else {
+                        return;
+                    };
+                    if buffer.dirty {
+                        match buffer.save() {
+                            Ok(()) => {
+                                this.autosave_revision = revision;
+                                this.status = SharedString::from("Autosaved");
+                            }
+                            Err(error) => {
+                                this.status =
+                                    SharedString::from(format!("Autosave failed: {error}"))
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Lint the buffer when it has been still for a moment.
     ///
     /// Harper walks the whole document and takes tens of milliseconds on a long
@@ -2145,6 +2195,7 @@ impl Latexpad {
         }
         .to_string();
         self.settings.split = self.split;
+        self.settings.autosave = self.autosave;
         self.settings.open_documents = self
             .open_documents
             .iter()
@@ -2266,6 +2317,16 @@ impl Latexpad {
             }
             "doc.open" => self.open_prompt(PromptKind::OpenPath, cx),
             "project.open" => self.open_prompt(PromptKind::OpenProject, cx),
+            "autosave.toggle" => {
+                self.autosave = !self.autosave;
+                self.persist();
+                self.status = SharedString::from(if self.autosave {
+                    "Autosave on"
+                } else {
+                    "Autosave off"
+                });
+                cx.notify();
+            }
             "theme.pick" | "settings.open" => {
                 self.theme_picker = true;
                 cx.notify();

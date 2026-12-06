@@ -219,6 +219,11 @@ pub fn commands() -> &'static [Command] {
             keys: "",
         },
         Command {
+            id: "autosave.toggle",
+            title: "Toggle Autosave",
+            keys: "",
+        },
+        Command {
             id: "doc.history",
             title: "Version history",
             keys: "",

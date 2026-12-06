@@ -21,6 +21,8 @@ pub struct Settings {
     /// `files`, `outline` or `search`.
     pub sidebar_pane: String,
     pub split: bool,
+    /// Save the document a moment after typing stops.
+    pub autosave: bool,
     /// Documents to reopen, most recent first.
     pub open_documents: Vec<String>,
     /// The document that had focus.
@@ -35,6 +37,7 @@ impl Default for Settings {
             sidebar_open: true,
             sidebar_pane: "files".to_string(),
             split: false,
+            autosave: false,
             open_documents: Vec::new(),
             active_document: None,
         }
@@ -89,6 +92,7 @@ impl Settings {
                     }
                 }
                 "split" => settings.split = value == "true",
+                "autosave" => settings.autosave = value == "true",
                 "open_documents" => {
                     settings.open_documents = value
                         .split('\u{1f}')
@@ -116,6 +120,7 @@ impl Settings {
         out.push_str(&format!("sidebar_open = {}\n", self.sidebar_open));
         out.push_str(&format!("sidebar_pane = {}\n", self.sidebar_pane));
         out.push_str(&format!("split = {}\n", self.split));
+        out.push_str(&format!("autosave = {}\n", self.autosave));
         out.push_str(&format!(
             "open_documents = {}\n",
             self.open_documents.join("\u{1f}")
@@ -156,6 +161,7 @@ mod tests {
             sidebar_open: false,
             sidebar_pane: "search".to_string(),
             split: true,
+            autosave: true,
             open_documents: vec!["/tmp/a.tex".to_string(), "/tmp/b.tex".to_string()],
             active_document: Some("/tmp/b.tex".to_string()),
         };
