@@ -366,10 +366,15 @@ Two things made a fast corner drag look laggy, and both are window-level:
 
 - **Paint lag.** WebKitGTK paints through a DMA-BUF surface whose size trails the
   window during a live resize, so the chrome is drawn at the previous size and
-  the window buttons appear to run behind the edge. `main()` sets
-  `WEBKIT_DISABLE_DMABUF_RENDERER=1` unless the user already set it — the
-  documented workaround, and overridable with `=0` if it costs anything on a
-  given GPU.
+  the window buttons appear to run behind the edge. `main()` disables that
+  renderer with `WEBKIT_DISABLE_DMABUF_RENDERER=1` — but only below WebKitGTK
+  2.54, because from 2.54 on the same setting makes a transparent window repaint
+  only its damaged region: a window that has just been shown stays see-through,
+  with the desktop visible through it and only whatever repaints (a hovered
+  button, an animated icon) ever appearing. That is worse than a lagging title
+  bar, so the variable is not forced there, and either way a value the user set
+  themselves wins (`=0` to force the DMA-BUF path, `=1` to force the fallback if
+  a resize still trails on their machine).
 - **The corner mask.** The rounded corner is a clip over a transparent surface,
   paid for on every frame of a drag. `body.resizing-window` (set on each resize,
   cleared 200 ms after the last) squares `#app` for the duration: invisible
