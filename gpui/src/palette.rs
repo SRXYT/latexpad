@@ -109,6 +109,11 @@ pub fn commands() -> &'static [Command] {
             keys: "",
         },
         Command {
+            id: "project.export_zip",
+            title: "Export project as .zip…",
+            keys: "",
+        },
+        Command {
             id: "doc.reload",
             title: "Reload document",
             keys: "",

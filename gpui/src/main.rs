@@ -189,6 +189,8 @@ enum PromptKind {
     GotoLine,
     Find,
     SaveAs,
+    /// Where to write the project zip.
+    ExportZip,
     /// Open a file, or a folder as a project — the same field, two commands.
     OpenPath,
     OpenProject,
@@ -220,13 +222,14 @@ impl Prompt {
             PromptKind::GotoLine => "Go to line",
             PromptKind::Find => "Find in document",
             PromptKind::SaveAs => "Save as",
+            PromptKind::ExportZip => "Export project as",
             PromptKind::OpenPath => "Open file",
             PromptKind::OpenProject => "Open project",
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SidebarPane {
     Files,
     Outline,
@@ -394,6 +397,10 @@ struct Latexpad {
     /// What the last compile's log said, parsed once so the status bar and the
     /// strip below the editor read the same list.
     problems: compile_log::Summary,
+    /// Whether the inline problems strip is showing. The webview shows one
+    /// diagnostic panel at a time: opening the spelling pane takes this away,
+    /// and asking for problems closes the pane.
+    problems_open: bool,
     /// Bumped per zoom step; a render whose generation is stale is dropped, so
     /// holding Ctrl+= does not queue ten rasterisations.
     preview_generation: u64,
@@ -523,6 +530,7 @@ impl Latexpad {
             preview_generation: 0,
             synctex: None,
             problems: compile_log::Summary::default(),
+            problems_open: true,
             source_bounds: std::rc::Rc::new(std::cell::RefCell::new(None)),
             palette_open: false,
             palette_query: String::new(),
@@ -560,6 +568,13 @@ impl Latexpad {
             }
             app.open_project(root, cx);
         }
+        // Dev hook: run the zip export (through the prompt, as a user would)
+        // and say where it landed.
+        if let Ok(name) = std::env::var("LATEXPAD_EXPORT_ZIP") {
+            app.export_project_zip(&name, cx);
+            println!("PROBE export_zip status={:?}", app.status);
+        }
+
         // Dev hook: the same code path a drop takes, from a path on disk.
         if let Ok(list) = std::env::var("LATEXPAD_DROP") {
             let paths: Vec<PathBuf> = list
@@ -1068,6 +1083,13 @@ impl Latexpad {
                         }
                         // One parse, two readers: the status chip and the strip.
                         this.problems = compile_log::parse(&output.log);
+                        // A fresh set of problems is worth showing — unless the
+                        // spelling pane is the panel the user asked for.
+                        if !this.problems.problems.is_empty()
+                            && this.sidebar_pane != SidebarPane::Lint
+                        {
+                            this.problems_open = true;
+                        }
                         // The index is what turns the page into a way into the
                         // source; a compile without it leaves the old one, which
                         // still describes the document that is on screen.
@@ -1585,16 +1607,11 @@ fn status_chip(
             MouseButton::Left,
             cx.listener(move |this, _event, _window, cx| {
                 // The chip is the way into the panel that explains the count.
-                this.sidebar_open = true;
-                this.sidebar_pane = if id == "compile-chip" {
-                    // Compile problems are not a sidebar section; say so in the
-                    // status bar rather than opening an unrelated panel.
-                    this.sidebar_pane
-                } else {
-                    SidebarPane::Lint
-                };
                 if id == "compile-chip" {
+                    this.show_problems();
                     this.status = SharedString::from(compile_log::describe(&this.problems));
+                } else {
+                    this.open_lint_pane();
                 }
                 let _ = count;
                 this.persist();
@@ -2048,9 +2065,10 @@ impl Render for Latexpad {
                         .children(self.scrollbar(cx))
                         .into_any_element()
                 })
-                .when(!self.problems.problems.is_empty(), |column| {
-                    column.child(self.problems_strip(cx))
-                })
+                .when(
+                    self.problems_open && !self.problems.problems.is_empty(),
+                    |column| column.child(self.problems_strip(cx)),
+                )
         };
 
         div()
@@ -2655,6 +2673,58 @@ impl Latexpad {
         cx.notify();
     }
 
+    /// Export the project as a zip Overleaf or arXiv will accept.
+    ///
+    /// The writer lives in `core::export` and already drops dot-entries,
+    /// LaTeX auxiliaries and this app's own PDF, so this only has to name a
+    /// destination and say what happened.
+    fn export_project_zip(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            self.status = SharedString::from("Open a folder first");
+            cx.notify();
+            return;
+        };
+        // A bare name lands beside the project, not inside it: an archive that
+        // contains the previous archive grows every time it is written.
+        let mut dest = PathBuf::from(name);
+        if !dest.is_absolute() {
+            if dest.components().count() == 1 {
+                let parent = root
+                    .parent()
+                    .map(|parent| parent.to_path_buf())
+                    .unwrap_or_else(|| root.clone());
+                dest = parent.join(dest);
+            } else {
+                dest = root.join(dest);
+            }
+        }
+        if dest.extension().is_none() {
+            dest.set_extension("zip");
+        }
+        let main_stem = self.main_document.as_ref().and_then(|path| {
+            path.file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        });
+        match latexpad_core::export::export_zip(
+            &root,
+            &dest,
+            &latexpad_core::export::ExportOptions { main_stem },
+        ) {
+            Ok(report) => {
+                self.status = SharedString::from(format!(
+                    "Exported {} files ({} KiB) to {}",
+                    report.files,
+                    report.bytes.div_ceil(1024),
+                    dest.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ));
+            }
+            Err(error) => self.status = SharedString::from(format!("Export failed: {error}")),
+        }
+        cx.notify();
+    }
+
     /// Send the compiled PDF to the default printer.
     fn print_pdf(&mut self, cx: &mut Context<Self>) {
         let Some(pdf) = self.pdf_path.clone() else {
@@ -2685,7 +2755,16 @@ impl Latexpad {
 
     /// Open the prompt bar.
     fn open_prompt(&mut self, kind: PromptKind, cx: &mut Context<Self>) {
-        self.prompt = Some(Prompt::new(kind));
+        self.open_prompt_with(kind, String::new(), cx);
+    }
+
+    /// Open the prompt bar with a starting value, for commands that have an
+    /// obvious default — an export named after the project, a save-as named
+    /// after the document.
+    fn open_prompt_with(&mut self, kind: PromptKind, value: String, cx: &mut Context<Self>) {
+        let mut prompt = Prompt::new(kind);
+        prompt.value = value;
+        self.prompt = Some(prompt);
         self.completions_open = false;
         self.palette_open = false;
         cx.notify();
@@ -2810,6 +2889,15 @@ impl Latexpad {
                     self.save_as(&trimmed, cx);
                 }
             }
+            PromptKind::ExportZip => {
+                let trimmed = prompt.value.trim().to_string();
+                self.prompt = None;
+                if trimmed.is_empty() {
+                    self.status = SharedString::from("Export: no name given");
+                } else {
+                    self.export_project_zip(&trimmed, cx);
+                }
+            }
             PromptKind::Find => {
                 if !prompt.matches.is_empty() {
                     // Enter steps to the next match, which is what a find bar
@@ -2889,6 +2977,7 @@ impl Latexpad {
                         }
                         PromptKind::Find
                         | PromptKind::SaveAs
+                        | PromptKind::ExportZip
                         | PromptKind::OpenPath
                         | PromptKind::OpenProject => prompt.value.push_str(character),
                     }
@@ -3210,6 +3299,15 @@ impl Latexpad {
                 cx.notify();
             }
             "pdf.export" => self.export_pdf(cx),
+            "project.export_zip" => {
+                let seed = self
+                    .root
+                    .as_ref()
+                    .and_then(|root| root.file_name())
+                    .map(|name| format!("{}.zip", name.to_string_lossy()))
+                    .unwrap_or_else(|| "project.zip".to_string());
+                self.open_prompt_with(PromptKind::ExportZip, seed, cx);
+            }
             "pdf.print" => self.print_pdf(cx),
             "synctex.locate" => self.locate_in_pdf(cx),
             "find.document" => self.open_prompt(PromptKind::Find, cx),
@@ -3935,7 +4033,10 @@ impl Latexpad {
         let prompt = self.prompt.clone().unwrap_or(Prompt::new(PromptKind::Find));
         let detail = match prompt.kind {
             PromptKind::GotoLine => "Enter a line number, then Enter".to_string(),
-            PromptKind::SaveAs => "A name, or a path beside this file".to_string(),
+            PromptKind::SaveAs => "A name, or a path beside this project".to_string(),
+            PromptKind::ExportZip => {
+                "A name, or a path beside this project; .zip is added".to_string()
+            }
             PromptKind::OpenPath => "A path, or a name beside this file".to_string(),
             PromptKind::OpenProject => "A folder to open as a project".to_string(),
             PromptKind::Find => {
@@ -4141,6 +4242,26 @@ impl Latexpad {
             )
             .into_any_element(),
         )
+    }
+
+    /// Show the problems strip and take the spelling pane away.
+    fn show_problems(&mut self) {
+        if self.problems.problems.is_empty() {
+            return;
+        }
+        self.problems_open = true;
+        if self.sidebar_pane == SidebarPane::Lint {
+            self.sidebar_pane = SidebarPane::Files;
+        }
+    }
+
+    /// Show the spelling pane and take the problems strip away. One panel at a
+    /// time is the webview's rule and a good one: two lists of diagnostics on
+    /// screen at once is a third thing to read.
+    fn open_lint_pane(&mut self) {
+        self.sidebar_open = true;
+        self.sidebar_pane = SidebarPane::Lint;
+        self.problems_open = false;
     }
 
     /// A minimal scrollbar for the source pane, which can also be dragged.
@@ -5630,6 +5751,30 @@ fn probe(cx: &mut App) {
             .map(|buffer| buffer.line_count())
             .unwrap_or(0);
         println!("PROBE document={path} lines={lines}");
+
+        // Diagnostic panels are exclusive: opening one closes the other.
+        this.problems = compile_log::Summary {
+            problems: vec![compile_log::Problem {
+                file: Some("main.tex".to_string()),
+                line: Some(3),
+                message: "Undefined control sequence".to_string(),
+                severity: compile_log::Severity::Error,
+            }],
+            errors: 1,
+            ..Default::default()
+        };
+        this.problems_open = true;
+        this.sidebar_pane = SidebarPane::Files;
+        let panel_start = (format!("{:?}", this.sidebar_pane), this.problems_open);
+        this.open_lint_pane();
+        let panel_lint = (format!("{:?}", this.sidebar_pane), this.problems_open);
+        this.show_problems();
+        let panel_problems = (format!("{:?}", this.sidebar_pane), this.problems_open);
+        println!(
+            "PROBE panels start={panel_start:?} lint={panel_lint:?} problems={panel_problems:?}"
+        );
+        this.problems = compile_log::Summary::default();
+        this.sidebar_pane = SidebarPane::Files;
 
         // 1. an insertion at the top lands, and undo puts the text back
         if let Some(buffer) = this.buffer.as_mut() {

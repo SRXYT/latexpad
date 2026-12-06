@@ -89,6 +89,11 @@ pub fn menus() -> Vec<Menu> {
                     keys: "",
                 },
                 Item {
+                    label: "Export project as .zip…",
+                    command: "project.export_zip",
+                    keys: "",
+                },
+                Item {
                     label: "Print…",
                     command: "pdf.print",
                     keys: "",

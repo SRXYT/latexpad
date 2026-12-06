@@ -20,8 +20,6 @@ overscroll); GPUI paints directly, so they have no equivalent to match.
 
 | probe | what the webview has | native build |
 | --- | --- | --- |
-| `exportZip` | whole project as a zip | export PDF only; the reader in `core::archive` could write, but nothing does |
-| `onePanel` | spelling panel and problems panel are mutually exclusive, one at a time, each toggled by its status chip | problems are an inline strip, lint is a sidebar pane — they can be open together |
 | `pdfFind` | find in the printed text layer, with match count and next/previous | no text layer: pages arrive as pixels |
 
 ## Partial
@@ -35,8 +33,8 @@ overscroll); GPUI paints directly, so they have no equivalent to match.
 ## Have
 
 `autosave` · `backwardsSelection` · `chrome` · `cleanup` · `comment` · `compile` ·
-`contextMenu` · `dividerGrip` · `drop` · `folding` · `goToLine` · `grammar` ·
-`logJump` · `menuTracking` · `print` · `projectSettings` · `railToggle` · `savePdf` ·
+`contextMenu` · `dividerGrip` · `drop` · `exportZip` · `folding` · `goToLine` · `grammar` ·
+`logJump` · `menuTracking` · `onePanel` · `print` · `projectSettings` · `railToggle` · `savePdf` ·
 `session` · `sidebarSide` · `split` · `themeGallery` · `themes` · `windowState` · `words`
 
 - `contextMenu`: tab menus (close, close others, copy path, reveal) and tree-row
@@ -49,7 +47,14 @@ overscroll); GPUI paints directly, so they have no equivalent to match.
   the root are rejected), and a dropped `.tex` opens. Probe: `2 files added,
   1 skipped` for a mixed drop, `2 files unpacked` for an archive whose
   `sections/../evil.tex` entry was refused.
+- `exportZip`: File ▸ Export project as .zip… asks for a name (seeded with the
+  project's), then writes sources through `core::export`. A bare name lands
+  *beside* the project: an archive inside the project would contain the previous
+  archive on the second export. `unzip -t` clean, 2 files, 1 KiB for the demo.
 - `folding`: markers, `… N lines`, fold-all and unfold-all.
+- `onePanel`: the problems strip and the spelling pane are exclusive through
+  `show_problems` / `open_lint_pane`, the two doors the chips use. Probe:
+  `start=("Files", true) lint=("Lint", false) problems=("Files", true)`.
 - `logJump`: a problem row carries its `file:line` and jumps there, resolving a
   relative path against the project root the way Tectonic reports it.
 - `menuTracking`: with a menu open, `←` and `→` walk the bar, one dropdown at a
