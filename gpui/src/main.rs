@@ -10,6 +10,7 @@
 mod editor;
 mod highlight;
 mod panels;
+mod pdf;
 mod theme;
 mod themes_data;
 mod tree;
@@ -75,9 +76,13 @@ struct Latexpad {
     engine: SharedString,
     compile_ms: u64,
     pages: u32,
+    /// The rendered first page, once a compile has produced one.
+    preview: Option<pdf::RenderedPage>,
     zoom: f32,
     /// First line the source pane last scrolled to. See `follow_cursor`.
     anchor_line: usize,
+    /// Device pixels per logical pixel, so pages rasterise at display density.
+    display_scale: f32,
 }
 
 impl Latexpad {
@@ -116,8 +121,10 @@ impl Latexpad {
             engine,
             compile_ms: 0,
             pages: 0,
+            preview: None,
             zoom: 1.0,
             anchor_line: 0,
+            display_scale: 1.0,
         };
 
         // The folder argument, exactly like the webview build: a path, or the
@@ -224,6 +231,9 @@ impl Latexpad {
                         this.compile_ms = output.duration_ms as u64;
                         this.engine = SharedString::from(output.engine.clone());
                         this.pages = output.pdf.as_deref().map(count_pages).unwrap_or(0).max(1);
+                        if let Some(path) = output.pdf_path.clone() {
+                            this.render_preview(path, cx);
+                        }
                         this.status = SharedString::from(if output.ok {
                             format!(
                                 "Compiled {} in {} ms",
@@ -284,6 +294,33 @@ impl Latexpad {
                     this.search_hits = hits;
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Rasterise page 1 for the preview pane.
+    ///
+    /// `scale` is the zoom times the display scale, so the bitmap is rendered
+    /// at the size it is shown and the page text stays sharp. Rendering is CPU
+    /// work and runs on the background executor.
+    fn render_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let scale = (self.zoom * self.display_scale).clamp(0.5, 4.0);
+        cx.spawn(async move |this, cx| {
+            let page = cx
+                .background_executor()
+                .spawn(async move { pdf::render_page(&path, 0, scale) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match page {
+                    Ok(page) => this.preview = Some(page),
+                    Err(error) => {
+                        // Keep the previous page rather than blanking the pane:
+                        // a page that already rendered is better than nothing.
+                        this.status = SharedString::from(error);
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -790,7 +827,10 @@ impl Latexpad {
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(tokens.muted))
-                            .child(format!("page 1 of {pages}")),
+                            .child(match self.preview.as_ref() {
+                                Some(page) => format!("page {} of {}", page.index + 1, page.count),
+                                None => format!("page 1 of {pages}"),
+                            }),
                     )
                     .child(
                         div()
@@ -802,24 +842,39 @@ impl Latexpad {
                             .child(format!("{:.0}%", self.zoom * 100.0)),
                     ),
             )
-            .child(
-                div().flex_1().flex().justify_center().pt_5().child(
-                    div()
-                        .w(px(width))
-                        .h(px(height))
-                        .bg(rgb(0xfefefe))
-                        .shadow_lg()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(rgb(0x9a9a9a))
-                                .child("PDF renderer — lane 3"),
-                        ),
-                ),
-            )
+            .child({
+                let page = self.preview.as_ref().map(|page| {
+                    let (width_pt, _height_pt) = page.size;
+                    // PDF points are 1/72 inch; the panel is laid out in logical
+                    // pixels at 96 dpi, hence the 4/3.
+                    let width = width_pt * zoom * 4.0 / 3.0;
+                    (page.image.clone(), width)
+                });
+                match page {
+                    Some((image, width)) => div().flex_1().flex().justify_center().pt_5().child(
+                        div()
+                            .w(px(width))
+                            .shadow_lg()
+                            .child(gpui::img(image).w(px(width))),
+                    ),
+                    None => div().flex_1().flex().justify_center().pt_5().child(
+                        div()
+                            .w(px(width))
+                            .h(px(height))
+                            .bg(rgb(0xfefefe))
+                            .shadow_lg()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0x9a9a9a))
+                                    .child("Compile to see the page (Ctrl+Enter)"),
+                            ),
+                    ),
+                }
+            })
     }
 
     /// Every key goes through here while the editor has focus. Actions and
@@ -915,9 +970,9 @@ impl Latexpad {
     }
 }
 
-/// Approximate page count from the PDF bytes: `/Type /Page` object markers,
-/// minus the `/Pages` tree node. Good enough to label the pane; the renderer
-/// will report the real count when it lands.
+/// Page count before the first render, read from the PDF bytes: `/Type /Page`
+/// markers minus the `/Pages` tree node. It only labels the pane while the
+/// renderer is still working; `pdf::render_page` reports the real count.
 fn count_pages(pdf: &[u8]) -> u32 {
     let text = String::from_utf8_lossy(pdf);
     let pages = text.matches("/Type /Page").count();

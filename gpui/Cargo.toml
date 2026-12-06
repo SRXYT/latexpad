@@ -12,6 +12,11 @@ description = "latexpad, rebuilt on GPUI: GPU-rendered editor with the core unto
 # project files, search. A rewrite of the shell must not fork the logic.
 latexpad-core = { path = "../crates/core" }
 gpui = "0.2.2"
+# Pure-Rust PDF rasteriser: the preview pane's replacement for pdf.js.
+hayro = "0.9"
+# Must match gpui's own `image` version: its `RenderImage` is built from
+# `image::Frame`, and two versions would be two incompatible types.
+image = "0.25"
 
 # xattr 0.2.3 (pulled in by gpui's HTTP client) still names libc::ENOATTR, which
 # current libc no longer defines on Linux. Vendored with a one-line cfg so the
