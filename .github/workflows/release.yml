@@ -1,0 +1,108 @@
+# Release builds for Linux, Windows and macOS.
+#
+# One job per platform, on that platform's own runner: Tauri bundles are native
+# artefacts (a .deb on Linux, NSIS on Windows, .dmg on macOS), and a macOS build
+# needs Apple's SDK and a linker that only exists there. None of them can be
+# cross-compiled from another, which is why this is a matrix rather than one job.
+#
+# The tag drives the version: `tauri-action` substitutes `__VERSION__` from
+# `tauri/src-tauri/tauri.conf.json`, and the three jobs upload into the same
+# release — the first creates it, the others attach their bundles to it.
+
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            args: ""
+          - platform: windows-latest
+            args: ""
+          # Universal binary: one download runs on Intel and Apple Silicon.
+          - platform: macos-latest
+            args: "--target universal-apple-darwin"
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # WebKitGTK is the webview on Linux; Tauri links it at build time.
+      - name: Linux system dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
+            patchelf libgtk-3-dev
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: tauri/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          # A universal macOS binary is two targets and a lipo run.
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "tauri/src-tauri -> target"
+
+      - name: Frontend dependencies
+        working-directory: tauri
+        run: pnpm install --frozen-lockfile
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: tauri
+          tagName: v__VERSION__
+          releaseName: "latexpad v__VERSION__"
+          releaseBody: |
+            A local LaTeX editor: open a folder of `.tex` files, write, compile
+            with Tectonic, and read the PDF beside the source. No account, no
+            queue, no upload.
+
+            ## Install
+
+            | | |
+            | --- | --- |
+            | **Linux** | `.deb` (Debian, Ubuntu, Mint), `.rpm` (Fedora, openSUSE), `.AppImage` (anything) |
+            | **Windows** | `.exe` installer, or `.msi` |
+            | **macOS** | `.dmg` — universal, runs on Intel and Apple Silicon |
+
+            The Linux packages need `webkit2gtk-4.1` at runtime; the AppImage
+            bundles what it can. macOS builds here are **unsigned**: Gatekeeper
+            will refuse the first launch until you allow it in System Settings →
+            Privacy & Security, or `xattr -dr com.apple.quarantine /Applications/latexpad.app`.
+
+            ## Engines
+
+            LaTeX compilation needs **Tectonic** (recommended) or `latexmk` from a
+            TeX distribution. The app finds either on `PATH` or via
+            `LATEXPAD_TECTONIC` / `LATEXPAD_LATEXMK`, and says what it found in
+            the status bar.
+          releaseDraft: false
+          prerelease: false
+          args: ${{ matrix.args }}

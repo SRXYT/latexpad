@@ -19,9 +19,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
-# Only for the runtime version check in `main`: the DMA-BUF workaround is gated
-# on WebKitGTK < 2.54, and this is the library Tauri already links against.
-webkit2gtk-sys = "3"
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
@@ -30,6 +27,14 @@ base64 = "0.22"
 # All compiler/linter/SyncTeX logic, shared with the iced build that used to
 # live in this repo, and with any future frontend.
 latexpad-core = { path = "../../crates/core" }
+
+# Only for the runtime version check in `main`: the DMA-BUF workaround is gated
+# on WebKitGTK < 2.54, and this is the library Tauri already links against.
+# Linux-only, because the crate is: an unconditional dependency here made the
+# whole workspace fail to build on macOS and Windows, where there is no
+# WebKitGTK to link.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk-sys = "3"
 
 [profile.release]
 codegen-units = 1
