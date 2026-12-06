@@ -30,6 +30,7 @@ mod pdf;
 mod project_settings;
 mod settings;
 mod synctex_view;
+mod table_wizard;
 mod theme;
 mod themes_data;
 mod tree;
@@ -229,6 +230,24 @@ impl Prompt {
     }
 }
 
+/// The table wizard: a spec, which field is being edited, and nothing else.
+/// The preview is `table_wizard::table_latex` run on every frame, so what is
+/// shown is what will be inserted.
+struct TableWizard {
+    spec: table_wizard::TableSpec,
+    /// 0 columns, 1 rows, 2 caption, 3 label.
+    field: usize,
+}
+
+impl TableWizard {
+    fn new() -> Self {
+        TableWizard {
+            spec: table_wizard::TableSpec::default(),
+            field: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SidebarPane {
     Files,
@@ -246,6 +265,9 @@ const EAGER_PAGES: usize = 24;
 /// Row height in the editor. Fixed, because the list is virtualised on it —
 /// and 20 px at 13 px text is the pitch the webview build used.
 const ROW_H: f32 = 20.0;
+/// Width of the line-number gutter inside a source row. The row builder uses
+/// this; nothing else needs to know it now that the text reports its own origin.
+const GUTTER_W: f32 = 52.0;
 /// Width of the preview pane. The page is laid out against it, so 100 % means
 /// "the page fits the pane" rather than a nominal 96 dpi — which is what a
 /// reader expects from a pane this narrow.
@@ -307,6 +329,14 @@ struct Latexpad {
     /// The scrollbar is drawn from this rather than from a second model of the
     /// scroll position that could disagree with the list that owns it.
     scroll_view: std::rc::Rc<std::cell::Cell<(usize, usize)>>,
+    /// Window x where the source text starts, reported by the gutter element
+    /// itself. Derived from the layout rather than assumed: the sidebar's width
+    /// is not a constant the editor knows, and guessing it put clicks three
+    /// characters to the left of the pointer.
+    text_origin: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    /// Width of one monospace character at the editor's font size, from the
+    /// text system. 8.4 was a guess; the face advances 8.47.
+    char_advance: std::rc::Rc<std::cell::Cell<f32>>,
     /// The editor viewport's top and height in window pixels, reported by a
     /// canvas that always paints behind the list.
     editor_box: std::rc::Rc<std::cell::Cell<Option<(f32, f32)>>>,
@@ -397,6 +427,8 @@ struct Latexpad {
     /// What the last compile's log said, parsed once so the status bar and the
     /// strip below the editor read the same list.
     problems: compile_log::Summary,
+    /// The table wizard, when it is open.
+    table_wizard: Option<TableWizard>,
     /// Whether the inline problems strip is showing. The webview shows one
     /// diagnostic panel at a time: opening the spelling pane takes this away,
     /// and asking for problems closes the pane.
@@ -492,6 +524,8 @@ impl Latexpad {
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             lint_scroll: ScrollHandle::new(),
             scroll_view: std::rc::Rc::new(std::cell::Cell::new((0, 0))),
+            text_origin: std::rc::Rc::new(std::cell::Cell::new(None)),
+            char_advance: std::rc::Rc::new(std::cell::Cell::new(MONO_ADVANCE)),
             editor_box: std::rc::Rc::new(std::cell::Cell::new(None)),
             scroll_drag: None,
             split_document: None,
@@ -530,6 +564,7 @@ impl Latexpad {
             preview_generation: 0,
             synctex: None,
             problems: compile_log::Summary::default(),
+            table_wizard: None,
             problems_open: true,
             source_bounds: std::rc::Rc::new(std::cell::RefCell::new(None)),
             palette_open: false,
@@ -568,6 +603,63 @@ impl Latexpad {
             }
             app.open_project(root, cx);
         }
+        // Dev hook: put the caret at a line:byte so its pixel position can be
+        // measured against the text it is supposed to sit in.
+        if let Ok(where_) = std::env::var("LATEXPAD_CARET") {
+            let mut parts = where_.split(':');
+            let line: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let col: usize = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if let Some(buffer) = app.buffer.as_mut() {
+                let text = buffer.line(line);
+                let byte = text
+                    .char_indices()
+                    .nth(col)
+                    .map(|(offset, _)| offset)
+                    .unwrap_or(text.len());
+                buffer.move_to(editor::Point::new(line, byte), false);
+            }
+            let origin = app
+                .source_bounds
+                .borrow()
+                .map(|bounds| f32::from(bounds.origin.x));
+            let cursor = app.buffer.as_ref().map(|b| (b.cursor.line, b.cursor.col));
+            println!(
+                "PROBE caret line={line} col={col} origin={origin:?} cursor={cursor:?} buffer={}",
+                app.buffer.is_some()
+            );
+        }
+
+        // Dev hook: open the table wizard, drive it with keys, insert.
+        if let Ok(mode) = std::env::var("LATEXPAD_TABLE") {
+            app.run_command("insert.table", cx);
+            if mode == "ui" {
+                if let Some(wizard) = app.table_wizard.as_mut() {
+                    wizard.spec.caption = "Results and discussion".to_string();
+                    wizard.spec.label = "tab:results".to_string();
+                }
+                cx.notify();
+                return app;
+            }
+            let mut wizard = app.table_wizard.take().expect("open");
+            wizard.field = 0;
+            wizard.spec.cols = 4;
+            wizard.spec.rows = 2;
+            wizard.spec.caption = "Results & more".to_string();
+            wizard.spec.label = "tab:results".to_string();
+            app.table_wizard = Some(wizard);
+            let preview = table_wizard::table_latex(&app.table_wizard.as_ref().expect("open").spec);
+            app.insert_table(cx);
+            let inserted = app
+                .buffer
+                .as_ref()
+                .is_some_and(|buffer| buffer.text().contains("\\caption{Results \\& more}"));
+            println!(
+                "PROBE table inserted={inserted} wizard_closed={} preview_lines={}",
+                app.table_wizard.is_none(),
+                preview.lines().count()
+            );
+        }
+
         // Dev hook: run the zip export (through the prompt, as a user would)
         // and say where it landed.
         if let Ok(name) = std::env::var("LATEXPAD_EXPORT_ZIP") {
@@ -1441,7 +1533,7 @@ impl Latexpad {
                             .pr_3()
                             .child(
                                 div()
-                                    .w(px(52.0))
+                                    .w(px(GUTTER_W))
                                     .pl_3()
                                     .text_right()
                                     .text_size(px(11.5))
@@ -1652,6 +1744,18 @@ fn zoom_button(
         )
 }
 
+/// Which character cell a click at `window_x` lands in, on a line of `len`
+/// characters whose first glyph starts at `origin_x`.
+///
+/// Rounded, not truncated: a click in the right half of a glyph belongs to the
+/// boundary after it, which is what makes a click feel like it landed where the
+/// pointer is. Clamped to the line, so a click past the end puts the caret at
+/// the end rather than on the next line.
+fn column_at(window_x: f32, origin_x: f32, advance: f32, len: usize) -> usize {
+    let cell = ((window_x - origin_x) / advance.max(1.0)).round();
+    (cell.max(0.0) as usize).min(len)
+}
+
 /// Copy `source` into `dir`, never over an existing file.
 fn copy_into(dir: &std::path::Path, source: &std::path::Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
@@ -1709,6 +1813,16 @@ impl Render for Latexpad {
         let context_overlay = self.context_overlay(cx);
         let project_overlay = self.project_overlay(window, cx);
 
+        // The advance of the editor's own face at its own size: a monospace
+        // font is only monospace at the metrics the shaper reports.
+        {
+            let font = gpui::font(MONO);
+            let font_id = window.text_system().resolve_font(&font);
+            if let Ok(advance) = window.text_system().advance(font_id, px(14.0), '0') {
+                self.char_advance.set(f32::from(advance.width));
+            }
+        }
+
         let source = {
             self.refresh_folds();
             let count = self.visible.len();
@@ -1752,12 +1866,27 @@ impl Render for Latexpad {
                             .when(ix == cursor_line, |row| row.bg(rgb(tokens.panel2)))
                             .child(
                                 div()
-                                    .w(px(52.0))
+                                    .w(px(GUTTER_W))
                                     .pl_3()
+                                    .relative()
                                     .text_right()
                                     .text_size(px(11.5))
                                     .text_color(rgb(tokens.muted))
-                                    .child(format!("{}", ix + 1)),
+                                    .child(format!("{}", ix + 1))
+                                    .child({
+                                        let origin = this.text_origin.clone();
+                                        canvas(
+                                            move |bounds, _window, _cx| {
+                                                origin.set(Some(f32::from(bounds.origin.x)));
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .w(px(1.0))
+                                        .h(px(1.0))
+                                    }),
                             )
                             .child({
                                 // Fold marker: only rows that open a region get
@@ -1816,7 +1945,30 @@ impl Render for Latexpad {
                         // into the run at the caret's byte offset. Splitting the
                         // span instead of measuring text keeps the caret exact
                         // for any font, and costs one extra element on one row.
-                        let mut spans = div().flex().flex_row().flex_1().overflow_hidden();
+                        let mut spans = div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .relative()
+                            .overflow_hidden();
+                        // The text element reports its own origin: the gutter is
+                        // 52 plus a gap, but the row may also be padded and the
+                        // sidebar is not a width this file knows. Measure, do not
+                        // assume -- a click 25 px off is three characters off.
+                        spans = spans.child({
+                            let origin = this.text_origin.clone();
+                            canvas(
+                                move |bounds, _window, _cx| {
+                                    origin.set(Some(f32::from(bounds.origin.x)));
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(1.0))
+                            .h(px(1.0))
+                        });
                         let mut caret_drawn = false;
                         let is_caret_line = ix == cursor_line;
                         for span in highlight::spans(line) {
@@ -2276,6 +2428,9 @@ impl Render for Latexpad {
             .when(self.words_open, |root| root.child(words_overlay))
             .when_some(context_overlay, |root, menu| root.child(menu))
             .when(self.project_sheet, |root| root.child(project_overlay))
+            .when(self.table_wizard.is_some(), |root| {
+                root.child(self.table_overlay(window, cx))
+            })
             // A drop anywhere in the window -- the compositor delivers it to
             // whatever is under the pointer, and the root covers all of it.
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
@@ -2495,12 +2650,17 @@ impl Latexpad {
     /// completion popup uses, so a click and a popup agree about where a
     /// character is.
     fn place_caret(&mut self, line: usize, window_x: f32, cx: &mut Context<Self>) {
-        let origin_x = self
-            .source_bounds
-            .borrow()
-            .map(|bounds| f32::from(bounds.origin.x))
+        let text_origin_x = self
+            .text_origin
+            .get()
+            .or_else(|| {
+                self.source_bounds
+                    .borrow()
+                    .map(|bounds| f32::from(bounds.origin.x))
+            })
             .unwrap_or(0.0);
-        let column = ((window_x - origin_x - 64.0) / MONO_ADVANCE).max(0.0) as usize;
+        let advance = self.char_advance.get().max(1.0);
+        let text_origin = text_origin_x;
         let Some(buffer) = self.buffer.as_mut() else {
             return;
         };
@@ -2508,6 +2668,7 @@ impl Latexpad {
         // Clamp to a character boundary: `move_to` takes bytes, and a click
         // between characters must not land inside one.
         let text = buffer.line(line);
+        let column = column_at(window_x, text_origin, advance, text.chars().count());
         let mut byte = 0;
         for (seen, (offset, _)) in text.char_indices().enumerate() {
             if seen == column {
@@ -3236,9 +3397,9 @@ impl Latexpad {
                 cx.notify();
             }
             "insert.table" => {
-                self.insert_template(
-                    "\\begin{table}[h]\n  \\centering\n  \\begin{tabular}{ll}\n    \\toprule\n     &  \\\\\n    \\midrule\n     &  \\\\\n    \\bottomrule\n  \\end{tabular}\n  \\caption{}\n  \\label{tab:}\n\\end{table}\n",
-                );
+                // The wizard rather than a fixed skeleton: rows, columns and
+                // caption are the three things an author always edits anyway.
+                self.table_wizard = Some(TableWizard::new());
                 cx.notify();
             }
             "word.count" => {
@@ -3444,7 +3605,7 @@ impl Latexpad {
             .map(|buffer| (buffer.caret_chars(), buffer.cursor.line))
             .unwrap_or((0, 0));
         let row = line.saturating_sub(self.anchor_line) as f32;
-        let x = origin_x + 64.0 + column as f32 * MONO_ADVANCE;
+        let x = origin_x + column as f32 * self.char_advance.get();
         // The point given to `anchored` is the card's *bottom* edge in practice
         // (its top lands at `y - height`), so the row below the caret is the
         // point, plus the card's own height to push the top edge there.
@@ -3808,6 +3969,381 @@ impl Latexpad {
                         ),
                 ),
         )
+    }
+
+    /// The table wizard: counts, caption, label and a live preview of the
+    /// LaTeX that Insert will drop in.
+    ///
+    /// Each piece is built into a local before the card is assembled: a
+    /// `cx.listener` borrows the context, and two of them cannot be alive at
+    /// once inside one expression.
+    fn table_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.tokens;
+        let viewport = window.viewport_size();
+        let width: f32 = viewport.width.into();
+        let height: f32 = viewport.height.into();
+        let wizard = self.table_wizard.as_ref().expect("open");
+        let spec = wizard.spec.clone();
+        let field = wizard.field;
+        let preview = table_wizard::table_latex(&spec);
+
+        let counts = self.table_counts(field, &spec, cx);
+        let caption = self.table_field(2, "Caption", &spec.caption, field, cx);
+        let label = self.table_field(3, "Label", &spec.label, field, cx);
+        let hint = format!(
+            "Booktabs: {} · Float: {} · Tab/↑↓ selects, Enter inserts, Esc closes",
+            if spec.top_rule && spec.header_rule && spec.bottom_rule {
+                "on"
+            } else if spec.top_rule || spec.header_rule || spec.bottom_rule {
+                "partial"
+            } else {
+                "off"
+            },
+            if spec.float { "on" } else { "off" }
+        );
+
+        let card = div()
+            .w(px(460.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .py(px(10.0))
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(tokens.border))
+            .bg(rgb(tokens.panel))
+            .shadow_lg()
+            // Clicks inside the card are not dismissals.
+            .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            .child(
+                div()
+                    .px(px(12.0))
+                    .pb(px(6.0))
+                    .text_size(px(10.5))
+                    .text_color(rgb(tokens.muted))
+                    .child("TABLE"),
+            )
+            .child(counts)
+            .child(caption)
+            .child(label)
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(tokens.muted))
+                    .child(hint),
+            )
+            .child(
+                div()
+                    .mx(px(12.0))
+                    .my(px(4.0))
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(tokens.panel2))
+                    .border_1()
+                    .border_color(rgb(tokens.border))
+                    .font_family("monospace")
+                    .text_size(px(11.5))
+                    .text_color(rgb(tokens.text))
+                    .child(preview),
+            );
+
+        let backdrop = div()
+            .w(px(width))
+            .h(px(height))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x0b0b0dcc))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.table_wizard = None;
+                    cx.notify();
+                }),
+            )
+            .child(card);
+
+        deferred(
+            anchored()
+                .position_mode(gpui::AnchoredPositionMode::Window)
+                .position(point(px(0.0), px(0.0)))
+                .child(backdrop),
+        )
+    }
+
+    /// Columns − / value / + and Rows − / value / +, one row.
+    fn table_counts(
+        &self,
+        field: usize,
+        spec: &table_wizard::TableSpec,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = self.tokens;
+        let cols_step = |delta: i32, cx: &mut Context<Self>, tokens: crate::theme::ThemeTokens| {
+            let name = if delta > 0 { "cols+" } else { "cols-" };
+            div()
+                .id(gpui::ElementId::Name(name.into()))
+                .size(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .bg(rgb(tokens.panel2))
+                .text_size(px(12.0))
+                .hover(|button| button.bg(rgb(tokens.border)))
+                .child(if delta > 0 { "+" } else { "−" })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.adjust_table("cols", delta);
+                        cx.notify();
+                    }),
+                )
+        };
+        let rows_step = |delta: i32, cx: &mut Context<Self>, tokens: crate::theme::ThemeTokens| {
+            let name = if delta > 0 { "rows+" } else { "rows-" };
+            div()
+                .id(gpui::ElementId::Name(name.into()))
+                .size(px(20.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .bg(rgb(tokens.panel2))
+                .text_size(px(12.0))
+                .hover(|button| button.bg(rgb(tokens.border)))
+                .child(if delta > 0 { "+" } else { "−" })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.adjust_table("rows", delta);
+                        cx.notify();
+                    }),
+                )
+        };
+
+        let cols_minus = cols_step(-1, cx, tokens);
+        let cols_plus = cols_step(1, cx, tokens);
+        let rows_minus = rows_step(-1, cx, tokens);
+        let rows_plus = rows_step(1, cx, tokens);
+
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(3.0))
+            .when(field == 0, |row| row.bg(rgb(tokens.panel2)))
+            .child(
+                div()
+                    .w(px(84.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(tokens.muted))
+                    .child("Columns"),
+            )
+            .child(cols_minus)
+            .child(
+                div()
+                    .w(px(24.0))
+                    .text_center()
+                    .text_size(px(12.5))
+                    .child(format!("{}", table_wizard::count(spec.cols))),
+            )
+            .child(cols_plus)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .w(px(36.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(tokens.muted))
+                    .child("Rows"),
+            )
+            .child(rows_minus)
+            .child(
+                div()
+                    .w(px(24.0))
+                    .text_center()
+                    .text_size(px(12.5))
+                    .child(format!("{}", table_wizard::count(spec.rows))),
+            )
+            .child(rows_plus);
+
+        // Selecting the counts with a click is how a keyboard-less user edits
+        // them; the buttons above are the edit.
+        row = row.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, _window, cx| {
+                if let Some(wizard) = this.table_wizard.as_mut() {
+                    wizard.field = 0;
+                }
+                cx.notify();
+            }),
+        );
+        row
+    }
+
+    /// One editable text field of the wizard (caption or label).
+    fn table_field(
+        &self,
+        index: usize,
+        name: &'static str,
+        value: &str,
+        field: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = self.tokens;
+        let selected = field == index;
+        div()
+            .id(gpui::ElementId::Name(format!("table-field-{index}").into()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(5.0))
+            .when(selected, |row| row.bg(rgb(tokens.panel2)))
+            .child(
+                div()
+                    .w(px(84.0))
+                    .text_size(px(12.0))
+                    .text_color(rgb(tokens.muted))
+                    .child(name),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(rgb(if selected { tokens.accent } else { tokens.text }))
+                    .child(if value.is_empty() {
+                        "—".to_string()
+                    } else {
+                        value.to_string()
+                    }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, _window, cx| {
+                    if let Some(wizard) = this.table_wizard.as_mut() {
+                        wizard.field = index;
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+
+    /// Change a count from the wizard's own buttons or keys.
+    fn adjust_table(&mut self, which: &str, delta: i32) {
+        let Some(wizard) = self.table_wizard.as_mut() else {
+            return;
+        };
+        match which {
+            "cols" => wizard.spec.cols = (wizard.spec.cols + delta).clamp(1, 20),
+            "rows" => wizard.spec.rows = (wizard.spec.rows + delta).clamp(1, 20),
+            _ => {}
+        }
+    }
+
+    /// Insert the wizard's table at the caret and close it.
+    fn insert_table(&mut self, cx: &mut Context<Self>) {
+        let Some(wizard) = self.table_wizard.take() else {
+            return;
+        };
+        let latex = table_wizard::table_latex(&wizard.spec);
+        if let Some(buffer) = self.buffer.as_mut() {
+            buffer.insert_block(&latex);
+        }
+        self.status = SharedString::from("Table inserted");
+        cx.notify();
+    }
+
+    /// Keys while the wizard is open. Returns true when the key was consumed.
+    fn table_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(wizard) = self.table_wizard.as_ref() else {
+            return false;
+        };
+        let key = event.keystroke.key.as_str();
+        let field = wizard.field;
+        match key {
+            "escape" => {
+                self.table_wizard = None;
+                cx.notify();
+                true
+            }
+            "enter" => {
+                self.insert_table(cx);
+                true
+            }
+            "tab" | "down" => {
+                if let Some(wizard) = self.table_wizard.as_mut() {
+                    wizard.field = (wizard.field + 1) % 4;
+                }
+                cx.notify();
+                true
+            }
+            "up" => {
+                if let Some(wizard) = self.table_wizard.as_mut() {
+                    wizard.field = (wizard.field + 3) % 4;
+                }
+                cx.notify();
+                true
+            }
+            "left" => {
+                self.adjust_table(if field == 1 { "rows" } else { "cols" }, -1);
+                cx.notify();
+                true
+            }
+            "right" => {
+                self.adjust_table(if field == 1 { "rows" } else { "cols" }, 1);
+                cx.notify();
+                true
+            }
+            "backspace" => {
+                if let Some(wizard) = self.table_wizard.as_mut() {
+                    match field {
+                        2 => {
+                            wizard.spec.caption.pop();
+                        }
+                        3 => {
+                            wizard.spec.label.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                cx.notify();
+                true
+            }
+            _ => {
+                if let Some(character) = event.keystroke.key_char.as_ref() {
+                    if event.keystroke.modifiers.control {
+                        return true;
+                    }
+                    if let Some(wizard) = self.table_wizard.as_mut() {
+                        match field {
+                            2 if character.chars().all(|c| !c.is_control()) => {
+                                wizard.spec.caption.push_str(character);
+                            }
+                            3 if character.chars().all(|c| !c.is_control()) => {
+                                wizard.spec.label.push_str(character);
+                            }
+                            0 if character.chars().all(|c| c.is_ascii_digit()) => {
+                                let digit: i32 = character.parse().unwrap_or(0);
+                                wizard.spec.cols = if digit == 0 { 10 } else { digit };
+                            }
+                            1 if character.chars().all(|c| c.is_ascii_digit()) => {
+                                let digit: i32 = character.parse().unwrap_or(0);
+                                wizard.spec.rows = if digit == 0 { 10 } else { digit };
+                            }
+                            _ => {}
+                        }
+                    }
+                    cx.notify();
+                    return true;
+                }
+                false
+            }
+        }
     }
 
     /// The symbol picker: one grid, one click, one insertion.
@@ -5347,6 +5883,10 @@ impl Latexpad {
         if self.prompt_key(event, cx) {
             return;
         }
+        // The wizard owns the keyboard while it is open, for the same reason.
+        if self.table_wizard.is_some() && self.table_key(event, cx) {
+            return;
+        }
 
         if modifiers.control {
             match key {
@@ -5842,7 +6382,12 @@ fn probe(cx: &mut App) {
             .borrow()
             .map(|bounds| f32::from(bounds.origin.x))
             .unwrap_or(0.0);
-        this.place_caret(2, pane_x + 64.0 + 5.0 * MONO_ADVANCE, cx);
+        // Aim at the middle of cell 5, using the *measured* text origin, the
+        // way a pointer would: this is the click path, not the caret API.
+        let origin = this.text_origin.get().unwrap_or(pane_x);
+        let advance = this.char_advance.get();
+        // A third of the way into cell 5: unambiguously that cell.
+        this.place_caret(2, origin + 5.3 * advance, cx);
         if let Some(buffer) = this.buffer.as_ref() {
             println!(
                 "PROBE click_caret line={} col={}",
@@ -6154,6 +6699,35 @@ fn probe(cx: &mut App) {
                     before,
                     this.editor_box.get()
                 );
+                // Click mapping: the middle of cell N must land on column N.
+                if let Some(origin) = this.text_origin.get() {
+                    let advance = this.char_advance.get();
+                    let mut results = Vec::new();
+                    let text_origin = origin;
+                    let len = this
+                        .buffer
+                        .as_ref()
+                        .map(|buffer| buffer.line(0).chars().count())
+                        .unwrap_or(0);
+                    for col in [0_usize, 3, 10, 20] {
+                        let mid = text_origin + col as f32 * advance + advance / 2.0;
+                        let left = text_origin + col as f32 * advance;
+                        results.push((
+                            col,
+                            column_at(mid, text_origin, advance, len),
+                            column_at(left, text_origin, advance, len),
+                            column_at(left + advance - 0.1, text_origin, advance, len),
+                        ));
+                    }
+                    println!(
+                        "PROBE click_map origin={origin} advance={advance} results={results:?}"
+                    );
+                    // A click left of the text is column 0, not a negative cell.
+                    println!(
+                        "PROBE click_before_text={}",
+                        column_at(text_origin - 40.0, text_origin, advance, len)
+                    );
+                }
                 println!(
                     "PROBE scroll view={:?} box={:?} rows={}",
                     this.scroll_view.get(),
