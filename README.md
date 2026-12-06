@@ -8,6 +8,10 @@ The UI is **Tauri 2 + CodeMirror 6** (`tauri/`); all behaviour lives in
 **`crates/core`**, which has no GUI dependency, so compile, lint and SyncTeX code
 is testable on its own and the frontend only deals with state and messages.
 
+The native rewrite on GPUI lives in its own repository,
+[**latexpad-gpui**](https://github.com/SRXYT/latexpad-gpui): same core, no
+webview. The two are developed separately so neither can break the other.
+
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
 │ ☰   File  Edit  Insert  View  Format               ─  □  ×    Compile │
@@ -31,24 +35,6 @@ crates/core/            no UI: compile, lint, SyncTeX, project files
   latex_lint.rs         LaTeX masking + Harper, offsets converted to UTF-16
   synctex.rs            SyncTeX reader: boxes, point records, forward/reverse search
   project.rs            find/read/save .tex files
-gpui/                   the native rewrite (package `latexpad-gpui`)
-  src/main.rs           the view: layout, keys, menus, prompt bar, palette,
-                        completions, compile, SyncTeX, and the probe
-  src/editor.rs         buffer, caret, selection, undo, wraps and list edits
-  src/highlight.rs      the LaTeX line scanner (commands, comments, maths)
-  src/fold.rs           fold ranges: environments and section nesting
-  src/wordstats.rs      words, characters, sentences, reading time
-  src/lint_view.rs      Harper diagnostics as panel rows
-  src/menus.rs          the menu bar, as data that names palette commands
-  src/palette_view.rs   palette card geometry
-  src/compile_log.rs    Tectonic's log, parsed once for the chip and the strip
-  src/settings.rs       what the app remembers between runs
-  src/synctex_view.rs   bitmap pixels <-> PDF points, forward and reverse
-  src/pdf.rs            hayro rasterisation, one page at a time
-  src/theme.rs          the palettes, applied to both chrome and syntax
-  src/tree.rs           project tree scan
-  src/panels.rs         the tested, context-free parts of the sidebar panels
-  src/themes_data.rs    sixteen palettes, generated from the webview's themes.ts
 tauri/                  the app (self-contained Cargo project)
   src/main.ts           app state, documents, compile, lint, menus, wiring, and the
                         headless debug harness (`runDebugHarness`)
@@ -69,39 +55,6 @@ tauri/                  the app (self-contained Cargo project)
   index.html            static skeleton: chrome, panes, zoom menu, panels
   src-tauri/src/lib.rs  thin command surface over latexpad-core + file ops
 ```
-
-## The native frontend
-
-`gpui/` is a second frontend over the same `crates/core`: a native window instead
-of a webview, on GPUI. It is **not a replacement yet** — `tauri/` is still the
-shipped app — but it runs the same project model and covers most of the daily
-loop.
-
-```sh
-cd gpui && cargo run --release -- ~/Projects/latexpad-demo
-```
-
-What it does today: the project tree, outline and project search (all three are
-ways into the document — clicking a row opens the file and puts the caret on the
-line), a syntax-highlighted editor with character-level selection, click-to-place
-caret, undo/redo, clipboard, folding with a gutter marker and a `… N lines` count,
-completion of commands and environments anchored under the caret, find-in-document
-and go-to-line on one prompt bar, a floating command palette, four menus, sixteen
-themes in a gallery with colour swatches, compile with the log parsed into a
-problem strip, every page of the PDF in a virtualised stack, SyncTeX in both
-directions (click the page for the source, `Ctrl+L` for the box on the page),
-Harper spelling and grammar in a sidebar panel, word count and reading time, a
-split editor for two views of one document, save/save-as/export/print, and a
-settings file that remembers the theme, zoom, panel and session.
-
-Tabs keep several documents open, each with its own undo history and unsaved
-edits — a buffer that leaves the screen is parked, not reloaded. Autosave is a
-toggle, off by default: it writes 1.5 s after typing stops. The symbol picker
-offers sixty symbols with the command under each glyph.
-
-Not there yet, in rough order of how much it is missed: compile-on-idle, the
-table wizard, per-project settings, drag and drop, IME, and a glyph-level caret
-(the caret is exactly placed, but it does not blink).
 
 ## Requirements
 
@@ -581,33 +534,6 @@ Menus, the rail, the file tree, tabs, the status bar and the palette are
 controls, not prose: `user-select: none` keeps a press-and-drag from painting a
 text selection over them. The editor, the PDF text layer, the compile log and
 dialog bodies stay selectable, because that is where text worth copying lives.
-
-### Word counts (native frontend)
-
-File ▸ Word count reports the selection, the section the caret is in (from its
-heading to the next heading of the same or higher level) and the whole document,
-each as words, characters and lines. Commands are stripped for the count while
-heading and caption text is kept, so `\section{Results}` contributes its word.
-
-## Shortcuts (native frontend)
-
-| Keys | Does |
-| --- | --- |
-| `Ctrl+Enter` | Compile |
-| `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
-| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
-| `Ctrl+A` `Ctrl+C` `Ctrl+X` `Ctrl+V` | Select all, copy, cut, paste |
-| `Ctrl+F` / `Ctrl+Shift+F` | Find in document / find in project |
-| `Ctrl+G` | Go to line |
-| `Ctrl+L` | Put the caret's line on the page (forward search) |
-| `Ctrl+P` | Command palette |
-| `Ctrl+Shift+B` / `Ctrl+Shift+I` | Bold / italic around the selection |
-| `Ctrl+T` | Next theme; `Ctrl+Shift+P` then `theme` for the gallery |
-| `Ctrl+B` | Toggle the sidebar |
-| `Tab` / `Enter` / `Esc` | Accept, accept, dismiss a completion |
-
-Clicking a page reverses that jump: the caret lands on the source line that
-produced the text under the pointer.
 
 ## Shortcuts
 
