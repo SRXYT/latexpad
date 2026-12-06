@@ -54,6 +54,74 @@ use theme::ThemeTokens;
 /// Which section the sidebar is showing. The rail switches between them; the
 /// panel beside it changes while the rail stays put, the same disclosure rule
 /// the webview build used.
+/// The symbol picker's catalogue: `(what it looks like, what it inserts)`.
+///
+/// Grouped as a maths author thinks — Greek, operators, relations, arrows,
+/// delimiters — because a flat list of sixty commands is a list nobody scans.
+const SYMBOLS: &[(&str, &str)] = &[
+    ("α", "\\alpha"),
+    ("β", "\\beta"),
+    ("γ", "\\gamma"),
+    ("δ", "\\delta"),
+    ("ε", "\\epsilon"),
+    ("ζ", "\\zeta"),
+    ("η", "\\eta"),
+    ("θ", "\\theta"),
+    ("λ", "\\lambda"),
+    ("μ", "\\mu"),
+    ("ν", "\\nu"),
+    ("ξ", "\\xi"),
+    ("π", "\\pi"),
+    ("ρ", "\\rho"),
+    ("σ", "\\sigma"),
+    ("τ", "\\tau"),
+    ("φ", "\\phi"),
+    ("χ", "\\chi"),
+    ("ψ", "\\psi"),
+    ("ω", "\\omega"),
+    ("Γ", "\\Gamma"),
+    ("Δ", "\\Delta"),
+    ("Θ", "\\Theta"),
+    ("Λ", "\\Lambda"),
+    ("Ξ", "\\Xi"),
+    ("Π", "\\Pi"),
+    ("Σ", "\\Sigma"),
+    ("Φ", "\\Phi"),
+    ("Ψ", "\\Psi"),
+    ("Ω", "\\Omega"),
+    ("±", "\\pm"),
+    ("×", "\\times"),
+    ("÷", "\\div"),
+    ("·", "\\cdot"),
+    ("∑", "\\sum"),
+    ("∏", "\\prod"),
+    ("∫", "\\int"),
+    ("∂", "\\partial"),
+    ("∇", "\\nabla"),
+    ("√", "\\sqrt{}"),
+    ("∞", "\\infty"),
+    ("≈", "\\approx"),
+    ("≠", "\\neq"),
+    ("≤", "\\leq"),
+    ("≥", "\\geq"),
+    ("∈", "\\in"),
+    ("⊂", "\\subset"),
+    ("∪", "\\cup"),
+    ("∩", "\\cap"),
+    ("∀", "\\forall"),
+    ("∃", "\\exists"),
+    ("¬", "\\neg"),
+    ("→", "\\to"),
+    ("←", "\\leftarrow"),
+    ("⇒", "\\Rightarrow"),
+    ("⇔", "\\Leftrightarrow"),
+    ("↦", "\\mapsto"),
+    ("⟨", "\\langle"),
+    ("⟩", "\\rangle"),
+    ("{", "\\{"),
+    ("}", "\\}"),
+];
+
 /// What the prompt bar is asking for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptKind {
@@ -163,6 +231,8 @@ struct Latexpad {
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     lint_scroll: ScrollHandle,
+    /// The symbol picker, when it is open.
+    symbols_open: bool,
     /// Save a moment after typing stops, and the revision last saved.
     autosave: bool,
     autosave_revision: u64,
@@ -298,6 +368,7 @@ impl Latexpad {
             sync_marker: None,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             lint_scroll: ScrollHandle::new(),
+            symbols_open: false,
             autosave: saved.autosave,
             autosave_revision: u64::MAX,
             theme_picker: false,
@@ -349,6 +420,11 @@ impl Latexpad {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             app.open_project(root, cx);
         }
+        // Dev hook: open the symbol picker.
+        if std::env::var_os("LATEXPAD_SYMBOLS").is_some() {
+            app.symbols_open = true;
+        }
+
         // Dev hook: open the theme gallery.
         if std::env::var_os("LATEXPAD_THEMES").is_some() {
             app.theme_picker = true;
@@ -1033,6 +1109,7 @@ impl Render for Latexpad {
         let palette_overlay = self.palette_overlay(window);
         let prompt_overlay = self.prompt_overlay(window);
         let theme_overlay = self.theme_overlay(window, cx);
+        let symbols_overlay = self.symbols_overlay(window, cx);
 
         let source = {
             self.refresh_folds();
@@ -1478,6 +1555,7 @@ impl Render for Latexpad {
             .when(self.palette_open, |root| root.child(palette_overlay))
             .when(self.prompt.is_some(), |root| root.child(prompt_overlay))
             .when(self.theme_picker, |root| root.child(theme_overlay))
+            .when(self.symbols_open, |root| root.child(symbols_overlay))
     }
 }
 
@@ -2311,6 +2389,10 @@ impl Latexpad {
                 );
                 cx.notify();
             }
+            "insert.symbol" => {
+                self.symbols_open = true;
+                cx.notify();
+            }
             "insert.citation" => {
                 self.insert_template("\\cite{}");
                 cx.notify();
@@ -2479,6 +2561,93 @@ impl Latexpad {
     /// The palette: a dimming backdrop covering the window, with the card
     /// centred near the top — the layout every command palette uses, and the
     /// backdrop is what makes it read as a layer above the app.
+    /// The symbol picker: one grid, one click, one insertion.
+    fn symbols_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.tokens;
+        let viewport = window.viewport_size();
+        let width: f32 = viewport.width.into();
+        let height: f32 = viewport.height.into();
+
+        let mut grid = div().flex().flex_row().flex_wrap().gap_1();
+        for (glyph, command) in SYMBOLS {
+            let insert = *command;
+            grid = grid.child(
+                div()
+                    .id(gpui::ElementId::Name(format!("symbol-{command}").into()))
+                    .size_8()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .bg(rgb(tokens.panel2))
+                    .text_size(px(14.0))
+                    .text_color(rgb(tokens.text))
+                    .hover(|cell| cell.bg(rgb(tokens.accent)))
+                    .child(*glyph)
+                    // The command is the tooltip: a glyph with no name is a
+                    // guess, and the whole point is writing source, not symbols.
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(rgb(tokens.muted))
+                            .child(insert),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            if let Some(buffer) = this.buffer.as_mut() {
+                                buffer.insert_block(insert);
+                            }
+                            this.symbols_open = false;
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+
+        deferred(
+            anchored()
+                .position_mode(gpui::AnchoredPositionMode::Window)
+                .position(point(px(0.0), px(0.0)))
+                .child(
+                    div()
+                        .w(px(width))
+                        .h(px(height))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::rgba(0x0b0b0dcc))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.symbols_open = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(420.0))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_3()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(rgb(tokens.border))
+                                .bg(rgb(tokens.panel))
+                                .shadow_lg()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(tokens.muted))
+                                        .child("SYMBOLS"),
+                                )
+                                .child(grid),
+                        ),
+                ),
+        )
+    }
+
     /// The theme gallery: every palette, with its colours, in one list.
     ///
     /// A theme picker that shows names alone asks the author to remember what

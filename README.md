@@ -94,10 +94,14 @@ Harper spelling and grammar in a sidebar panel, word count and reading time, a
 split editor for two views of one document, save/save-as/export/print, and a
 settings file that remembers the theme, zoom, panel and session.
 
-Not there yet, in rough order of how much it is missed: tabs for several
-documents, autosave and compile-on-idle, the table wizard and the symbol picker,
-per-project settings, drag and drop, IME, and a glyph-level caret (the caret is
-exactly placed, but it does not blink).
+Tabs keep several documents open, each with its own undo history and unsaved
+edits — a buffer that leaves the screen is parked, not reloaded. Autosave is a
+toggle, off by default: it writes 1.5 s after typing stops. The symbol picker
+offers sixty symbols with the command under each glyph.
+
+Not there yet, in rough order of how much it is missed: compile-on-idle, the
+table wizard, per-project settings, drag and drop, IME, and a glyph-level caret
+(the caret is exactly placed, but it does not blink).
 
 ## Requirements
 
