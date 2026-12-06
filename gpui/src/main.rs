@@ -148,6 +148,11 @@ struct Latexpad {
     pages: Vec<pdf::RenderedPage>,
     /// How many pages the last render found, for the header.
     page_count: usize,
+    /// The preview's page list: virtualised, so a 200-page document only paints
+    /// the pages on screen, and `scroll_to_item` can reach any of them.
+    page_list: gpui::ListState,
+    /// Where the caret's line landed in the PDF, for a forward search.
+    sync_marker: Option<(usize, (f32, f32, f32, f32))>,
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     preview_scroll: ScrollHandle,
@@ -273,6 +278,8 @@ impl Latexpad {
             compile_ms: 0,
             pages: Vec::new(),
             page_count: 0,
+            page_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.0)),
+            sync_marker: None,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             preview_scroll: ScrollHandle::new(),
             lint_scroll: ScrollHandle::new(),
@@ -342,6 +349,26 @@ impl Latexpad {
                 });
             })
             .detach();
+        }
+
+        // Dev hook: forward-search a line once the compile has landed.
+        if let Ok(line) = std::env::var("LATEXPAD_LOCATE") {
+            if let Ok(line) = line.parse::<usize>() {
+                cx.spawn(async move |this, cx| {
+                    // Compile first: a locate without an index says so, and a
+                    // hook that only says so is a hook that proves nothing.
+                    let _ = this.update(cx, |this, cx| this.compile(cx));
+                    cx.background_executor()
+                        .timer(Duration::from_millis(4000))
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.jump_to_line(line);
+                        this.locate_in_pdf(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
 
         // Dev hook: collapse the largest region at startup.
@@ -731,6 +758,7 @@ impl Latexpad {
                     None => {
                         this.page_count = count;
                         this.pages = pages;
+                        this.page_list.reset(this.pages.len());
                     }
                     Some(error) => {
                         // Keep the previous page rather than blanking the pane:
@@ -738,6 +766,7 @@ impl Latexpad {
                         if !pages.is_empty() {
                             this.page_count = count;
                             this.pages = pages;
+                            this.page_list.reset(this.pages.len());
                         }
                         this.status = SharedString::from(error);
                     }
@@ -1219,6 +1248,43 @@ impl Latexpad {
     fn refresh_palette(&mut self) {
         self.palette_ranked = palette::rank(&self.palette_query, palette::commands());
         self.palette_active = 0;
+    }
+
+    /// Forward search: put a box on the page where the caret's line was set.
+    ///
+    /// SyncTeX records a box's `y` as its baseline, so the rectangle starts a
+    /// height above it. The page is scrolled into view with the list's own
+    /// reveal, which is why the preview is a list and not a stack of divs.
+    fn locate_in_pdf(&mut self, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffer.as_ref() else {
+            return;
+        };
+        let path = buffer.path.clone();
+        let line = (buffer.cursor.line + 1) as u32;
+        let Some(index) = self.synctex.as_ref() else {
+            self.status = SharedString::from("No SyncTeX index yet — compile first");
+            cx.notify();
+            return;
+        };
+        let Some(hit) = synctex_view::forward_box(index, &path, line) else {
+            self.status = SharedString::from(format!("Nothing on the page for line {line}"));
+            cx.notify();
+            return;
+        };
+        let page = (hit.page as usize).saturating_sub(1);
+        let marker = (
+            page,
+            (
+                hit.x as f32,
+                (hit.y - hit.height) as f32,
+                hit.width.max(8.0) as f32,
+                hit.height.max(6.0) as f32,
+            ),
+        );
+        self.sync_marker = Some(marker);
+        self.page_list.scroll_to_reveal_item(page);
+        self.status = SharedString::from(format!("Page {} · line {line}", hit.page));
+        cx.notify();
     }
 
     /// Turn a click on the page into a caret in the source.
@@ -1795,6 +1861,7 @@ impl Latexpad {
                 self.insert_template("\\cite{}");
                 cx.notify();
             }
+            "synctex.locate" => self.locate_in_pdf(cx),
             "find.document" => self.open_prompt(PromptKind::Find, cx),
             "goto.line" => self.open_prompt(PromptKind::GotoLine, cx),
             "doc.new" => {
@@ -2469,70 +2536,154 @@ impl Latexpad {
         let page_bounds = self.page_bounds.clone();
         page_bounds.borrow_mut().resize(self.pages.len(), None);
 
-        let mut column = div()
-            .id("preview-pages")
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_4()
-            .py_4()
-            .flex_1()
-            .overflow_y_scroll()
-            .track_scroll(&self.preview_scroll);
+        // The pages the list will draw, cloned once per frame. `RenderImage` is
+        // behind an `Arc`, so this copies pointers, not bitmaps.
+        let pages: Vec<(std::sync::Arc<gpui::RenderImage>, f32, f32)> = self
+            .pages
+            .iter()
+            .map(|page| {
+                let (width_pt, height_pt) = page.size;
+                (
+                    page.image.clone(),
+                    shown_w * (height_pt / width_pt),
+                    width_pt,
+                )
+            })
+            .collect();
+        let entity = cx.entity().downgrade();
+        let marker = self.sync_marker;
+        let page_list = self.page_list.clone();
 
-        if self.pages.is_empty() {
-            column = column.child(
+        let body: gpui::AnyElement = if pages.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(rgb(tokens.muted))
+                .child("Compile to see the page")
+                .into_any_element()
+        } else {
+            let items = pages.clone();
+            let entity = cx.entity().downgrade();
+            let marker = self.sync_marker;
+            let bounds_sink = self.page_bounds.clone();
+            bounds_sink.borrow_mut().resize(items.len(), None);
+            gpui::list(self.page_list.clone(), move |index, _window, cx| {
+                let Some((image, shown_h, width_pt)) = items.get(index).cloned() else {
+                    return div().into_any_element();
+                };
+                let entity = entity.clone();
+                let page_marker = marker
+                    .filter(|(page, _)| *page == index)
+                    .map(|(_, rect)| rect);
+                let sink = bounds_sink.clone();
+                let click_entity = entity.clone();
+
                 div()
-                    .mt_8()
-                    .text_size(px(12.0))
-                    .text_color(rgb(tokens.muted))
-                    .child("Compile to see the page"),
-            );
-        }
-
-        for (index, page) in self.pages.iter().enumerate() {
-            let (width_pt, height_pt) = page.size;
-            let shown_h = shown_w * (height_pt / width_pt);
-            let sink = page_bounds.clone();
-            let image = page.image.clone();
-
-            column = column.child(
-                div()
+                    .id(("page", index))
                     .flex_none()
-                    .w(px(shown_w))
-                    .h(px(shown_h))
-                    .shadow_lg()
-                    // First child: reports this page's top-left, which is what
-                    // the click mapping needs.
+                    .flex()
+                    .justify_center()
+                    .py_2()
+                    .w_full()
                     .child(
-                        canvas(
-                            move |bounds, _window, _cx| {
-                                if let Some(slot) = sink.borrow_mut().get_mut(index) {
-                                    *slot = Some(bounds);
-                                }
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .h(px(0.0)),
+                        div()
+                            .relative()
+                            .w(px(shown_w))
+                            .h(px(shown_h))
+                            .shadow_lg()
+                            // Reports this page's box, which is what turns a
+                            // window-space click into a page-space one.
+                            .child(
+                                canvas(
+                                    move |bounds, _window, _cx| {
+                                        if let Some(slot) = sink.borrow_mut().get_mut(index) {
+                                            let _ = slot.insert(bounds);
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .w(px(shown_w))
+                                .h(px(shown_h)),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |event: &MouseDownEvent, _window, cx| {
+                                    let origin = click_entity
+                                        .update(cx, |this, _cx| {
+                                            this.page_bounds.borrow().get(index).copied().flatten()
+                                        })
+                                        .ok()
+                                        .flatten()
+                                        .map(|bounds| bounds.origin);
+                                    let Some(origin) = origin else { return };
+                                    let local = (
+                                        f32::from(event.position.x) - f32::from(origin.x),
+                                        f32::from(event.position.y) - f32::from(origin.y),
+                                    );
+                                    let _ = click_entity.update(cx, |this, cx| {
+                                        this.jump_to_source(index, local, (shown_w, shown_h), cx);
+                                    });
+                                },
+                            )
+                            .child(gpui::img(image).w(px(shown_w)).h(px(shown_h)))
+                            // The marker is a *later* sibling than the image:
+                            // children paint in order, and a box painted before
+                            // the page is a box behind the paper.
+                            .when_some(page_marker, |page, rect| {
+                                // The forward-search box, painted over the page:
+                                // a quad costs nothing and needs no layout.
+                                let (x, y, w, h) = rect;
+                                page.child(
+                                    canvas(
+                                        move |bounds, _window, _cx| {
+                                            // PDF points -> screen pixels.
+                                            let scale = if width_pt > 0.0 {
+                                                f32::from(bounds.size.width) / width_pt
+                                            } else {
+                                                1.0
+                                            };
+                                            (
+                                                bounds.origin,
+                                                x * scale,
+                                                y * scale,
+                                                w * scale,
+                                                h * scale,
+                                            )
+                                        },
+                                        move |_bounds, (origin, x, y, w, h), window, _cx| {
+                                            let bounds = Bounds {
+                                                origin: origin + point(px(x), px(y)),
+                                                size: size(px(w.max(6.0)), px(h.max(6.0))),
+                                            };
+                                            window.paint_quad(gpui::quad(
+                                                bounds,
+                                                gpui::Corners::default(),
+                                                gpui::rgba(0x89b4fa40),
+                                                gpui::Edges::all(px(1.5)),
+                                                rgb(tokens.accent),
+                                                gpui::BorderStyle::default(),
+                                            ));
+                                        },
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .w(px(shown_w))
+                                    .h(px(shown_h)),
+                                )
+                            }),
                     )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                            let Some(bounds) =
-                                this.page_bounds.borrow().get(index).copied().flatten()
-                            else {
-                                return;
-                            };
-                            let local = (
-                                f32::from(event.position.x) - f32::from(bounds.origin.x),
-                                f32::from(event.position.y) - f32::from(bounds.origin.y),
-                            );
-                            this.jump_to_source(index, local, (shown_w, shown_h), cx);
-                        }),
-                    )
-                    .child(gpui::img(image).w(px(shown_w)).h(px(shown_h))),
-            );
-        }
+                    .into_any_element()
+            })
+            .flex_1()
+            .into_any_element()
+        };
 
         div()
             .w(px(PREVIEW_W))
@@ -2576,7 +2727,7 @@ impl Latexpad {
                         ),
                     ),
             )
-            .child(column)
+            .child(body)
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2597,6 +2748,10 @@ impl Latexpad {
                 }
                 "g" => {
                     self.open_prompt(PromptKind::GotoLine, cx);
+                    return;
+                }
+                "l" => {
+                    self.locate_in_pdf(cx);
                     return;
                 }
                 "F" => {
@@ -3303,6 +3458,15 @@ fn probe(cx: &mut App) {
                     "PROBE pages_rendered={} first_size={:?}",
                     this.pages.len(),
                     this.pages.first().map(|page| page.size)
+                );
+                // Forward search: caret on a body line, then a box on the page.
+                this.jump_to_line(18);
+                this.locate_in_pdf(cx);
+                println!(
+                    "PROBE forward marker={:?} status={} pages={}",
+                    this.sync_marker,
+                    this.status,
+                    this.pages.len()
                 );
                 println!("PROBE DONE");
             });
