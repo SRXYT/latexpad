@@ -158,6 +158,8 @@ struct Latexpad {
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     lint_scroll: ScrollHandle,
+    /// The theme gallery, when it is open.
+    theme_picker: bool,
     /// The prompt bar, when it is open.
     prompt: Option<Prompt>,
     /// Fold ranges for the current text, and which of them are collapsed.
@@ -283,6 +285,7 @@ impl Latexpad {
             sync_marker: None,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             lint_scroll: ScrollHandle::new(),
+            theme_picker: false,
             prompt: None,
             folds: Vec::new(),
             folded: std::collections::BTreeSet::new(),
@@ -329,6 +332,11 @@ impl Latexpad {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             app.open_project(root, cx);
         }
+        // Dev hook: open the theme gallery.
+        if std::env::var_os("LATEXPAD_THEMES").is_some() {
+            app.theme_picker = true;
+        }
+
         // Dev hook: open the prompt bar with a query, so a capture can show it.
         if let Ok(query) = std::env::var("LATEXPAD_FIND") {
             app.prompt = Some(Prompt::new(PromptKind::Find));
@@ -846,6 +854,7 @@ impl Render for Latexpad {
         let completions_open = self.completions_open;
         let palette_overlay = self.palette_overlay(window);
         let prompt_overlay = self.prompt_overlay(window);
+        let theme_overlay = self.theme_overlay(window, cx);
 
         let source = {
             self.refresh_folds();
@@ -1225,6 +1234,7 @@ impl Render for Latexpad {
             })
             .when(self.palette_open, |root| root.child(palette_overlay))
             .when(self.prompt.is_some(), |root| root.child(prompt_overlay))
+            .when(self.theme_picker, |root| root.child(theme_overlay))
     }
 }
 
@@ -1963,6 +1973,10 @@ impl Latexpad {
                 self.insert_template("\\cite{}");
                 cx.notify();
             }
+            "theme.pick" | "settings.open" => {
+                self.theme_picker = true;
+                cx.notify();
+            }
             "save.as" => {
                 // Seed with the current name so the author edits rather than
                 // retypes the path.
@@ -2111,6 +2125,134 @@ impl Latexpad {
     /// The palette: a dimming backdrop covering the window, with the card
     /// centred near the top — the layout every command palette uses, and the
     /// backdrop is what makes it read as a layer above the app.
+    /// The theme gallery: every palette, with its colours, in one list.
+    ///
+    /// A theme picker that shows names alone asks the author to remember what
+    /// "solarized-light" looks like; four chips per row answer that at a glance.
+    fn theme_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.tokens;
+        let viewport = window.viewport_size();
+        let width: f32 = viewport.width.into();
+        let height: f32 = viewport.height.into();
+        let active = self.theme.id;
+        let mut rows = Vec::new();
+
+        for candidate in theme::THEMES.iter() {
+            let palette = candidate.tokens;
+            let id = candidate.id;
+            let selected = id == active;
+            rows.push(
+                div()
+                    .id(gpui::ElementId::Name(format!("theme-{id}").into()))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .px_3()
+                    .h(px(30.0))
+                    .rounded_md()
+                    .when(selected, |row| row.bg(rgb(tokens.panel2)))
+                    .text_size(px(12.5))
+                    .text_color(rgb(tokens.text))
+                    .hover(|row| row.bg(rgb(tokens.panel2)))
+                    .child(candidate.name)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_1()
+                            .children(
+                                [palette.bg, palette.panel, palette.text, palette.accent]
+                                    .into_iter()
+                                    .map(|colour| {
+                                        div()
+                                            .size_4()
+                                            .rounded_sm()
+                                            .bg(rgb(colour))
+                                            .border_1()
+                                            .border_color(rgb(tokens.border))
+                                    }),
+                            )
+                            .when(selected, |chips| {
+                                chips.child(
+                                    div()
+                                        .ml_2()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(tokens.accent))
+                                        .child("\u{2713}"),
+                                )
+                            }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.theme = theme::by_id(id);
+                            this.tokens = theme::apply_system_accent(this.theme, None);
+                            this.theme_picker = false;
+                            this.persist();
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+
+        deferred(
+            anchored()
+                .position_mode(gpui::AnchoredPositionMode::Window)
+                .position(point(px(0.0), px(0.0)))
+                .child(
+                    div()
+                        .w(px(width))
+                        .h(px(height))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::rgba(0x0b0b0dcc))
+                        // Clicking the backdrop closes the gallery, which is
+                        // what everyone tries first.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.theme_picker = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(360.0))
+                                .max_h(px(560.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .p_3()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(rgb(tokens.border))
+                                .bg(rgb(tokens.panel))
+                                .shadow_lg()
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .pb_2()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(tokens.muted))
+                                        .child("THEMES"),
+                                )
+                                .child(
+                                    div()
+                                        .id("theme-list")
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .overflow_y_scroll()
+                                        .children(rows),
+                                ),
+                        ),
+                ),
+        )
+    }
+
     /// The prompt bar: one input for going to a line and for finding text.
     fn prompt_overlay(&self, window: &Window) -> impl IntoElement {
         let tokens = self.tokens;
