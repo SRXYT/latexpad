@@ -1,0 +1,1025 @@
+//! latexpad on GPUI — the app shell.
+//!
+//! What this is: the window, the three panes, the editor, and a compile path
+//! that runs the same `crates/core` code the webview build runs. What it is
+//! not yet: the PDF pane (lane 3), SyncTeX round-trips (lane 4), and the menus,
+//! palette and dialogs (lane 5). Those are tracked in the rewrite plan; nothing
+//! here is a placeholder that has to be thrown away — each surface below is
+//! where its lane plugs in.
+
+mod editor;
+mod highlight;
+mod panels;
+mod theme;
+mod themes_data;
+mod tree;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui::prelude::*;
+use gpui::{
+    div, px, rgb, size, uniform_list, App, Application, Bounds, Context, FocusHandle, KeyDownEvent,
+    ScrollStrategy, SharedString, UniformListScrollHandle, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowOptions,
+};
+
+use editor::{Buffer, Point};
+use highlight::Kind;
+use latexpad_core::outline::OutlineEntry;
+use theme::ThemeTokens;
+
+/// Which section the sidebar is showing. The rail switches between them; the
+/// panel beside it changes while the rail stays put, the same disclosure rule
+/// the webview build used.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarPane {
+    Files,
+    Outline,
+    Search,
+}
+
+/// Row height in the editor. Fixed, because the list is virtualised on it —
+/// and 20 px at 13 px text is the pitch the webview build used.
+const ROW_H: f32 = 20.0;
+const MONO: &str = "Hack";
+
+struct Latexpad {
+    root: Option<PathBuf>,
+    /// The document that compiles. `crates/core` takes the *document* path, not
+    /// the folder: it derives the build directory from its parent, so passing
+    /// the project directory fails with "Document has no file name".
+    main_document: Option<PathBuf>,
+    entries: Vec<tree::Entry>,
+    buffer: Option<Buffer>,
+    theme: &'static theme::Theme,
+    tokens: ThemeTokens,
+    focus: FocusHandle,
+    /// Scroll handles are kept per list so a cursor move can reveal the caret
+    /// without re-rendering the list from the top.
+    source_scroll: UniformListScrollHandle,
+    tree_scroll: UniformListScrollHandle,
+    sidebar_open: bool,
+    sidebar_pane: SidebarPane,
+    /// Headings of the whole project, read when the project opens. Re-read when
+    /// the folder changes; a save does not re-read it yet (lane 2 wires that to
+    /// the compile that follows).
+    outline: Vec<OutlineEntry>,
+    /// The query typed into the search section, and the hits for the revision
+    /// below. A newer keystroke bumps `search_revision`, so a slow search that
+    /// finishes late cannot overwrite fresher results.
+    search_query: String,
+    search_hits: Vec<latexpad_core::SearchHit>,
+    search_revision: u64,
+    status: SharedString,
+    engine: SharedString,
+    compile_ms: u64,
+    pages: u32,
+    zoom: f32,
+    /// First line the source pane last scrolled to. See `follow_cursor`.
+    anchor_line: usize,
+}
+
+impl Latexpad {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let theme = theme::default_theme();
+        let tokens = theme.tokens;
+        let engine = latexpad_core::compiler::find_engine()
+            .map(|engine| SharedString::from(engine.path.to_string_lossy().into_owned()))
+            .unwrap_or_else(|_| SharedString::from("no engine found"));
+
+        // Dev hook, like the webview build's `LATEXPAD_DEBUG`: start with a
+        // given sidebar section so a probe can capture it without a pointer.
+        let pane = match std::env::var("LATEXPAD_PANE").as_deref() {
+            Ok("outline") => SidebarPane::Outline,
+            Ok("search") => SidebarPane::Search,
+            _ => SidebarPane::Files,
+        };
+
+        let mut app = Self {
+            root: None,
+            main_document: None,
+            entries: Vec::new(),
+            buffer: None,
+            theme,
+            tokens,
+            focus: cx.focus_handle(),
+            source_scroll: UniformListScrollHandle::new(),
+            tree_scroll: UniformListScrollHandle::new(),
+            sidebar_open: true,
+            sidebar_pane: pane,
+            outline: Vec::new(),
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_revision: 0,
+            status: SharedString::from("No project open"),
+            engine,
+            compile_ms: 0,
+            pages: 0,
+            zoom: 1.0,
+            anchor_line: 0,
+        };
+
+        // The folder argument, exactly like the webview build: a path, or the
+        // current directory when the app is launched from a project.
+        let root = std::env::args()
+            .nth(1)
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        // Absolute paths throughout: the core resolves the main document and
+        // writes `.latexpad/` relative to the root, and a relative "." makes
+        // that resolution depend on the shell's working directory.
+        if let Some(root) = root {
+            let root = std::fs::canonicalize(&root).unwrap_or(root);
+            app.open_project(root, cx);
+        }
+        // Dev hook: start with a query in the search section.
+        if let Ok(query) = std::env::var("LATEXPAD_QUERY") {
+            app.search_query = query;
+            app.run_search(cx);
+        }
+        app
+    }
+
+    fn open_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.entries = tree::scan(&root);
+        // The outline is read from disk, not from the buffer, so it never
+        // drifts from what is saved. It costs ~10 ms on a normal project and
+        // ~300 ms on a 300-file book; that lands on the open path, once.
+        self.outline = latexpad_core::outline::outline_of_project(&root).unwrap_or_default();
+        self.root = Some(root);
+        if let Some(path) = tree::main_document(&self.entries) {
+            self.main_document = Some(path.clone());
+            self.open_document(path, cx);
+        } else {
+            self.status = SharedString::from("No .tex file in this folder");
+        }
+    }
+
+    fn open_document(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        match Buffer::load(&path) {
+            Ok(buffer) => {
+                let label = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.status =
+                    SharedString::from(format!("{label} — {} lines", buffer.line_count()));
+                self.buffer = Some(buffer);
+                self.source_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                self.anchor_line = 0;
+            }
+            Err(error) => self.status = SharedString::from(error),
+        }
+        cx.notify();
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffer.as_mut() else {
+            return;
+        };
+        match buffer.save() {
+            Ok(()) => self.status = SharedString::from("Saved"),
+            Err(error) => self.status = SharedString::from(error),
+        }
+        cx.notify();
+    }
+
+    /// Compile on the background executor, then report in the status bar.
+    ///
+    /// The core call is blocking and can take a second on a cold Tectonic run,
+    /// so it runs off the UI thread and the result comes back through the view.
+    fn compile(&mut self, cx: &mut Context<Self>) {
+        let document = self
+            .main_document
+            .clone()
+            .or_else(|| self.buffer.as_ref().map(|buffer| buffer.path.clone()));
+        let Some(document) = document else {
+            self.status = SharedString::from("No document to compile");
+            cx.notify();
+            return;
+        };
+        // A compile reads the file from disk: an unsaved buffer would compile
+        // the previous text, which is exactly the stale-PDF bug class.
+        if let Some(buffer) = self.buffer.as_mut() {
+            if buffer.dirty {
+                if let Err(error) = buffer.save() {
+                    self.status = SharedString::from(error);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.status = SharedString::from("Compiling…");
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let output = cx
+                .background_executor()
+                .spawn(async move { latexpad_core::compiler::compile(&document) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match output {
+                    Ok(output) => {
+                        this.compile_ms = output.duration_ms as u64;
+                        this.engine = SharedString::from(output.engine.clone());
+                        this.pages = output.pdf.as_deref().map(count_pages).unwrap_or(0).max(1);
+                        this.status = SharedString::from(if output.ok {
+                            format!(
+                                "Compiled {} in {} ms",
+                                this.document_name(),
+                                output.duration_ms
+                            )
+                        } else {
+                            "Compile failed — see the log".to_string()
+                        });
+                    }
+                    Err(error) => this.status = SharedString::from(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Next palette in the table, wrapping. Themes are a choice the user makes,
+    /// so the cycle is explicit rather than following the desktop.
+    fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        let index = theme::THEMES
+            .iter()
+            .position(|candidate| candidate.id == self.theme.id)
+            .unwrap_or(0);
+        let next = theme::by_id(theme::THEMES[(index + 1) % theme::THEMES.len()].id);
+        self.theme = next;
+        // No desktop accent is passed: cycling picks the palette's own colour,
+        // which is what makes a named theme look like itself.
+        self.tokens = theme::apply_system_accent(next, None);
+        self.status = SharedString::from(format!("Theme: {}", next.name));
+        cx.notify();
+    }
+
+    /// Run the project search off the UI thread. Results carry the revision
+    /// they were started with, so a slow one cannot land on newer input.
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        self.search_revision += 1;
+        let revision = self.search_revision;
+        let query = self.search_query.clone();
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+
+        if query.trim().is_empty() {
+            self.search_hits.clear();
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let hits = cx
+                .background_executor()
+                .spawn(async move { latexpad_core::search::search_project(&root, &query, 200) })
+                .await
+                .unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if this.search_revision == revision {
+                    this.search_hits = hits;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn document_name(&self) -> String {
+        self.buffer
+            .as_ref()
+            .and_then(|buffer| {
+                buffer
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "document".to_string())
+    }
+
+    /// Keep the caret on screen without dragging the view around on every
+    /// keystroke.
+    ///
+    /// `UniformListScrollHandle` does not report its viewport, so the app keeps
+    /// its own idea of it: `anchor_line` is the last line scrolled into view,
+    /// and the caret only forces a scroll once it leaves a screenful of it.
+    /// Visible rows are an estimate (a real one arrives when the pane reports
+    /// its height); erring towards scrolling too early is the harmless
+    /// direction.
+    fn follow_cursor(&mut self) {
+        let Some(buffer) = self.buffer.as_ref() else {
+            return;
+        };
+        let line = buffer.cursor.line;
+        const VISIBLE: usize = 28;
+        let anchor = self.anchor_line;
+        if line < anchor || line > anchor + VISIBLE {
+            let target = line.saturating_sub(VISIBLE / 3);
+            self.source_scroll
+                .scroll_to_item(target, ScrollStrategy::Top);
+            self.anchor_line = target;
+        }
+    }
+}
+
+impl Render for Latexpad {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focus.is_focused(window) {
+            self.focus.focus(window);
+        }
+
+        let tokens = self.tokens;
+        let sidebar_open = self.sidebar_open;
+        let status = self.status.clone();
+        let engine = self.engine.clone();
+        let document_name = self.document_name();
+        let dirty = self.buffer.as_ref().map(|b| b.dirty).unwrap_or(false);
+        let compile_ms = self.compile_ms;
+        let theme_name = self.theme.name;
+
+        // ---- the source pane ------------------------------------------------
+        let source = {
+            let count = self.buffer.as_ref().map(|b| b.line_count()).unwrap_or(0);
+            let list = uniform_list(
+                "source",
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, _cx| {
+                    let mut rows = Vec::with_capacity(range.len());
+                    let Some(buffer) = this.buffer.as_ref() else {
+                        return rows;
+                    };
+                    let selection = buffer.selection();
+                    let cursor_line = buffer.cursor.line;
+
+                    for ix in range {
+                        let line = buffer.line(ix);
+                        let selected = selection
+                            .map(|(start, end)| ix >= start.line && ix <= end.line)
+                            .unwrap_or(false);
+
+                        let row = div()
+                            .flex()
+                            .flex_row()
+                            .h(px(ROW_H))
+                            .items_center()
+                            .gap_3()
+                            .pr_3()
+                            // The caret's row reads as the active line; a glyph
+                            // -level caret box is the next pass, once text
+                            // metrics are wired through `TextSystem::advance`.
+                            .when(ix == cursor_line, |row| row.bg(rgb(tokens.panel2)))
+                            .when(selected, |row| row.bg(rgb(tokens.selection)))
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .pl_3()
+                                    .text_right()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(tokens.muted))
+                                    .child(format!("{}", ix + 1)),
+                            );
+
+                        // One child per coloured span, back to back: monospace
+                        // means the runs join without drifting.
+                        let mut spans = div().flex().flex_row().flex_1().overflow_hidden();
+                        for span in highlight::spans(line) {
+                            let text = line[span.start..span.end].to_string();
+                            let color = match span.kind {
+                                Kind::Text => tokens.text,
+                                Kind::Command => this.theme.syntax.keyword,
+                                Kind::Comment => this.theme.syntax.comment,
+                                Kind::Math => this.theme.syntax.atom,
+                            };
+                            spans = spans.child(
+                                div()
+                                    .font_family(MONO)
+                                    .text_size(px(13.0))
+                                    .text_color(rgb(color))
+                                    .child(text),
+                            );
+                        }
+                        if line.is_empty() {
+                            spans = spans.child(div().h(px(ROW_H)).child(" "));
+                        }
+                        rows.push(row.child(spans));
+                    }
+                    rows
+                }),
+            )
+            .track_scroll(self.source_scroll.clone())
+            .flex_1();
+
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .overflow_hidden()
+                .child(
+                    // Tab strip. One document for now; the tab model is lane 5.
+                    div()
+                        .flex()
+                        .flex_row()
+                        .h(px(30.0))
+                        .items_end()
+                        .bg(rgb(tokens.panel))
+                        .border_b_1()
+                        .border_color(rgb(tokens.border))
+                        .child(
+                            div()
+                                .h(px(30.0))
+                                .px_4()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .bg(rgb(tokens.bg))
+                                .child(div().text_size(px(12.5)).child(document_name.clone()))
+                                .when(dirty, |tab| {
+                                    tab.child(div().size_2().rounded_full().bg(rgb(tokens.accent)))
+                                }),
+                        ),
+                )
+                .child(list)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(tokens.bg))
+            .text_color(rgb(tokens.text))
+            .text_size(px(13.0))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_key(event, window, cx);
+                cx.notify();
+            }))
+            // Title bar: the app's own chrome, so the window can stay undecorated.
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .h(px(34.0))
+                    .px_3()
+                    .items_center()
+                    .justify_between()
+                    .bg(rgb(tokens.panel))
+                    .border_b_1()
+                    .border_color(rgb(tokens.border))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_4()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(tokens.muted))
+                                    .child("latexpad"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(tokens.muted))
+                                    .child(theme_name),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(tokens.accent))
+                                    .text_color(rgb(tokens.accent_text))
+                                    .text_size(px(12.0))
+                                    .child("Compile"),
+                            )
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(tokens.panel2))
+                                    .text_color(rgb(tokens.muted))
+                                    .text_size(px(12.0))
+                                    .child("Ctrl+Enter"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .overflow_hidden()
+                    // Icon rail.
+                    .child(
+                        div()
+                            .w(px(44.0))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .py_3()
+                            .items_center()
+                            .bg(rgb(tokens.panel))
+                            .border_r_1()
+                            .border_color(rgb(tokens.border))
+                            .child(self.rail_button(SidebarPane::Files, "Files", cx))
+                            .child(self.rail_button(SidebarPane::Outline, "Outline", cx))
+                            .child(self.rail_button(SidebarPane::Search, "Search", cx)),
+                    )
+                    .when(sidebar_open, |row| row.child(self.sidebar(cx)))
+                    .child(source)
+                    .child(self.preview()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .h(px(26.0))
+                    .px_3()
+                    .items_center()
+                    .justify_between()
+                    .bg(rgb(tokens.panel))
+                    .border_t_1()
+                    .border_color(rgb(tokens.border))
+                    .text_size(px(11.5))
+                    .text_color(rgb(tokens.muted))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_4()
+                            .items_center()
+                            .child(status)
+                            .when(compile_ms > 0, |row| row.child(format!("{compile_ms} ms")))
+                            .child(engine),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_4()
+                            .items_center()
+                            .child(format!(
+                                "{}:{}",
+                                self.cursor_line() + 1,
+                                self.cursor_col() + 1
+                            ))
+                            .child(format!("{:.0}%", self.zoom * 100.0)),
+                    ),
+            )
+    }
+}
+
+impl Latexpad {
+    fn cursor_line(&self) -> usize {
+        self.buffer.as_ref().map(|b| b.cursor.line).unwrap_or(0)
+    }
+
+    fn cursor_col(&self) -> usize {
+        self.buffer.as_ref().map(|b| b.caret_chars()).unwrap_or(0)
+    }
+
+    /// A rail button: the active section is filled with the accent, and
+    /// clicking the section that is already showing closes the panel.
+    fn rail_button(
+        &self,
+        pane: SidebarPane,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = self.tokens;
+        let active = self.sidebar_open && self.sidebar_pane == pane;
+        div()
+            .id(gpui::ElementId::Name(label.into()))
+            .size_5()
+            .rounded_md()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(8.0))
+            .bg(rgb(if active { tokens.accent } else { tokens.panel2 }))
+            .text_color(rgb(if active {
+                tokens.accent_text
+            } else {
+                tokens.muted
+            }))
+            .child(label.chars().next().unwrap_or('?').to_string())
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                if this.sidebar_open && this.sidebar_pane == pane {
+                    this.sidebar_open = false;
+                } else {
+                    this.sidebar_open = true;
+                    this.sidebar_pane = pane;
+                }
+                cx.notify();
+            }))
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.tokens;
+
+        if self.sidebar_pane == SidebarPane::Search {
+            return div()
+                .w(px(260.0))
+                .flex()
+                .flex_col()
+                .bg(rgb(tokens.panel))
+                .border_r_1()
+                .border_color(rgb(tokens.border))
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_size(px(10.5))
+                        .text_color(rgb(tokens.muted))
+                        .child("SEARCH"),
+                )
+                .child(
+                    // The query is drawn as a row rather than a text field: the
+                    // app already owns the keyboard while the editor has focus,
+                    // so a second input widget would need its own focus ring.
+                    div()
+                        .mx_2()
+                        .mb_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(tokens.bg))
+                        .border_1()
+                        .border_color(rgb(tokens.border))
+                        .text_size(px(12.0))
+                        .child(if self.search_query.is_empty() {
+                            div().text_color(rgb(tokens.muted)).child("Type to search")
+                        } else {
+                            div().child(format!("{}▏", self.search_query))
+                        }),
+                )
+                .child(div().flex_1().overflow_hidden().child(panels::search_panel(
+                    tokens,
+                    &self.search_hits,
+                    &self.search_query,
+                )));
+        }
+
+        if self.sidebar_pane == SidebarPane::Outline {
+            return div()
+                .w(px(220.0))
+                .flex()
+                .flex_col()
+                .bg(rgb(tokens.panel))
+                .border_r_1()
+                .border_color(rgb(tokens.border))
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_size(px(10.5))
+                        .text_color(rgb(tokens.muted))
+                        .child("OUTLINE"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(panels::outline_panel(
+                            tokens,
+                            self.theme.syntax,
+                            &self.outline,
+                            self.buffer
+                                .as_ref()
+                                .map(|buffer| buffer.path.to_string_lossy().into_owned())
+                                .as_deref(),
+                        )),
+                );
+        }
+
+        let entries = self.entries.clone();
+        let title = self
+            .root
+            .as_ref()
+            .and_then(|root| {
+                root.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "no project".to_string());
+
+        let list = uniform_list(
+            "tree",
+            entries.len(),
+            cx.processor(move |_this, range: std::ops::Range<usize>, _window, _cx| {
+                let mut rows = Vec::with_capacity(range.len());
+                for ix in range {
+                    let entry = &entries[ix];
+                    let color = if entry.is_dir {
+                        tokens.text
+                    } else {
+                        tokens.muted
+                    };
+                    rows.push(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .h(px(24.0))
+                            .items_center()
+                            .pl(px(10.0 + entry.depth as f32 * 12.0))
+                            .text_size(px(12.5))
+                            .text_color(rgb(color))
+                            .child(entry.label.clone()),
+                    );
+                }
+                rows
+            }),
+        )
+        .track_scroll(self.tree_scroll.clone())
+        .flex_1();
+
+        div()
+            .w(px(220.0))
+            .flex()
+            .flex_col()
+            .bg(rgb(tokens.panel))
+            .border_r_1()
+            .border_color(rgb(tokens.border))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_size(px(10.5))
+                    .text_color(rgb(tokens.muted))
+                    .child(title.to_uppercase()),
+            )
+            .child(list)
+    }
+
+    /// The preview pane. Until the pdfium lane lands, it shows the page the
+    /// renderer will paint into: the frame, the count, the zoom. Being explicit
+    /// about what is missing beats a grey rectangle that lies about progress.
+    fn preview(&self) -> impl IntoElement {
+        let tokens = self.tokens;
+        let zoom = self.zoom;
+        let pages = self.pages.max(1);
+        let width = 300.0 * zoom;
+        let height = 424.0 * zoom;
+
+        div()
+            .w(px(430.0))
+            .flex()
+            .flex_col()
+            .bg(rgb(tokens.panel2))
+            .border_l_1()
+            .border_color(rgb(tokens.border))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .h(px(30.0))
+                    .px_3()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgb(tokens.border))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(tokens.muted))
+                            .child(format!("page 1 of {pages}")),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .rounded_md()
+                            .bg(rgb(tokens.panel))
+                            .text_color(rgb(tokens.accent))
+                            .text_size(px(11.5))
+                            .child(format!("{:.0}%", self.zoom * 100.0)),
+                    ),
+            )
+            .child(
+                div().flex_1().flex().justify_center().pt_5().child(
+                    div()
+                        .w(px(width))
+                        .h(px(height))
+                        .bg(rgb(0xfefefe))
+                        .shadow_lg()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0x9a9a9a))
+                                .child("PDF renderer — lane 3"),
+                        ),
+                ),
+            )
+    }
+
+    /// Every key goes through here while the editor has focus. Actions and
+    /// menus (lane 5) will route through the same entry point rather than a
+    /// second dispatch path.
+    fn handle_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+
+        if modifiers.control {
+            match key {
+                "f" => {
+                    self.sidebar_open = true;
+                    self.sidebar_pane = SidebarPane::Search;
+                    cx.notify();
+                }
+                "t" => self.cycle_theme(cx),
+                "s" => self.save(cx),
+                "enter" => self.compile(cx),
+                "q" => cx.quit(),
+                "b" => {
+                    self.sidebar_open = !self.sidebar_open;
+                    cx.notify();
+                }
+                "=" | "plus" => {
+                    self.zoom = (self.zoom * 1.1).min(4.0);
+                    cx.notify();
+                }
+                "-" => {
+                    self.zoom = (self.zoom / 1.1).max(0.25);
+                    cx.notify();
+                }
+                "z" => {
+                    if let Some(buffer) = self.buffer.as_mut() {
+                        if modifiers.shift {
+                            buffer.redo();
+                        } else {
+                            buffer.undo();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.follow_cursor();
+            return;
+        }
+
+        // While the search section is open the keyboard belongs to the query,
+        // not the document: a stray letter must not edit the file behind it.
+        if self.sidebar_open && self.sidebar_pane == SidebarPane::Search {
+            match key {
+                "backspace" => {
+                    self.search_query.pop();
+                }
+                "escape" => self.sidebar_open = false,
+                "enter" => {}
+                _ => {
+                    if let Some(text) = event.keystroke.key_char.as_deref() {
+                        self.search_query.push_str(text);
+                    }
+                }
+            }
+            self.run_search(cx);
+            return;
+        }
+
+        let extend = modifiers.shift;
+        let Some(buffer) = self.buffer.as_mut() else {
+            return;
+        };
+        match key {
+            "backspace" => buffer.backspace(),
+            "delete" => buffer.delete_forward(),
+            "left" => buffer.move_left(extend),
+            "right" => buffer.move_right(extend),
+            "up" => buffer.move_vertical(-1, extend),
+            "down" => buffer.move_vertical(1, extend),
+            "home" => buffer.move_home(extend),
+            "end" => buffer.move_end(extend),
+            "enter" => buffer.insert("\n"),
+            "tab" => buffer.insert("  "),
+            "escape" => {}
+            _ => {
+                // `key_char` is the character the layout produced, which is what
+                // makes non-US keyboards type the right thing. IME composition
+                // is still to come (lane 1), so a compose key types nothing.
+                if let Some(text) = event.keystroke.key_char.as_deref() {
+                    buffer.insert(text);
+                }
+            }
+        }
+        self.follow_cursor();
+    }
+}
+
+/// Approximate page count from the PDF bytes: `/Type /Page` object markers,
+/// minus the `/Pages` tree node. Good enough to label the pane; the renderer
+/// will report the real count when it lands.
+fn count_pages(pdf: &[u8]) -> u32 {
+    let text = String::from_utf8_lossy(pdf);
+    let pages = text.matches("/Type /Page").count();
+    let trees = text.matches("/Type /Pages").count();
+    (pages.saturating_sub(trees) + text.matches("/Type/Page").count()) as u32
+}
+
+fn main() {
+    Application::new().run(|cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_decorations: Some(WindowDecorations::Client),
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_min_size: Some(size(px(720.0), px(480.0))),
+                app_id: Some("latexpad".to_string()),
+                ..Default::default()
+            },
+            |_window, cx| cx.new(Latexpad::new),
+        )
+        .expect("open the main window");
+        cx.activate(true);
+
+        // A probe that drives the real view: it edits, undoes, saves and
+        // compiles, then prints what happened. The GUI is on screen for the
+        // duration, so it runs in a dev build only.
+        if std::env::var_os("LATEXPAD_PROBE").is_some() {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(600))
+                    .await;
+                let _ = cx.update(probe);
+            })
+            .detach();
+        }
+    });
+}
+
+/// `LATEXPAD_PROBE=1` — the same idea as the webview build's dev hooks: drive
+/// the real view, print the result, so behaviour is checked by running it
+/// rather than by looking at it.
+fn probe(cx: &mut App) {
+    let Some(window) = cx.windows().into_iter().next() else {
+        return;
+    };
+    let Some(view) = window.downcast::<Latexpad>() else {
+        return;
+    };
+
+    let _ = view.update(cx, |this, _window, cx| {
+        let Some(buffer) = this.buffer.as_mut() else {
+            println!("PROBE: no document open");
+            return;
+        };
+        let before = buffer.text();
+        println!(
+            "PROBE document={} lines={}",
+            buffer.path.display(),
+            buffer.line_count()
+        );
+
+        buffer.move_to(Point::new(0, 0), false);
+        buffer.insert("% probe\n");
+        let after_insert = buffer.text();
+        println!(
+            "PROBE inserted_line0={}",
+            after_insert.starts_with("% probe\n")
+        );
+
+        buffer.undo();
+        println!("PROBE undo_restored={}", buffer.text() == before);
+
+        buffer.move_end(false);
+        buffer.insert(" ");
+        buffer.backspace();
+        println!("PROBE edit_round_trip={}", buffer.text() == before);
+
+        this.compile(cx);
+        println!("PROBE compile_started");
+        cx.notify();
+    });
+
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(2500))
+            .await;
+        let _ = cx.update(|cx| {
+            let Some(window) = cx.windows().into_iter().next() else {
+                return;
+            };
+            let Some(view) = window.downcast::<Latexpad>() else {
+                return;
+            };
+            let _ = view.update(cx, |this, _window, _cx| {
+                println!(
+                    "PROBE status={} pages={} engine={}",
+                    this.status, this.pages, this.engine
+                );
+                println!("PROBE DONE");
+            });
+        });
+    })
+    .detach();
+}

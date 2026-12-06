@@ -1,0 +1,26 @@
+[package]
+name = "latexpad-gpui"
+version = "0.1.0"
+edition = "2021"
+description = "latexpad, rebuilt on GPUI: GPU-rendered editor with the core untouched"
+
+# Standalone workspace, like the tauri/ crate: GPUI needs its own target dir.
+[workspace]
+
+[dependencies]
+# The same UI-agnostic core the webview build uses: compile, lint, SyncTeX,
+# project files, search. A rewrite of the shell must not fork the logic.
+latexpad-core = { path = "../crates/core" }
+gpui = "0.2.2"
+
+# xattr 0.2.3 (pulled in by gpui's HTTP client) still names libc::ENOATTR, which
+# current libc no longer defines on Linux. Vendored with a one-line cfg so the
+# crate builds here; delete both this block and vendor/ when gpui updates.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true
