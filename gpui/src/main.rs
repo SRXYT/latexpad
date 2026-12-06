@@ -43,6 +43,12 @@ enum SidebarPane {
 /// Row height in the editor. Fixed, because the list is virtualised on it —
 /// and 20 px at 13 px text is the pitch the webview build used.
 const ROW_H: f32 = 20.0;
+/// Width of the preview pane. The page is laid out against it, so 100 % means
+/// "the page fits the pane" rather than a nominal 96 dpi — which is what a
+/// reader expects from a pane this narrow.
+const PREVIEW_W: f32 = 430.0;
+/// Breathing room between the page and the pane's edges.
+const PAGE_INSET: f32 = 16.0;
 const MONO: &str = "Hack";
 
 struct Latexpad {
@@ -175,6 +181,10 @@ impl Latexpad {
                 self.buffer = Some(buffer);
                 self.source_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 self.anchor_line = 0;
+                // The webview build built the preview once when a document was
+                // opened; the same rule here means a project with a previous
+                // compile shows its page immediately instead of a placeholder.
+                self.load_existing_preview(&path, cx);
             }
             Err(error) => self.status = SharedString::from(error),
         }
@@ -299,13 +309,34 @@ impl Latexpad {
         .detach();
     }
 
+    /// If the document has been compiled before, paint that PDF.
+    ///
+    /// The build directory is `.latexpad/` and the file is named after the
+    /// document, so the check is a single stat — no PDF is parsed to find it.
+    fn load_existing_preview(&mut self, document: &std::path::Path, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let Some(stem) = document.file_stem() else {
+            return;
+        };
+        let pdf = root
+            .join(latexpad_core::compiler::BUILD_DIR)
+            .join(format!("{}.pdf", stem.to_string_lossy()));
+        if pdf.is_file() {
+            self.render_preview(pdf, cx);
+        }
+    }
+
     /// Rasterise page 1 for the preview pane.
     ///
     /// `scale` is the zoom times the display scale, so the bitmap is rendered
     /// at the size it is shown and the page text stays sharp. Rendering is CPU
     /// work and runs on the background executor.
     fn render_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let scale = (self.zoom * self.display_scale).clamp(0.5, 4.0);
+        // Rasterise at twice the pane width: sharp at 100 %, still sharp at
+        // 200 %, and a page-sized texture instead of a screen-sized one.
+        let scale = (2.0 * self.display_scale).clamp(0.5, 4.0);
         cx.spawn(async move |this, cx| {
             let page = cx
                 .background_executor()
@@ -807,9 +838,12 @@ impl Latexpad {
         let height = 424.0 * zoom;
 
         div()
-            .w(px(430.0))
+            .w(px(PREVIEW_W))
             .flex()
             .flex_col()
+            // GPUI does not clip children by default: without this a zoomed page
+            // paints straight over the editor instead of staying in its pane.
+            .overflow_hidden()
             .bg(rgb(tokens.panel2))
             .border_l_1()
             .border_color(rgb(tokens.border))
@@ -829,7 +863,10 @@ impl Latexpad {
                             .text_color(rgb(tokens.muted))
                             .child(match self.preview.as_ref() {
                                 Some(page) => format!("page {} of {}", page.index + 1, page.count),
-                                None => format!("page 1 of {pages}"),
+                                // A compressed object stream hides the page
+                                // markers from the byte scan, so the fallback
+                                // is clamped: "page 1 of 0" is never right.
+                                None => format!("page 1 of {}", pages.max(1)),
                             }),
                     )
                     .child(
@@ -843,20 +880,26 @@ impl Latexpad {
                     ),
             )
             .child({
+                // 100 % = the page's full width inside the pane; zooming past
+                // that grows the page and the pane clips it (scrolling inside
+                // the pane is the next pass).
+                let avail = PREVIEW_W - PAGE_INSET * 2.0;
                 let page = self.preview.as_ref().map(|page| {
-                    let (width_pt, _height_pt) = page.size;
-                    // PDF points are 1/72 inch; the panel is laid out in logical
-                    // pixels at 96 dpi, hence the 4/3.
-                    let width = width_pt * zoom * 4.0 / 3.0;
-                    (page.image.clone(), width)
+                    let (width_pt, height_pt) = page.size;
+                    let shown = avail * zoom;
+                    let height = shown * (height_pt / width_pt);
+                    (page.image.clone(), shown, height)
                 });
                 match page {
-                    Some((image, width)) => div().flex_1().flex().justify_center().pt_5().child(
-                        div()
-                            .w(px(width))
-                            .shadow_lg()
-                            .child(gpui::img(image).w(px(width))),
-                    ),
+                    Some((image, width, height)) => {
+                        div().flex_1().flex().justify_center().pt_4().child(
+                            div()
+                                .w(px(width))
+                                .h(px(height))
+                                .shadow_lg()
+                                .child(gpui::img(image).w(px(width)).h(px(height))),
+                        )
+                    }
                     None => div().flex_1().flex().justify_center().pt_5().child(
                         div()
                             .w(px(width))
