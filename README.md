@@ -753,7 +753,7 @@ record.
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets
-cargo test --workspace          # 10 tests: compiler, lint, project, synctex
+cargo test --workspace          # 81 tests: compiler, lint, project, synctex, export
 cd tauri && pnpm exec tsc --noEmit
 cd tauri && pnpm tauri build --debug --no-bundle
 ```
