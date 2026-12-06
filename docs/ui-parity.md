@@ -12,7 +12,7 @@ LATEXPAD_DEBUG=uiprobe:/tmp/uiprobe.json \
   tauri/src-tauri/target/debug/latexpad /path/to/a/scratch/project
 ```
 
-Status: **17 have · 6 partial · 6 missing · 3 not applicable**. The three `n/a`
+Status: **26 have · 2 partial · 3 missing · 3 not applicable**. The three `n/a`
 entries are DOM facts (selection suppression while dragging, CSS transitions,
 overscroll); GPUI paints directly, so they have no equivalent to match.
 
@@ -20,32 +20,36 @@ overscroll); GPUI paints directly, so they have no equivalent to match.
 
 | probe | what the webview has | native build |
 | --- | --- | --- |
-| `contextMenu` | tab menu (6 items), tree-row menu (Open, Compile this file, Copy path, Reveal in Files), arrow keys, Escape | none |
-| `dividerGrip` (with `pdfSide`) | a 3 px grip, 44 px tall, accent idle, red while dragging; dragging resizes and can flip the preview to the other side | 1 px static line, fixed right |
-| `drop` | drag a `.tex`, an image or a zip onto the window to import it | none |
-| `exportZip` | whole project as a zip | export PDF only |
-| `onePanel` | spelling panel and problems panel are mutually exclusive, one at a time, each toggled by its status chip | problems are an inline strip; lint is a sidebar pane |
+| `exportZip` | whole project as a zip | export PDF only; the reader in `core::archive` could write, but nothing does |
+| `onePanel` | spelling panel and problems panel are mutually exclusive, one at a time, each toggled by its status chip | problems are an inline strip, lint is a sidebar pane — they can be open together |
 | `pdfFind` | find in the printed text layer, with match count and next/previous | no text layer: pages arrive as pixels |
-| `projectSettings` | per-project main document, engine and arguments, in a themed dialog | none |
-| `sidebarSide` | sidebar on the left or the right | always left |
 
 ## Partial
 
 | probe | webview | native build |
 | --- | --- | --- |
-| `folding` | 4 markers, fold-all and unfold-all, themed placeholder | markers and `… N lines`, but no fold-all |
-| `grammar` | 5 rows with rule kinds, a "5 suggestions" chip, jump to line | same diagnostics in a sidebar pane, chip says "Grammar 5" |
-| `mainDocument` | detection plus a per-project override | detection only |
-| `split` | second pane with its own document selector | second pane shows the same document |
+| `mainDocument` | detection plus a per-project override | override exists in the project sheet, but the engine row is the only one with a picker |
 | `table` | table wizard (rows, columns, caption) | `\begin{tabular}` skeleton |
 | `windowCorners` | 10 px radius, square when maximised | palette and dialogs rounded, window square |
 
 ## Have
 
 `autosave` · `backwardsSelection` · `chrome` · `cleanup` · `comment` · `compile` ·
-`goToLine` · `logJump` · `menuTracking` · `print` · `railToggle` · `savePdf` ·
-`session` · `themeGallery` · `themes` · `windowState` · `words`
+`contextMenu` · `dividerGrip` · `drop` · `folding` · `goToLine` · `grammar` ·
+`logJump` · `menuTracking` · `print` · `projectSettings` · `railToggle` · `savePdf` ·
+`session` · `sidebarSide` · `split` · `themeGallery` · `themes` · `windowState` · `words`
 
+- `contextMenu`: tab menus (close, close others, copy path, reveal) and tree-row
+  menus (open, compile this file, copy path, reveal in files), navigable with
+  `↑`/`↓`, closed with Escape.
+- `dividerGrip`: a grip on the divider, accent at rest and red while dragging;
+  dragging resizes the preview and can flip it to the other side.
+- `drop`: figures copy into `figures/`, sources beside the manuscript, archives
+  unpack over the project through `core::archive` (entry names that climb out of
+  the root are rejected), and a dropped `.tex` opens. Probe: `2 files added,
+  1 skipped` for a mixed drop, `2 files unpacked` for an archive whose
+  `sections/../evil.tex` entry was refused.
+- `folding`: markers, `… N lines`, fold-all and unfold-all.
 - `logJump`: a problem row carries its `file:line` and jumps there, resolving a
   relative path against the project root the way Tectonic reports it.
 - `menuTracking`: with a menu open, `←` and `→` walk the bar, one dropdown at a
@@ -53,6 +57,9 @@ overscroll); GPUI paints directly, so they have no equivalent to match.
 - `session`: every remembered tab reopens, in order, with the saved document
   focused. The list is captured before `open_project`, because opening a project
   persists and persisting rewrites the list from a tab strip that is still empty.
+- `split`: the second pane shows **another open document**, with its own scroll
+  and no caret — two views of one buffer is a diff tool, not an editor. Verified
+  with `main.tex` left and `discussion.tex` right.
 - `windowState`: size is saved whenever it changes and restored on launch
   (verified 1100x720 in, 1000x700 out). Position is not saved yet.
 - `words`: a sheet with selection, section and whole document, where "section"

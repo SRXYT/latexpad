@@ -14,6 +14,7 @@ mod assets;
 mod compile_log;
 #[allow(dead_code)]
 mod completions;
+mod drop_files;
 mod editor;
 #[allow(dead_code)]
 mod fold;
@@ -43,8 +44,8 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     anchored, canvas, deferred, div, point, px, rgb, size, uniform_list, App, Application, Bounds,
-    Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
+    Context, ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    Pixels, ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
 };
 
@@ -559,6 +560,17 @@ impl Latexpad {
             }
             app.open_project(root, cx);
         }
+        // Dev hook: the same code path a drop takes, from a path on disk.
+        if let Ok(list) = std::env::var("LATEXPAD_DROP") {
+            let paths: Vec<PathBuf> = list
+                .split(':')
+                .filter(|entry| !entry.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            let summary = app.handle_dropped_paths(&paths, cx);
+            println!("PROBE drop summary={summary:?} status={:?}", app.status);
+        }
+
         // Dev hook: drag the scrollbar to a fraction of the document.
         if let Ok(fraction) = std::env::var("LATEXPAD_SCROLL") {
             if let Ok(fraction) = fraction.parse::<f32>() {
@@ -773,6 +785,74 @@ impl Latexpad {
             app.run_search(cx);
         }
         app
+    }
+
+    /// Copy or unpack files dropped on the window.
+    ///
+    /// The paths come from the compositor, not from the editor: a drop outside
+    /// the window is the platform's business, and by the time it reaches here it
+    /// is a list of paths. Figures go to `figures/`, sources beside the
+    /// manuscript, archives are unpacked over the project, and the last source
+    /// opened wins — a drop of one `.tex` should leave you editing it.
+    fn handle_dropped_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) -> String {
+        let Some(root) = self.root.clone() else {
+            return "Open a folder first".to_string();
+        };
+        let mut added = 0;
+        let mut unpacked = 0;
+        let mut skipped = 0;
+        let mut opened: Option<PathBuf> = None;
+        let mut failure: Option<String> = None;
+
+        for path in paths {
+            match drop_files::target_for(path) {
+                drop_files::Target::Figures => {
+                    match latexpad_core::assets::import_file(&root, path) {
+                        Ok(_) => added += 1,
+                        Err(error) => {
+                            skipped += 1;
+                            failure = Some(error);
+                        }
+                    }
+                }
+                drop_files::Target::Root => match copy_into(&root, path) {
+                    Ok(copied) => {
+                        added += 1;
+                        if copied
+                            .extension()
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("tex"))
+                        {
+                            opened = Some(copied);
+                        }
+                    }
+                    Err(error) => {
+                        skipped += 1;
+                        failure = Some(error);
+                    }
+                },
+                drop_files::Target::Archive => {
+                    let extracted = std::fs::read(path)
+                        .map_err(|error| format!("read {}: {error}", path.display()))
+                        .and_then(|bytes| latexpad_core::archive::extract_zip(&bytes, &root));
+                    match extracted {
+                        Ok(report) => unpacked += report.files,
+                        Err(error) => {
+                            skipped += 1;
+                            failure = Some(error);
+                        }
+                    }
+                }
+                drop_files::Target::Ignore => skipped += 1,
+            }
+        }
+
+        self.entries = tree::scan(&root);
+        if let Some(path) = opened {
+            self.open_document(path, cx);
+        }
+        let summary = drop_files::summary(added, unpacked, skipped);
+        self.status = failure.unwrap_or_else(|| summary.clone()).into();
+        summary
     }
 
     fn open_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
@@ -1555,6 +1635,36 @@ fn zoom_button(
         )
 }
 
+/// Copy `source` into `dir`, never over an existing file.
+fn copy_into(dir: &std::path::Path, source: &std::path::Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|error| format!("create {}: {error}", dir.display()))?;
+    let name = source
+        .file_name()
+        .ok_or_else(|| format!("no file name: {}", source.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let stem = std::path::Path::new(&name)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let extension = std::path::Path::new(&name)
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    for n in 1..1000 {
+        let candidate = dir.join(if n == 1 {
+            name.clone()
+        } else {
+            format!("{stem}-{n}{extension}")
+        });
+        if !candidate.exists() {
+            std::fs::copy(source, &candidate).map_err(|error| format!("copy: {error}"))?;
+            return Ok(candidate);
+        }
+    }
+    Err("too many files with that name".to_string())
+}
+
 impl Render for Latexpad {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.focus.is_focused(window) {
@@ -2148,6 +2258,12 @@ impl Render for Latexpad {
             .when(self.words_open, |root| root.child(words_overlay))
             .when_some(context_overlay, |root, menu| root.child(menu))
             .when(self.project_sheet, |root| root.child(project_overlay))
+            // A drop anywhere in the window -- the compositor delivers it to
+            // whatever is under the pointer, and the root covers all of it.
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.handle_dropped_paths(paths.paths(), cx);
+                cx.notify();
+            }))
     }
 }
 
