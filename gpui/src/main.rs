@@ -25,15 +25,17 @@ mod theme;
 mod themes_data;
 mod tree;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
     anchored, canvas, deferred, div, point, px, rgb, size, uniform_list, App, Application, Bounds,
-    Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, ScrollStrategy,
-    SharedString, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions,
+    Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, ScrollHandle,
+    ScrollStrategy, SharedString, UniformListScrollHandle, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowOptions,
 };
 
 use editor::{Buffer, Point};
@@ -95,9 +97,15 @@ struct Latexpad {
     status: SharedString,
     engine: SharedString,
     compile_ms: u64,
-    pages: u32,
     /// The rendered first page, once a compile has produced one.
-    preview: Option<pdf::RenderedPage>,
+    /// Every page of the compiled PDF, in order. The pane stacks them so
+    /// scrolling is navigation, and each page keeps its own SyncTeX index.
+    pages: Vec<pdf::RenderedPage>,
+    /// How many pages the last render found, for the header.
+    page_count: usize,
+    /// Bounds of each rendered page, written by their canvases during paint.
+    page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
+    preview_scroll: ScrollHandle,
     /// Where that page came from, so a zoom can re-rasterise it.
     pdf_path: Option<PathBuf>,
     /// The completion list, when a query is being typed. `completion_range` is
@@ -166,8 +174,10 @@ impl Latexpad {
             status: SharedString::from("No project open"),
             engine,
             compile_ms: 0,
-            pages: 0,
-            preview: None,
+            pages: Vec::new(),
+            page_count: 0,
+            page_bounds: Rc::new(RefCell::new(Vec::new())),
+            preview_scroll: ScrollHandle::new(),
             pdf_path: None,
             preview_generation: 0,
             synctex: None,
@@ -327,7 +337,8 @@ impl Latexpad {
                     Ok(output) => {
                         this.compile_ms = output.duration_ms as u64;
                         this.engine = SharedString::from(output.engine.clone());
-                        this.pages = output.pdf.as_deref().map(count_pages).unwrap_or(0).max(1);
+                        this.page_count =
+                            output.pdf.as_deref().map(count_pages).unwrap_or(0) as usize;
                         if let Some(path) = output.pdf_path.clone() {
                             this.pdf_path = Some(path.clone());
                             this.render_preview(path, cx);
@@ -512,16 +523,39 @@ impl Latexpad {
         // 200 %, and a page-sized texture instead of a screen-sized one.
         let scale = (2.0 * self.display_scale).clamp(0.5, 4.0);
         cx.spawn(async move |this, cx| {
-            let page = cx
+            let rendered = cx
                 .background_executor()
-                .spawn(async move { pdf::render_page(&path, 0, scale) })
+                .spawn(async move {
+                    let mut pages = Vec::new();
+                    let mut count = 0;
+                    loop {
+                        match pdf::render_page(&path, pages.len(), scale) {
+                            Ok(page) => {
+                                count = page.count;
+                                pages.push(page);
+                            }
+                            Err(error) => return (pages, count, Some(error)),
+                        }
+                        if pages.len() >= count {
+                            return (pages, count, None);
+                        }
+                    }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                match page {
-                    Ok(page) => this.preview = Some(page),
-                    Err(error) => {
+                let (pages, count, error) = rendered;
+                match error {
+                    None => {
+                        this.page_count = count;
+                        this.pages = pages;
+                    }
+                    Some(error) => {
                         // Keep the previous page rather than blanking the pane:
                         // a page that already rendered is better than nothing.
+                        if !pages.is_empty() {
+                            this.page_count = count;
+                            this.pages = pages;
+                        }
                         this.status = SharedString::from(error);
                     }
                 }
@@ -936,16 +970,22 @@ impl Latexpad {
     /// `local` is the click in the page bitmap, `shown` the bitmap's size on
     /// screen and `page` its size in points. All the arithmetic lives in
     /// `synctex_view`, so this only has to decide what to do with the answer.
-    fn jump_to_source(&mut self, local: (f32, f32), shown: (f32, f32), cx: &mut Context<Self>) {
+    fn jump_to_source(
+        &mut self,
+        page_index: usize,
+        local: (f32, f32),
+        shown: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
         if self.synctex.is_none() {
             self.status = SharedString::from("No SyncTeX index yet — compile first");
             cx.notify();
             return;
         }
-        let Some(page) = self.preview.as_ref() else {
+        let Some(page) = self.pages.get(page_index) else {
             return;
         };
-        let page_index = page.index as u32;
+        let page_number = page.index as u32;
         let page_pt = page.size;
 
         // Scoped so the borrow of `self.synctex` ends before anything mutates.
@@ -953,7 +993,7 @@ impl Latexpad {
             let Some(index) = self.synctex.as_ref() else {
                 return;
             };
-            synctex_view::reverse_at(index, page_index, local.0, local.1, shown, page_pt)
+            synctex_view::reverse_at(index, page_number, local.0, local.1, shown, page_pt)
         };
 
         let Some(hit) = hit else {
@@ -1036,6 +1076,16 @@ impl Latexpad {
                 cx.notify();
             }
             "theme.next" => self.cycle_theme(cx),
+            // Not in the palette: `run_command` is also how the probe returns
+            // the app to the palette it started in. `theme:<id>` carries the id.
+            other if other.starts_with("theme:") => {
+                let id = other.trim_start_matches("theme:");
+                if theme::THEMES.iter().any(|candidate| candidate.id == id) {
+                    self.theme = theme::by_id(id);
+                    self.tokens = theme::apply_system_accent(self.theme, None);
+                    cx.notify();
+                }
+            }
             "zoom.in" => {
                 self.zoom = (self.zoom * 1.1).min(4.0);
                 self.schedule_preview(cx);
@@ -1394,22 +1444,88 @@ impl Latexpad {
             .child(list)
     }
 
-    /// The preview pane. Until the pdfium lane lands, it shows the page the
-    /// renderer will paint into: the frame, the count, the zoom. Being explicit
-    /// about what is missing beats a grey rectangle that lies about progress.
+    /// The preview pane: every page of the compiled PDF, stacked.
+    ///
+    /// Scrolling is the page navigation. Each page carries its own click handler
+    /// so a click maps to the page under the pointer rather than page 1, and
+    /// each page reports its own bounds through a zero-height canvas — flex
+    /// positioning means those bounds cannot be computed from constants.
     fn preview(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens;
-        // Where the page sits, from layout constants rather than measured
-        // bounds: title bar 34 + sweep 2, the pane header 30, and `pt_4` 16.
-        // The pane is a fixed width, so its left edge is the window's right
-        // edge minus that width.
-        let viewport_w: f32 = window.viewport_size().width.into();
-        let pane_x = viewport_w - PREVIEW_W;
-        let page_top = 36.0 + 30.0 + 16.0;
+        let _ = window;
         let zoom = self.zoom;
-        let pages = self.pages.max(1);
-        let width = 300.0 * zoom;
-        let height = 424.0 * zoom;
+        let count = self.page_count.max(self.pages.len()).max(1);
+        let avail = PREVIEW_W - PAGE_INSET * 2.0;
+        let shown_w = avail * zoom;
+
+        // Bounds of each page, refreshed every frame by the canvases below.
+        let page_bounds = self.page_bounds.clone();
+        page_bounds.borrow_mut().resize(self.pages.len(), None);
+
+        let mut column = div()
+            .id("preview-pages")
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_4()
+            .py_4()
+            .flex_1()
+            .overflow_y_scroll()
+            .track_scroll(&self.preview_scroll);
+
+        if self.pages.is_empty() {
+            column = column.child(
+                div()
+                    .mt_8()
+                    .text_size(px(12.0))
+                    .text_color(rgb(tokens.muted))
+                    .child("Compile to see the page"),
+            );
+        }
+
+        for (index, page) in self.pages.iter().enumerate() {
+            let (width_pt, height_pt) = page.size;
+            let shown_h = shown_w * (height_pt / width_pt);
+            let sink = page_bounds.clone();
+            let image = page.image.clone();
+
+            column = column.child(
+                div()
+                    .flex_none()
+                    .w(px(shown_w))
+                    .h(px(shown_h))
+                    .shadow_lg()
+                    // First child: reports this page's top-left, which is what
+                    // the click mapping needs.
+                    .child(
+                        canvas(
+                            move |bounds, _window, _cx| {
+                                if let Some(slot) = sink.borrow_mut().get_mut(index) {
+                                    *slot = Some(bounds);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .h(px(0.0)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            let Some(bounds) =
+                                this.page_bounds.borrow().get(index).copied().flatten()
+                            else {
+                                return;
+                            };
+                            let local = (
+                                f32::from(event.position.x) - f32::from(bounds.origin.x),
+                                f32::from(event.position.y) - f32::from(bounds.origin.y),
+                            );
+                            this.jump_to_source(index, local, (shown_w, shown_h), cx);
+                        }),
+                    )
+                    .child(gpui::img(image).w(px(shown_w)).h(px(shown_h))),
+            );
+        }
 
         div()
             .w(px(PREVIEW_W))
@@ -1435,84 +1551,27 @@ impl Latexpad {
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(tokens.muted))
-                            .child(match self.preview.as_ref() {
-                                Some(page) => format!("page {} of {}", page.index + 1, page.count),
-                                // A compressed object stream hides the page
-                                // markers from the byte scan, so the fallback
-                                // is clamped: "page 1 of 0" is never right.
-                                None => format!("page 1 of {}", pages.max(1)),
+                            .child(if self.pages.is_empty() {
+                                format!("page 1 of {count}")
+                            } else {
+                                format!("{} of {count} pages", self.pages.len())
                             }),
                     )
                     .child(
-                        div()
-                            .px_2()
-                            .rounded_md()
-                            .bg(rgb(tokens.panel))
-                            .text_color(rgb(tokens.accent))
-                            .text_size(px(11.5))
-                            .child(format!("{:.0}%", self.zoom * 100.0)),
+                        div().flex().flex_row().items_center().gap_2().child(
+                            div()
+                                .px_2()
+                                .rounded_md()
+                                .bg(rgb(tokens.panel))
+                                .text_color(rgb(tokens.accent))
+                                .text_size(px(11.5))
+                                .child(format!("{:.0}%", self.zoom * 100.0)),
+                        ),
                     ),
             )
-            .child({
-                // 100 % = the page's full width inside the pane; zooming past
-                // that grows the page and the pane clips it (scrolling inside
-                // the pane is the next pass).
-                let avail = PREVIEW_W - PAGE_INSET * 2.0;
-                let page = self.preview.as_ref().map(|page| {
-                    let (width_pt, height_pt) = page.size;
-                    let shown = avail * zoom;
-                    let height = shown * (height_pt / width_pt);
-                    (page.image.clone(), shown, height)
-                });
-                match page {
-                    Some((image, width, height)) => {
-                        let page_x = pane_x + (PREVIEW_W - width) / 2.0;
-                        let shown = (width, height);
-                        div().flex_1().flex().justify_center().pt_4().child(
-                            div()
-                                .w(px(width))
-                                .h(px(height))
-                                .shadow_lg()
-                                // A click on the page becomes a caret in the
-                                // source (SyncTeX reverse search).
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(
-                                        move |this, event: &MouseDownEvent, _window, cx| {
-                                            let local = (
-                                                f32::from(event.position.x) - page_x,
-                                                f32::from(event.position.y) - page_top,
-                                            );
-                                            this.jump_to_source(local, shown, cx);
-                                        },
-                                    ),
-                                )
-                                .child(gpui::img(image).w(px(width)).h(px(height))),
-                        )
-                    }
-                    None => div().flex_1().flex().justify_center().pt_5().child(
-                        div()
-                            .w(px(width))
-                            .h(px(height))
-                            .bg(rgb(0xfefefe))
-                            .shadow_lg()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(0x9a9a9a))
-                                    .child("Compile to see the page (Ctrl+Enter)"),
-                            ),
-                    ),
-                }
-            })
+            .child(column)
     }
 
-    /// Every key goes through here while the editor has focus. Actions and
-    /// menus (lane 5) will route through the same entry point rather than a
-    /// second dispatch path.
     fn handle_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
@@ -1992,7 +2051,7 @@ fn probe(cx: &mut App) {
             this.palette_ranked.len()
         );
         this.palette_open = false;
-        let theme_before = this.theme.id;
+        let theme_before = this.theme.id.clone();
         this.run_command("theme.next", cx);
         println!(
             "PROBE palette_dispatch theme_changed={} to={}",
@@ -2006,6 +2065,10 @@ fn probe(cx: &mut App) {
             this.sidebar_open != open_before
         );
         this.run_command("sidebar.toggle", cx);
+        // Put the theme back: a probe that leaves the app in another palette
+        // makes every capture taken afterwards describe the wrong app.
+        this.run_command(&format!("theme:{theme_before}"), cx);
+        println!("PROBE theme_restored={}", this.theme.id);
 
         this.compile(cx);
         println!("PROBE compile_started");
@@ -2026,16 +2089,16 @@ fn probe(cx: &mut App) {
             let _ = view.update(cx, |this, _window, cx| {
                 println!(
                     "PROBE status={} pages={} engine={}",
-                    this.status, this.pages, this.engine
+                    this.status, this.page_count, this.engine
                 );
                 // SyncTeX: a click a quarter of the way down the page must land
                 // on a real source line.
-                if let Some(page) = this.preview.as_ref() {
+                if let Some(page) = this.pages.first() {
                     let (page_w, page_h) = page.size;
                     let shown_w = (PREVIEW_W - PAGE_INSET * 2.0) * this.zoom;
                     let shown_h = shown_w * (page_h / page_w);
                     let before = this.buffer.as_ref().map(|b| b.cursor.line);
-                    this.jump_to_source((shown_w * 0.5, shown_h * 0.25), (shown_w, shown_h), cx);
+                    this.jump_to_source(0, (shown_w * 0.5, shown_h * 0.25), (shown_w, shown_h), cx);
                     let after = this.buffer.as_ref().map(|b| b.cursor.line);
                     println!(
                         "PROBE synctex line={} moved={} status={}",
@@ -2044,6 +2107,11 @@ fn probe(cx: &mut App) {
                         this.status
                     );
                 }
+                println!(
+                    "PROBE pages_rendered={} first_size={:?}",
+                    this.pages.len(),
+                    this.pages.first().map(|page| page.size)
+                );
                 println!("PROBE DONE");
             });
         });
