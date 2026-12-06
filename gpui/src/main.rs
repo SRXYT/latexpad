@@ -192,6 +192,11 @@ struct Latexpad {
     menu_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     /// Documents opened this run, most recent first. Restored on the next one.
     open_documents: Vec<PathBuf>,
+    /// The tab strip, in display order.
+    tabs: Vec<PathBuf>,
+    /// Buffers of documents that are not on screen. Parked rather than dropped,
+    /// so switching tabs keeps unsaved edits and the undo history with the tab.
+    parked: std::collections::HashMap<PathBuf, Buffer>,
     /// Where that page came from, so a zoom can re-rasterise it.
     pdf_path: Option<PathBuf>,
     /// The completion list, when a query is being typed. `completion_range` is
@@ -306,6 +311,8 @@ impl Latexpad {
             open_menu: None,
             menu_bounds: Rc::new(RefCell::new(Vec::new())),
             open_documents: Vec::new(),
+            tabs: Vec::new(),
+            parked: std::collections::HashMap::new(),
             pdf_path: None,
             preview_generation: 0,
             synctex: None,
@@ -484,6 +491,12 @@ impl Latexpad {
     }
 
     fn open_document(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        // Already open: switch to it instead of reloading from disk, so a tab
+        // that has unsaved edits is not thrown away by clicking its file.
+        if self.park_current() && self.parked.contains_key(&path) {
+            self.activate_tab(&path, cx);
+            return;
+        }
         match Buffer::load(&path) {
             Ok(buffer) => {
                 let label = path
@@ -492,7 +505,11 @@ impl Latexpad {
                     .unwrap_or_default();
                 self.status =
                     SharedString::from(format!("{label} — {} lines", buffer.line_count()));
+                self.park_current();
                 self.buffer = Some(buffer);
+                if !self.tabs.contains(&path) {
+                    self.tabs.push(path.clone());
+                }
                 self.source_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 self.anchor_line = 0;
                 // Most recent first, and no duplicates: this list is the session.
@@ -506,6 +523,88 @@ impl Latexpad {
                 self.load_existing_preview(&path, cx);
             }
             Err(error) => self.status = SharedString::from(error),
+        }
+        cx.notify();
+    }
+
+    /// Move the buffer on screen into the parked map, if there is one.
+    ///
+    /// Returns whether something was parked, which is how `open_document` knows
+    /// it can look in the map for a tab that is already open.
+    fn park_current(&mut self) -> bool {
+        match self.buffer.take() {
+            Some(buffer) => {
+                self.parked.insert(buffer.path.clone(), buffer);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Show the tab for `path`, loading it from the parked map or from disk.
+    fn activate_tab(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let target = path.to_path_buf();
+        if self.buffer.as_ref().map(|buffer| &buffer.path) == Some(&target) {
+            return;
+        }
+        self.park_current();
+        match self.parked.remove(&target) {
+            Some(buffer) => {
+                let label = target
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.status =
+                    SharedString::from(format!("{label} — {} lines", buffer.line_count()));
+                self.buffer = Some(buffer);
+                self.source_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                self.anchor_line = 0;
+                self.load_existing_preview(&target, cx);
+            }
+            None => self.open_document(target, cx),
+        }
+        cx.notify();
+    }
+
+    /// Close a tab. The buffer is dropped, so a dirty one is saved first.
+    fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.tabs.get(index).cloned() else {
+            return;
+        };
+        let is_active = self.buffer.as_ref().map(|buffer| &buffer.path) == Some(&path);
+        if is_active {
+            if let Some(buffer) = self.buffer.as_mut() {
+                if buffer.dirty {
+                    // Losing an unsaved edit to a stray click on an × is not a
+                    // trade worth making; save first and say so.
+                    if let Err(error) = buffer.save() {
+                        self.status = SharedString::from(format!("Not closed: {error}"));
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            self.buffer = None;
+        } else if let Some(buffer) = self.parked.get_mut(&path) {
+            if buffer.dirty {
+                if let Err(error) = buffer.save() {
+                    self.status = SharedString::from(format!("Not closed: {error}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.parked.remove(&path);
+        self.tabs.remove(index);
+        if is_active {
+            // Neighbour first, so closing a tab leaves the author somewhere
+            // near where they were rather than at the start of the strip.
+            let next = index.min(self.tabs.len().saturating_sub(1));
+            if let Some(path) = self.tabs.get(next).cloned() {
+                self.activate_tab(&path, cx);
+            } else {
+                self.status = SharedString::from("No documents open");
+            }
         }
         cx.notify();
     }
@@ -1133,32 +1232,81 @@ impl Render for Latexpad {
                     )
                     .h(px(0.0))
                 })
-                .child(
-                    // Tab strip. One document for now; the tab model is lane 5.
-                    div()
+                .child({
+                    // The tab strip: one cell per open document, the active one
+                    // carrying the editor's background so it reads as attached.
+                    let active_path = self.buffer.as_ref().map(|buffer| buffer.path.clone());
+                    let mut strip = div()
                         .flex()
                         .flex_row()
                         .h(px(30.0))
                         .items_end()
                         .bg(rgb(tokens.panel))
                         .border_b_1()
-                        .border_color(rgb(tokens.border))
-                        .child(
+                        .border_color(rgb(tokens.border));
+
+                    for (index, path) in self.tabs.iter().enumerate() {
+                        let target = path.clone();
+                        let active = active_path.as_deref() == Some(path.as_path());
+                        let dirty = if active {
+                            dirty
+                        } else {
+                            self.parked
+                                .get(path)
+                                .map(|buffer| buffer.dirty)
+                                .unwrap_or(false)
+                        };
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "document".to_string());
+                        let close_target = path.clone();
+                        strip = strip.child(
                             div()
-                                .h(px(30.0))
-                                .px_4()
                                 .flex()
+                                .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .bg(rgb(tokens.bg))
-                                .child(div().text_size(px(12.5)).child(document_name.clone()))
+                                .h(px(30.0))
+                                .px_3()
+                                .when(active, |tab| tab.bg(rgb(tokens.bg)))
+                                .text_size(px(12.5))
+                                .text_color(rgb(if active { tokens.text } else { tokens.muted }))
+                                .child(name)
                                 .when(dirty, |tab| {
                                     tab.child(div().size_2().rounded_full().bg(rgb(tokens.accent)))
-                                }),
-                        ),
-                )
+                                })
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(tokens.muted))
+                                        .hover(|close| {
+                                            close
+                                                .bg(rgb(tokens.panel2))
+                                                .text_color(rgb(tokens.text))
+                                        })
+                                        .child("×")
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _event, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.close_tab(index, cx);
+                                            }),
+                                        ),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _event, _window, cx| {
+                                        this.activate_tab(&target, cx);
+                                    }),
+                                ),
+                        );
+                    }
+                    strip
+                })
                 .child(if self.split {
-                    // Two independent scroll positions, one rule between them.
                     // The lists are direct flex children: wrapping them in a div
                     // with `h_full` makes their height circular and they resolve
                     // to zero, which paints an empty editor.
@@ -3825,6 +3973,50 @@ fn probe(cx: &mut App) {
             this.buffer.as_ref().map(|buffer| buffer.cursor.line + 1).unwrap_or(0),
             this.prompt.is_some()
         );
+
+        // 4c-bis. tabs: open a second document, edit it, switch away and back
+        let main_path = this.buffer.as_ref().map(|buffer| buffer.path.clone());
+        let section = main_path
+            .as_ref()
+            .and_then(|path| path.parent().map(|parent| parent.join("sections/discussion.tex")));
+        let mut tab_report = String::from("no second document");
+        if let Some(section) = section.filter(|path| path.is_file()) {
+            this.open_document(section.clone(), cx);
+            let opened = this.tabs.len();
+            if let Some(buffer) = this.buffer.as_mut() {
+                buffer.insert("% probe edit\n");
+            }
+            if let Some(main) = main_path.clone() {
+                this.activate_tab(&main, cx);
+            }
+            this.activate_tab(&section, cx);
+            let kept = this
+                .buffer
+                .as_ref()
+                .map(|buffer| buffer.text().contains("probe edit"))
+                .unwrap_or(false);
+            if let Some(buffer) = this.buffer.as_mut() {
+                buffer.undo();
+            }
+            let dirty = this.buffer.as_ref().map(|buffer| buffer.dirty).unwrap_or(false);
+            if dirty {
+                if let Some(buffer) = this.buffer.as_mut() {
+                    let _ = buffer.save();
+                }
+            }
+            let active_index = this.tabs.iter().position(|path| path == &section);
+            if let Some(index) = active_index {
+                this.close_tab(index, cx);
+            }
+            tab_report = format!(
+                "tabs_after_open={opened} edit_kept={kept} tabs_after_close={}",
+                this.tabs.len()
+            );
+            if let Some(main) = main_path.clone() {
+                this.activate_tab(&main, cx);
+            }
+        }
+        println!("PROBE tabs {tab_report}");
 
         // 4d. save as: a new file appears and opens, then the original is back
         let original = this.buffer.as_ref().map(|buffer| buffer.path.clone());
