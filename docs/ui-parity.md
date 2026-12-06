@@ -27,7 +27,6 @@ overscroll); GPUI paints directly, so they have no equivalent to match.
 | probe | webview | native build |
 | --- | --- | --- |
 | `mainDocument` | detection plus a per-project override | override exists in the project sheet, but the engine row is the only one with a picker |
-| `table` | table wizard (rows, columns, caption) | `\begin{tabular}` skeleton |
 | `windowCorners` | 10 px radius, square when maximised | palette and dialogs rounded, window square |
 
 ## Have
@@ -35,7 +34,7 @@ overscroll); GPUI paints directly, so they have no equivalent to match.
 `autosave` · `backwardsSelection` · `chrome` · `cleanup` · `comment` · `compile` ·
 `contextMenu` · `dividerGrip` · `drop` · `exportZip` · `folding` · `goToLine` · `grammar` ·
 `logJump` · `menuTracking` · `onePanel` · `print` · `projectSettings` · `railToggle` · `savePdf` ·
-`session` · `sidebarSide` · `split` · `themeGallery` · `themes` · `windowState` · `words`
+`session` · `sidebarSide` · `split` · `table` · `themeGallery` · `themes` · `windowState` · `words`
 
 - `contextMenu`: tab menus (close, close others, copy path, reveal) and tree-row
   menus (open, compile this file, copy path, reveal in files), navigable with
@@ -65,6 +64,10 @@ overscroll); GPUI paints directly, so they have no equivalent to match.
 - `split`: the second pane shows **another open document**, with its own scroll
   and no caret — two views of one buffer is a diff tool, not an editor. Verified
   with `main.tex` left and `discussion.tex` right.
+- `table`: a wizard for columns, rows, caption and label with a live source
+  preview, ported from the webview's `ui/tablewizard.ts` so both frontends build
+  the same LaTeX (byte-for-byte 3x3 in the tests). Verified on screen: steppers,
+  two fields, the hint line and a 13-line preview.
 - `windowState`: size is saved whenever it changes and restored on launch
   (verified 1100x720 in, 1000x700 out). Position is not saved yet.
 - `words`: a sheet with selection, section and whole document, where "section"
