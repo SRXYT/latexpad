@@ -7,8 +7,6 @@
 //!
 //! Rendering lives in the view; this module only decides what the menus say.
 
-use crate::palette;
-
 /// One row in a menu.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
@@ -225,6 +223,7 @@ pub fn menus() -> Vec<Menu> {
 ///
 /// Kept next to the menus because a shortcut list that disagrees with the menu
 /// labels is worse than no list at all.
+#[allow(dead_code)] // the Help panel reads this; it is not built yet
 pub fn shortcuts() -> Vec<(&'static str, &'static str)> {
     let mut out = Vec::new();
     for menu in menus() {
@@ -240,6 +239,7 @@ pub fn shortcuts() -> Vec<(&'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette;
 
     #[test]
     fn every_item_names_a_real_command() {

@@ -396,7 +396,7 @@ impl Buffer {
     /// This is the "make this a list" gesture: the lines become items rather
     /// than being left as bare text inside an environment, which is the state
     /// LaTeX rejects.
-    pub fn to_list(&mut self, environment: &str) -> bool {
+    pub fn wrap_in_list(&mut self, environment: &str) -> bool {
         let (start, end) = match self.selection() {
             Some(selection) => selection,
             None => {
@@ -774,7 +774,7 @@ mod tests {
         let mut buf = buffer("first\nsecond");
         buf.select_range(0, 0, 0);
         buf.move_vertical(1, true);
-        assert!(buf.to_list("itemize"));
+        assert!(buf.wrap_in_list("itemize"));
         let text = buf.text();
         assert!(text.starts_with("\\begin{itemize}\n"));
         assert!(text.contains("  \\item first"));
@@ -787,10 +787,10 @@ mod tests {
         let mut buf = buffer("first\nsecond");
         buf.select_range(0, 0, 0);
         buf.move_vertical(1, true);
-        buf.to_list("itemize");
+        buf.wrap_in_list("itemize");
         let once = buf.text();
         buf.select_all();
-        buf.to_list("itemize");
+        buf.wrap_in_list("itemize");
         assert!(!buf.text().contains("\\item \\item"));
         assert!(buf.text().contains("\\item first"));
         assert!(once.contains("\\item first"));

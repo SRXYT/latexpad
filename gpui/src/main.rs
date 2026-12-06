@@ -59,6 +59,7 @@ enum SidebarPane {
     Files,
     Outline,
     Search,
+    Lint,
 }
 
 /// Row height in the editor. Fixed, because the list is virtualised on it —
@@ -114,6 +115,15 @@ struct Latexpad {
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     preview_scroll: ScrollHandle,
+    lint_scroll: ScrollHandle,
+    /// The last lint pass and the revision it described.
+    lint_diagnostics: Vec<latexpad_core::latex_lint::Diagnostic>,
+    lint_rows: Vec<lint_view::Row>,
+    lint_revision: u64,
+    /// Word statistics and the buffer revision they describe. Counting walks
+    /// the whole document, so it is done once per edit rather than per frame.
+    stats: wordstats::Stats,
+    stats_revision: u64,
     /// What the app will write back on the next change.
     settings: settings::Settings,
     /// Split the editor into two panes.
@@ -183,6 +193,7 @@ impl Latexpad {
         let pane = match std::env::var("LATEXPAD_PANE").as_deref() {
             Ok("outline") => SidebarPane::Outline,
             Ok("search") => SidebarPane::Search,
+            Ok("lint") => SidebarPane::Lint,
             _ => SidebarPane::Files,
         };
 
@@ -220,6 +231,12 @@ impl Latexpad {
             page_count: 0,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             preview_scroll: ScrollHandle::new(),
+            lint_scroll: ScrollHandle::new(),
+            lint_diagnostics: Vec::new(),
+            lint_rows: Vec::new(),
+            lint_revision: u64::MAX,
+            stats: wordstats::Stats::default(),
+            stats_revision: u64::MAX,
             settings: saved.clone(),
             split: saved.split,
             open_menu: None,
@@ -690,6 +707,19 @@ impl Render for Latexpad {
             self.focus.focus(window);
         }
 
+        // Counting is cached against the buffer's revision, so this is a compare
+        // on most frames and a walk of the document only after an edit.
+        self.refresh_stats();
+        self.schedule_lint(cx);
+        let word_count_label = format!(
+            "{} words · {}",
+            self.stats.words,
+            if self.stats.reading_minutes < 1.0 {
+                "under a minute".to_string()
+            } else {
+                format!("{} min", self.stats.reading_minutes.round() as usize)
+            }
+        );
         let tokens = self.tokens;
         let sidebar_open = self.sidebar_open;
         let status = self.status.clone();
@@ -976,7 +1006,8 @@ impl Render for Latexpad {
                             .border_color(rgb(tokens.border))
                             .child(self.rail_button(SidebarPane::Files, "Files", cx))
                             .child(self.rail_button(SidebarPane::Outline, "Outline", cx))
-                            .child(self.rail_button(SidebarPane::Search, "Search", cx)),
+                            .child(self.rail_button(SidebarPane::Search, "Search", cx))
+                            .child(self.rail_button(SidebarPane::Lint, "Lint", cx)),
                     )
                     .when(sidebar_open, |row| row.child(self.sidebar(cx)))
                     .child(source)
@@ -1015,6 +1046,7 @@ impl Render for Latexpad {
                                 self.cursor_line() + 1,
                                 self.cursor_col() + 1
                             ))
+                            .child(word_count_label)
                             .child(format!("{:.0}%", self.zoom * 100.0)),
                     ),
             )
@@ -1105,6 +1137,18 @@ impl Latexpad {
         self.refresh_completions();
         self.status = SharedString::from(format!("Jumped to line {}", hit.line));
         cx.notify();
+    }
+
+    /// Put the caret on a one-based line and scroll it into view.
+    fn jump_to_line(&mut self, line: usize) {
+        let Some(buffer) = self.buffer.as_mut() else {
+            return;
+        };
+        let line = line
+            .saturating_sub(1)
+            .min(buffer.line_count().saturating_sub(1));
+        buffer.move_to(editor::Point::new(line, 0), false);
+        self.follow_cursor();
     }
 
     /// Insert a template at the caret, leaving the caret on the first `{}` so it
@@ -1218,6 +1262,56 @@ impl Latexpad {
         cx.notify();
     }
 
+    /// Lint the buffer when it has been still for a moment.
+    ///
+    /// Harper walks the whole document and takes tens of milliseconds on a long
+    /// one, so it runs on the background executor, and only after the text stops
+    /// changing: linting every keystroke would burn a core to underline a word
+    /// the author is still typing.
+    fn schedule_lint(&mut self, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffer.as_ref() else {
+            return;
+        };
+        if buffer.revision == self.lint_revision {
+            return;
+        }
+        let revision = buffer.revision;
+        let file = buffer.path.to_string_lossy().into_owned();
+        let text = buffer.text();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(700))
+                .await;
+            let diagnostics = cx
+                .background_executor()
+                .spawn(async move { latexpad_core::latex_lint::lint_latex(&text) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // A newer edit may have landed while the linter ran; its results
+                // describe text that no longer exists, so they are dropped.
+                if this.buffer.as_ref().map(|buffer| buffer.revision) == Some(revision) {
+                    this.lint_rows = lint_view::rows(&diagnostics, &file, 200);
+                    this.lint_diagnostics = diagnostics;
+                    this.lint_revision = revision;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Recount the document if it changed since the last count.
+    fn refresh_stats(&mut self) {
+        let Some(buffer) = self.buffer.as_ref() else {
+            return;
+        };
+        if buffer.revision == self.stats_revision {
+            return;
+        }
+        self.stats = wordstats::document(&buffer.text());
+        self.stats_revision = buffer.revision;
+    }
+
     /// Copy the live state into `settings` and write it.
     ///
     /// One writer for all of it: a per-field save would produce four writes for
@@ -1230,6 +1324,7 @@ impl Latexpad {
             SidebarPane::Files => "files",
             SidebarPane::Outline => "outline",
             SidebarPane::Search => "search",
+            SidebarPane::Lint => "lint",
         }
         .to_string();
         self.settings.split = self.split;
@@ -1325,13 +1420,13 @@ impl Latexpad {
             }
             "list.bullet" => {
                 if let Some(buffer) = self.buffer.as_mut() {
-                    buffer.to_list("itemize");
+                    buffer.wrap_in_list("itemize");
                 }
                 cx.notify();
             }
             "list.numbered" => {
                 if let Some(buffer) = self.buffer.as_mut() {
-                    buffer.to_list("enumerate");
+                    buffer.wrap_in_list("enumerate");
                 }
                 cx.notify();
             }
@@ -1666,6 +1761,114 @@ impl Latexpad {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens;
+
+        if self.sidebar_pane == SidebarPane::Lint {
+            let (spelling, grammar) = lint_view::counts(&self.lint_diagnostics);
+            let mut rows = Vec::new();
+            for row in self.lint_rows.iter() {
+                let line = row.line;
+                let colour = if row.kind.contains("spell") {
+                    tokens.error
+                } else {
+                    tokens.warn
+                };
+                let mut entry = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(tokens.border))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(colour))
+                                    .child(row.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(tokens.text))
+                                    .child(row.message.clone()),
+                            ),
+                    );
+                if let Some(fix) = row.fixes.first() {
+                    entry = entry.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(tokens.muted))
+                            .child(format!("→ {fix}")),
+                    );
+                }
+                rows.push(entry.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.jump_to_line(line);
+                        cx.notify();
+                    }),
+                ));
+            }
+
+            return div()
+                .w(px(260.0))
+                .flex()
+                .flex_col()
+                .bg(rgb(tokens.panel))
+                .border_r_1()
+                .border_color(rgb(tokens.border))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .px_3()
+                        .py_2()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(tokens.muted))
+                                .child("LINT"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(tokens.muted))
+                                .child(format!("{spelling} spelling · {grammar} grammar")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("lint-list")
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.lint_scroll)
+                        .when(rows.is_empty(), |list| {
+                            list.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(tokens.muted))
+                                    .child(if self.buffer.is_some() {
+                                        "Nothing to report"
+                                    } else {
+                                        "Open a document"
+                                    }),
+                            )
+                        })
+                        .children(rows),
+                );
+        }
 
         if self.sidebar_pane == SidebarPane::Search {
             return div()
@@ -2244,6 +2447,15 @@ fn count_pages(pdf: &[u8]) -> u32 {
 
 fn main() {
     Application::new().run(|cx: &mut App| {
+        // Harper builds its dictionary on the first call, which takes seconds.
+        // Doing it now, in the background, means the first real lint does not
+        // pay that cost while the author is typing.
+        cx.background_executor()
+            .spawn(async {
+                let _ = latexpad_core::latex_lint::lint_latex("");
+            })
+            .detach();
+
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         cx.open_window(
             WindowOptions {
@@ -2501,7 +2713,7 @@ fn probe(cx: &mut App) {
             this.palette_ranked.len()
         );
         this.palette_open = false;
-        let theme_before = this.theme.id.clone();
+        let theme_before = this.theme.id;
         this.run_command("theme.next", cx);
         println!(
             "PROBE palette_dispatch theme_changed={} to={}",
@@ -2524,6 +2736,26 @@ fn probe(cx: &mut App) {
         println!("PROBE compile_started");
         cx.notify();
     });
+
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(9000))
+            .await;
+        let _ = cx.update(|cx| {
+            let _ = view.update(cx, |this, _window, _cx| {
+                println!(
+                    "PROBE lint_late rows={} diagnostics={} counts={:?} first={:?}",
+                    this.lint_rows.len(),
+                    this.lint_diagnostics.len(),
+                    lint_view::counts(&this.lint_diagnostics),
+                    this.lint_rows
+                        .first()
+                        .map(|row| (row.line, row.message.clone()))
+                );
+            });
+        });
+    })
+    .detach();
 
     cx.spawn(async move |cx| {
         cx.background_executor()
@@ -2557,6 +2789,15 @@ fn probe(cx: &mut App) {
                         this.status
                     );
                 }
+                println!(
+                    "PROBE lint rows={} diagnostics={} counts={:?} first={:?}",
+                    this.lint_rows.len(),
+                    this.lint_diagnostics.len(),
+                    lint_view::counts(&this.lint_diagnostics),
+                    this.lint_rows
+                        .first()
+                        .map(|row| (row.line, row.message.clone()))
+                );
                 println!(
                     "PROBE pages_rendered={} first_size={:?}",
                     this.pages.len(),

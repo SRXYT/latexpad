@@ -386,4 +386,17 @@ mod tests {
         assert_eq!(out[0].message, "teh");
         assert!(!out[0].message.contains("draft"));
     }
+
+    #[test]
+    fn harper_reports_a_misspelling() {
+        let diagnostics = latexpad_core::latex_lint::lint_latex("I recieve teh package.");
+        eprintln!(
+            "DIAG {:?}",
+            diagnostics
+                .iter()
+                .map(|d| (d.line, d.message.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert!(!diagnostics.is_empty());
+    }
 }
