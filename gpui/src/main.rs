@@ -60,6 +60,9 @@ enum PromptKind {
     GotoLine,
     Find,
     SaveAs,
+    /// Open a file, or a folder as a project — the same field, two commands.
+    OpenPath,
+    OpenProject,
 }
 
 /// The prompt bar's state: what it asks, what has been typed, and the matches
@@ -88,6 +91,8 @@ impl Prompt {
             PromptKind::GotoLine => "Go to line",
             PromptKind::Find => "Find in document",
             PromptKind::SaveAs => "Save as",
+            PromptKind::OpenPath => "Open file",
+            PromptKind::OpenProject => "Open project",
         }
     }
 }
@@ -1768,6 +1773,49 @@ impl Latexpad {
                 }
                 self.prompt = None;
             }
+            PromptKind::OpenPath | PromptKind::OpenProject => {
+                let trimmed = prompt.value.trim().to_string();
+                self.prompt = None;
+                if trimmed.is_empty() {
+                    self.status = SharedString::from("Nothing to open");
+                } else {
+                    // A bare name is relative to the current document, a path
+                    // with a separator is relative to the project, and an
+                    // absolute path is itself — the order a user expects.
+                    let mut path = std::path::PathBuf::from(&trimmed);
+                    if !path.is_absolute() {
+                        let base = self
+                            .buffer
+                            .as_ref()
+                            .and_then(|buffer| {
+                                buffer.path.parent().map(|parent| parent.to_path_buf())
+                            })
+                            .or_else(|| self.root.clone());
+                        if let Some(base) = base {
+                            let beside = base.join(&path);
+                            if beside.exists() || prompt.kind == PromptKind::OpenPath {
+                                path = beside;
+                            } else if let Some(root) = self.root.clone() {
+                                path = root.join(&path);
+                            }
+                        }
+                    }
+                    if prompt.kind == PromptKind::OpenProject {
+                        if path.is_dir() {
+                            self.open_project(path, cx);
+                        } else {
+                            self.status =
+                                SharedString::from(format!("Not a folder: {}", path.display()));
+                        }
+                    } else if path.is_file() {
+                        self.open_document(path, cx);
+                    } else {
+                        self.status =
+                            SharedString::from(format!("No such file: {}", path.display()));
+                    }
+                }
+                cx.notify();
+            }
             PromptKind::SaveAs => {
                 let trimmed = prompt.value.trim().to_string();
                 self.prompt = None;
@@ -1831,7 +1879,13 @@ impl Latexpad {
         }
         if key == "space" {
             if let Some(prompt) = self.prompt.as_mut() {
-                if matches!(kind, PromptKind::Find | PromptKind::SaveAs) {
+                if matches!(
+                    kind,
+                    PromptKind::Find
+                        | PromptKind::SaveAs
+                        | PromptKind::OpenPath
+                        | PromptKind::OpenProject
+                ) {
                     prompt.value.push(' ');
                 }
             }
@@ -1848,7 +1902,10 @@ impl Latexpad {
                                 prompt.value.push_str(character);
                             }
                         }
-                        PromptKind::Find | PromptKind::SaveAs => prompt.value.push_str(character),
+                        PromptKind::Find
+                        | PromptKind::SaveAs
+                        | PromptKind::OpenPath
+                        | PromptKind::OpenProject => prompt.value.push_str(character),
                     }
                 }
                 self.refresh_prompt_matches();
@@ -2059,6 +2116,8 @@ impl Latexpad {
                 self.insert_template("\\cite{}");
                 cx.notify();
             }
+            "doc.open" => self.open_prompt(PromptKind::OpenPath, cx),
+            "project.open" => self.open_prompt(PromptKind::OpenProject, cx),
             "theme.pick" | "settings.open" => {
                 self.theme_picker = true;
                 cx.notify();
@@ -2348,6 +2407,8 @@ impl Latexpad {
         let detail = match prompt.kind {
             PromptKind::GotoLine => "Enter a line number, then Enter".to_string(),
             PromptKind::SaveAs => "A name, or a path beside this file".to_string(),
+            PromptKind::OpenPath => "A path, or a name beside this file".to_string(),
+            PromptKind::OpenProject => "A folder to open as a project".to_string(),
             PromptKind::Find => {
                 if prompt.value.is_empty() {
                     "Type to find".to_string()
@@ -3245,6 +3306,14 @@ impl Latexpad {
                 "s" => self.save(cx),
                 "enter" => self.compile(cx),
                 "q" => cx.quit(),
+                "b" if modifiers.shift => {
+                    // Shift+B is bold; plain B is the sidebar, as in the
+                    // webview build — the menu and the palette say so too.
+                    self.run_command("format.bold", cx);
+                }
+                "i" if modifiers.shift => {
+                    self.run_command("format.italic", cx);
+                }
                 "b" => {
                     self.sidebar_open = !self.sidebar_open;
                     cx.notify();

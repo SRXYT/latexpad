@@ -171,12 +171,12 @@ pub fn commands() -> &'static [Command] {
         Command {
             id: "format.bold",
             title: "Bold",
-            keys: "",
+            keys: "Ctrl+Shift+B",
         },
         Command {
             id: "format.italic",
             title: "Italic",
-            keys: "",
+            keys: "Ctrl+Shift+I",
         },
         Command {
             id: "list.bullet",

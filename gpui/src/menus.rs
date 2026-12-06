@@ -143,12 +143,12 @@ pub fn menus() -> Vec<Menu> {
                 Item {
                     label: "Bold",
                     command: "format.bold",
-                    keys: "Ctrl+B",
+                    keys: "Ctrl+Shift+B",
                 },
                 Item {
                     label: "Italic",
                     command: "format.italic",
-                    keys: "Ctrl+I",
+                    keys: "Ctrl+Shift+I",
                 },
                 Item::separator(),
                 Item {
