@@ -20,6 +20,7 @@ mod palette;
 mod palette_view;
 mod panels;
 mod pdf;
+mod settings;
 mod synctex_view;
 mod theme;
 mod themes_data;
@@ -106,6 +107,12 @@ struct Latexpad {
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     preview_scroll: ScrollHandle,
+    /// What the app will write back on the next change.
+    settings: settings::Settings,
+    /// Split the editor into two panes.
+    split: bool,
+    /// Documents opened this run, most recent first. Restored on the next one.
+    open_documents: Vec<PathBuf>,
     /// Where that page came from, so a zoom can re-rasterise it.
     pdf_path: Option<PathBuf>,
     /// The completion list, when a query is being typed. `completion_range` is
@@ -141,7 +148,19 @@ struct Latexpad {
 
 impl Latexpad {
     fn new(cx: &mut Context<Self>) -> Self {
-        let theme = theme::default_theme();
+        // Settings are read before anything else, because `open_project` below
+        // persists: restoring after it would write the defaults over the file it
+        // was about to read, which is exactly what happened the first time.
+        let saved = settings::Settings::path()
+            .map(|path| settings::Settings::load(&path))
+            .unwrap_or_default();
+        let saved_theme = theme::THEMES
+            .iter()
+            .find(|candidate| candidate.id == saved.theme);
+        let theme = match saved_theme {
+            Some(saved) => theme::by_id(saved.id),
+            None => theme::default_theme(),
+        };
         let tokens = theme.tokens;
         let engine = latexpad_core::compiler::find_engine()
             .map(|engine| SharedString::from(engine.path.to_string_lossy().into_owned()))
@@ -155,6 +174,17 @@ impl Latexpad {
             _ => SidebarPane::Files,
         };
 
+        // The dev hook wins over the saved pane: a capture has to be reproducible.
+        let saved2_pane = if std::env::var_os("LATEXPAD_PANE").is_some() {
+            pane
+        } else {
+            match saved.sidebar_pane.as_str() {
+                "outline" => SidebarPane::Outline,
+                "search" => SidebarPane::Search,
+                _ => SidebarPane::Files,
+            }
+        };
+
         let mut app = Self {
             root: None,
             main_document: None,
@@ -165,8 +195,8 @@ impl Latexpad {
             focus: cx.focus_handle(),
             source_scroll: UniformListScrollHandle::new(),
             tree_scroll: UniformListScrollHandle::new(),
-            sidebar_open: true,
-            sidebar_pane: pane,
+            sidebar_open: saved.sidebar_open,
+            sidebar_pane: saved2_pane,
             outline: Vec::new(),
             search_query: String::new(),
             search_hits: Vec::new(),
@@ -178,6 +208,9 @@ impl Latexpad {
             page_count: 0,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             preview_scroll: ScrollHandle::new(),
+            settings: saved.clone(),
+            split: saved.split,
+            open_documents: Vec::new(),
             pdf_path: None,
             preview_generation: 0,
             synctex: None,
@@ -191,7 +224,7 @@ impl Latexpad {
             completion_items: Vec::new(),
             completion_active: 0,
             completion_range: (0, 0),
-            zoom: 1.0,
+            zoom: saved.zoom,
             anchor_line: 0,
             display_scale: 1.0,
         };
@@ -222,6 +255,26 @@ impl Latexpad {
 
         // Dev hook: type into the document at startup, so a capture can show a
         // transient UI (the completion list) without a keyboard.
+        // Reopen what was open last time, as long as it is still there: a saved
+        // path is a hint, not a promise, and a missing file must not stop the
+        // project's default document from opening.
+        let restored = app
+            .settings
+            .active_document
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        if let Some(path) = restored {
+            app.open_document(path, cx);
+            // Opening recorded it again; the list is kept as loaded.
+            app.open_documents = app
+                .settings
+                .open_documents
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+        }
+
         if let Ok(text) = std::env::var("LATEXPAD_TYPE") {
             if let Some(buffer) = app.buffer.as_mut() {
                 buffer.insert(&text);
@@ -278,6 +331,11 @@ impl Latexpad {
                 self.buffer = Some(buffer);
                 self.source_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 self.anchor_line = 0;
+                // Most recent first, and no duplicates: this list is the session.
+                self.open_documents.retain(|open| open != &path);
+                self.open_documents.insert(0, path.clone());
+                self.open_documents.truncate(12);
+                self.persist();
                 // The webview build built the preview once when a document was
                 // opened; the same rule here means a project with a previous
                 // compile shows its page immediately instead of a placeholder.
@@ -382,6 +440,7 @@ impl Latexpad {
         // which is what makes a named theme look like itself.
         self.tokens = theme::apply_system_accent(next, None);
         self.status = SharedString::from(format!("Theme: {}", next.name));
+        self.persist();
         cx.notify();
     }
 
@@ -1059,6 +1118,41 @@ impl Latexpad {
         cx.notify();
     }
 
+    /// Copy the live state into `settings` and write it.
+    ///
+    /// One writer for all of it: a per-field save would produce four writes for
+    /// one user gesture, and the last one would still have to be correct.
+    fn persist(&mut self) {
+        self.settings.theme = self.theme.id.to_string();
+        self.settings.zoom = self.zoom;
+        self.settings.sidebar_open = self.sidebar_open;
+        self.settings.sidebar_pane = match self.sidebar_pane {
+            SidebarPane::Files => "files",
+            SidebarPane::Outline => "outline",
+            SidebarPane::Search => "search",
+        }
+        .to_string();
+        self.settings.split = self.split;
+        self.settings.open_documents = self
+            .open_documents
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        self.settings.active_document = self
+            .buffer
+            .as_ref()
+            .map(|buffer| buffer.path.to_string_lossy().into_owned());
+
+        if let Some(path) = settings::Settings::path() {
+            // A failed save is worth saying out loud once, in the status bar: it
+            // means the next run will not remember this, and silence would hide
+            // a read-only config directory.
+            if let Err(error) = self.settings.save(&path) {
+                self.status = SharedString::from(format!("Could not save settings: {error}"));
+            }
+        }
+    }
+
     /// Run one command by id. The ids are the contract between `palette.rs` and
     /// this dispatch — a command that is listed but not handled here says so in
     /// the status bar rather than failing silently.
@@ -1068,6 +1162,12 @@ impl Latexpad {
             "save" => self.save(cx),
             "sidebar.toggle" => {
                 self.sidebar_open = !self.sidebar_open;
+                self.persist();
+                cx.notify();
+            }
+            "split.toggle" => {
+                self.split = !self.split;
+                self.persist();
                 cx.notify();
             }
             "search.project" => {
@@ -1083,21 +1183,25 @@ impl Latexpad {
                 if theme::THEMES.iter().any(|candidate| candidate.id == id) {
                     self.theme = theme::by_id(id);
                     self.tokens = theme::apply_system_accent(self.theme, None);
+                    self.persist();
                     cx.notify();
                 }
             }
             "zoom.in" => {
                 self.zoom = (self.zoom * 1.1).min(4.0);
+                self.persist();
                 self.schedule_preview(cx);
                 cx.notify();
             }
             "zoom.out" => {
                 self.zoom = (self.zoom / 1.1).max(0.25);
+                self.persist();
                 self.schedule_preview(cx);
                 cx.notify();
             }
             "zoom.fit_width" => {
                 self.zoom = 1.0;
+                self.persist();
                 self.schedule_preview(cx);
                 cx.notify();
             }
@@ -1290,6 +1394,7 @@ impl Latexpad {
                     this.sidebar_open = true;
                     this.sidebar_pane = pane;
                 }
+                this.persist();
                 cx.notify();
             }))
     }
