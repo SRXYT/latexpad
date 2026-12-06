@@ -99,6 +99,16 @@ pub fn commands() -> &'static [Command] {
             keys: "",
         },
         Command {
+            id: "save.as",
+            title: "Save As…",
+            keys: "Ctrl+Shift+S",
+        },
+        Command {
+            id: "pdf.export",
+            title: "Export PDF",
+            keys: "",
+        },
+        Command {
             id: "doc.reload",
             title: "Reload document",
             keys: "",

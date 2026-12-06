@@ -59,6 +59,7 @@ use theme::ThemeTokens;
 enum PromptKind {
     GotoLine,
     Find,
+    SaveAs,
 }
 
 /// The prompt bar's state: what it asks, what has been typed, and the matches
@@ -86,6 +87,7 @@ impl Prompt {
         match self.kind {
             PromptKind::GotoLine => "Go to line",
             PromptKind::Find => "Find in document",
+            PromptKind::SaveAs => "Save as",
         }
     }
 }
@@ -1503,6 +1505,99 @@ impl Latexpad {
         .detach();
     }
 
+    /// Write the buffer to a path the author names.
+    ///
+    /// A bare name lands beside the current document, which is what someone
+    /// typing "chapter2.tex" means; anything with a separator is taken as given,
+    /// relative to the project root.
+    fn save_as(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffer.as_ref() else {
+            return;
+        };
+        let base = buffer
+            .path
+            .parent()
+            .map(|parent| parent.to_path_buf())
+            .or_else(|| self.root.clone());
+        let Some(base) = base else {
+            self.status = SharedString::from("Save as: no project open");
+            cx.notify();
+            return;
+        };
+        let mut path = base.join(name);
+        if path.extension().is_none() {
+            path.set_extension("tex");
+        }
+        let text = buffer.text();
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                let label = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.open_document(path, cx);
+                self.status = SharedString::from(format!("Saved as {label}"));
+            }
+            Err(error) => self.status = SharedString::from(format!("Save as failed: {error}")),
+        }
+        cx.notify();
+    }
+
+    /// Copy the compiled PDF somewhere the author can keep it.
+    fn export_pdf(&mut self, cx: &mut Context<Self>) {
+        let Some(pdf) = self.pdf_path.clone() else {
+            self.status = SharedString::from("Nothing to export — compile first");
+            cx.notify();
+            return;
+        };
+        let Some(buffer) = self.buffer.as_ref() else {
+            return;
+        };
+        let mut target = buffer.path.clone();
+        target.set_extension("pdf");
+        match std::fs::copy(&pdf, &target) {
+            Ok(bytes) => {
+                self.status = SharedString::from(format!(
+                    "Exported {} ({bytes} bytes)",
+                    target
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ))
+            }
+            Err(error) => self.status = SharedString::from(format!("Export failed: {error}")),
+        }
+        cx.notify();
+    }
+
+    /// Send the compiled PDF to the default printer.
+    fn print_pdf(&mut self, cx: &mut Context<Self>) {
+        let Some(pdf) = self.pdf_path.clone() else {
+            self.status = SharedString::from("Nothing to print — compile first");
+            cx.notify();
+            return;
+        };
+        // `lp` hands the file to CUPS without a dialog; that is the honest
+        // behaviour for a command called Print, and it leaves a real job the
+        // author can cancel with the usual tools.
+        match std::process::Command::new("lp").arg(&pdf).output() {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                self.status = SharedString::from(if text.is_empty() {
+                    "Sent to the printer".to_string()
+                } else {
+                    text
+                });
+            }
+            Ok(output) => {
+                let error = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                self.status = SharedString::from(format!("Print failed: {error}"));
+            }
+            Err(error) => self.status = SharedString::from(format!("Print failed: {error}")),
+        }
+        cx.notify();
+    }
+
     /// Open the prompt bar.
     fn open_prompt(&mut self, kind: PromptKind, cx: &mut Context<Self>) {
         self.prompt = Some(Prompt::new(kind));
@@ -1578,6 +1673,15 @@ impl Latexpad {
                 }
                 self.prompt = None;
             }
+            PromptKind::SaveAs => {
+                let trimmed = prompt.value.trim().to_string();
+                self.prompt = None;
+                if trimmed.is_empty() {
+                    self.status = SharedString::from("Save as: no name given");
+                } else {
+                    self.save_as(&trimmed, cx);
+                }
+            }
             PromptKind::Find => {
                 if !prompt.matches.is_empty() {
                     // Enter steps to the next match, which is what a find bar
@@ -1632,7 +1736,7 @@ impl Latexpad {
         }
         if key == "space" {
             if let Some(prompt) = self.prompt.as_mut() {
-                if kind == PromptKind::Find {
+                if matches!(kind, PromptKind::Find | PromptKind::SaveAs) {
                     prompt.value.push(' ');
                 }
             }
@@ -1649,7 +1753,7 @@ impl Latexpad {
                                 prompt.value.push_str(character);
                             }
                         }
-                        PromptKind::Find => prompt.value.push_str(character),
+                        PromptKind::Find | PromptKind::SaveAs => prompt.value.push_str(character),
                     }
                 }
                 self.refresh_prompt_matches();
@@ -1859,6 +1963,23 @@ impl Latexpad {
                 self.insert_template("\\cite{}");
                 cx.notify();
             }
+            "save.as" => {
+                // Seed with the current name so the author edits rather than
+                // retypes the path.
+                let current = self
+                    .buffer
+                    .as_ref()
+                    .and_then(|buffer| buffer.path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.open_prompt(PromptKind::SaveAs, cx);
+                if let Some(prompt) = self.prompt.as_mut() {
+                    prompt.value = current;
+                }
+                cx.notify();
+            }
+            "pdf.export" => self.export_pdf(cx),
+            "pdf.print" => self.print_pdf(cx),
             "synctex.locate" => self.locate_in_pdf(cx),
             "find.document" => self.open_prompt(PromptKind::Find, cx),
             "goto.line" => self.open_prompt(PromptKind::GotoLine, cx),
@@ -1998,6 +2119,7 @@ impl Latexpad {
         let prompt = self.prompt.clone().unwrap_or(Prompt::new(PromptKind::Find));
         let detail = match prompt.kind {
             PromptKind::GotoLine => "Enter a line number, then Enter".to_string(),
+            PromptKind::SaveAs => "A name, or a path beside this file".to_string(),
             PromptKind::Find => {
                 if prompt.value.is_empty() {
                     "Type to find".to_string()
@@ -3407,6 +3529,26 @@ fn probe(cx: &mut App) {
             this.prompt.is_some()
         );
 
+        // 4d. save as: a new file appears and opens, then the original is back
+        let original = this.buffer.as_ref().map(|buffer| buffer.path.clone());
+        this.open_prompt(PromptKind::SaveAs, cx);
+        if let Some(prompt) = this.prompt.as_mut() {
+            prompt.value = "probe-copy.tex".to_string();
+        }
+        this.commit_prompt(cx);
+        let copy_created = this
+            .buffer
+            .as_ref()
+            .map(|buffer| buffer.path.ends_with("probe-copy.tex"))
+            .unwrap_or(false);
+        if let Some(copy) = this.buffer.as_ref().map(|buffer| buffer.path.clone()) {
+            let _ = std::fs::remove_file(copy);
+        }
+        if let Some(original) = original {
+            this.open_document(original, cx);
+        }
+        println!("PROBE save_as copy_created={copy_created}");
+
         // 5. the editing commands, each undone back to the text it started with
         if this.buffer.is_some() {
             let before = this.buffer.as_ref().map(|buffer| buffer.text()).unwrap_or_default();
@@ -3599,6 +3741,21 @@ fn probe(cx: &mut App) {
                     this.status,
                     this.pages.len()
                 );
+                // Export: the compiled PDF lands beside the source.
+                this.export_pdf(cx);
+                let exported = this
+                    .buffer
+                    .as_ref()
+                    .map(|buffer| {
+                        let mut path = buffer.path.clone();
+                        path.set_extension("pdf");
+                        path
+                    })
+                    .filter(|path| path.is_file());
+                println!("PROBE export path={:?} status={}", exported, this.status);
+                if let Some(path) = exported {
+                    let _ = std::fs::remove_file(path);
+                }
                 println!("PROBE DONE");
             });
         });

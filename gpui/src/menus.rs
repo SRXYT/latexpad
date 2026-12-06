@@ -68,6 +68,11 @@ pub fn menus() -> Vec<Menu> {
                     keys: "Ctrl+S",
                 },
                 Item {
+                    label: "Save As…",
+                    command: "save.as",
+                    keys: "Ctrl+Shift+S",
+                },
+                Item {
                     label: "Revert to Saved",
                     command: "doc.reload",
                     keys: "",
@@ -77,6 +82,11 @@ pub fn menus() -> Vec<Menu> {
                     label: "Compile",
                     command: "compile",
                     keys: "Ctrl+Enter",
+                },
+                Item {
+                    label: "Export PDF",
+                    command: "pdf.export",
+                    keys: "",
                 },
                 Item {
                     label: "Print…",
