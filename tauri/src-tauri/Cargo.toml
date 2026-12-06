@@ -2,7 +2,7 @@
 name = "latexpad"
 version = "0.1.0"
 description = "A local LaTeX editor with instant compiles, offline grammar checks and a PDF preview"
-authors = ["you"]
+authors = ["SRXYT"]
 edition = "2021"
 
 # Standalone workspace: this crate sits inside the repo's Cargo workspace but is

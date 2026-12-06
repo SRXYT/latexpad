@@ -37,6 +37,8 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "shortDescription": "A local LaTeX editor with instant compiles",
+    "longDescription": "Open a folder of .tex files, write in CodeMirror, compile with Tectonic, read the PDF beside the source and move between them in both directions. Grammar and spelling are checked offline by Harper. No account, no queue, no upload."
   }
 }
