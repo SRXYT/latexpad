@@ -1107,6 +1107,80 @@ impl Latexpad {
         cx.notify();
     }
 
+    /// Insert a template at the caret, leaving the caret on the first `{}` so it
+    /// is ready to type into — a skeleton whose only empty slot is already
+    /// behind the caret is a skeleton the author has to hunt through.
+    fn insert_template(&mut self, template: &str) {
+        let Some(buffer) = self.buffer.as_mut() else {
+            return;
+        };
+        buffer.insert_block(template);
+        if let Some(slot) = template.find("{}") {
+            let caret = buffer.cursor;
+            let offset = template[..slot].len();
+            // Templates are inserted in one go, so the caret is at the end of
+            // what was inserted; walk back to the first slot.
+            let total = template.len();
+            let back = total - offset;
+            let mut line = caret.line;
+            let mut col = caret.col;
+            for _ in 0..back {
+                if col == 0 {
+                    if line == 0 {
+                        break;
+                    }
+                    line -= 1;
+                    col = buffer.line(line).len();
+                } else {
+                    let text = buffer.line(line);
+                    col = text[..col]
+                        .char_indices()
+                        .last()
+                        .map(|(offset, _)| offset)
+                        .unwrap_or(0);
+                }
+            }
+            buffer.move_to(editor::Point::new(line, col), false);
+        }
+    }
+
+    /// Create an empty document beside the current one and open it.
+    ///
+    /// A file, not a scratch buffer: every write path in this app takes a path,
+    /// and an unsaved buffer would need a save dialog this frontend does not
+    /// have yet. The name is picked so an existing file is never overwritten.
+    fn new_document(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            self.status = SharedString::from("Open a project first");
+            cx.notify();
+            return;
+        };
+        let mut index = 1;
+        let path = loop {
+            let candidate = root.join(format!("untitled-{index}.tex"));
+            if !candidate.exists() {
+                break candidate;
+            }
+            index += 1;
+        };
+        let body = "\\documentclass{article}\n\n\\begin{document}\n\n\\end{document}\n";
+        if let Err(error) = std::fs::write(&path, body) {
+            self.status = SharedString::from(format!(
+                "Could not create {name}: {error}",
+                name = path.display()
+            ));
+            cx.notify();
+            return;
+        }
+        self.open_document(path, cx);
+        // The tree is a scan of disk, so a new file only appears in it after a
+        // rescan; the file list is what tells the author it exists.
+        if let Some(root) = self.root.clone() {
+            self.entries = tree::scan(&root);
+        }
+        cx.notify();
+    }
+
     /// Put the caret where the pointer asked for it.
     ///
     /// The pane reports its own origin, the row comes from the click's line,
@@ -1230,6 +1304,55 @@ impl Latexpad {
                 self.persist();
                 self.schedule_preview(cx);
                 cx.notify();
+            }
+            "format.bold" => {
+                if let Some(buffer) = self.buffer.as_mut() {
+                    buffer.wrap("\\textbf{", "}");
+                }
+                cx.notify();
+            }
+            "format.italic" => {
+                if let Some(buffer) = self.buffer.as_mut() {
+                    buffer.wrap("\\textit{", "}");
+                }
+                cx.notify();
+            }
+            "edit.comment" => {
+                if let Some(buffer) = self.buffer.as_mut() {
+                    buffer.toggle_comment();
+                }
+                cx.notify();
+            }
+            "list.bullet" => {
+                if let Some(buffer) = self.buffer.as_mut() {
+                    buffer.to_list("itemize");
+                }
+                cx.notify();
+            }
+            "list.numbered" => {
+                if let Some(buffer) = self.buffer.as_mut() {
+                    buffer.to_list("enumerate");
+                }
+                cx.notify();
+            }
+            "insert.figure" => {
+                self.insert_template(
+                    "\\begin{figure}[h]\n  \\centering\n  \\includegraphics[width=0.8\\linewidth]{\n  \\caption{}\n  \\label{fig:}\n\\end{figure}\n",
+                );
+                cx.notify();
+            }
+            "insert.table" => {
+                self.insert_template(
+                    "\\begin{table}[h]\n  \\centering\n  \\begin{tabular}{ll}\n    \\toprule\n     &  \\\\\n    \\midrule\n     &  \\\\\n    \\bottomrule\n  \\end{tabular}\n  \\caption{}\n  \\label{tab:}\n\\end{table}\n",
+                );
+                cx.notify();
+            }
+            "insert.citation" => {
+                self.insert_template("\\cite{}");
+                cx.notify();
+            }
+            "doc.new" => {
+                self.new_document(cx);
             }
             "edit.undo" => {
                 if let Some(buffer) = self.buffer.as_mut() {
@@ -2285,7 +2408,87 @@ fn probe(cx: &mut App) {
             buffer.move_to(editor::Point::new(0, 0), false);
         }
 
-        // 5. the palette ranks through the view's own state
+        // 5. the editing commands, each undone back to the text it started with
+        if this.buffer.is_some() {
+            let before = this.buffer.as_ref().map(|buffer| buffer.text()).unwrap_or_default();
+
+            // bold around a selected word
+            if let Some(buffer) = this.buffer.as_mut() {
+                buffer.select_range(2, 0, 14);
+            }
+            this.run_command("format.bold", cx);
+            let bolded = this
+                .buffer
+                .as_ref()
+                .map(|buffer| buffer.line(2).contains("\\textbf{"))
+                .unwrap_or(false);
+
+            // a comment toggled on, then off again
+            if let Some(buffer) = this.buffer.as_mut() {
+                buffer.select_range(2, 0, 0);
+            }
+            this.run_command("edit.comment", cx);
+            let commented = this
+                .buffer
+                .as_ref()
+                .map(|buffer| buffer.line(2).trim_start().starts_with('%'))
+                .unwrap_or(false);
+            this.run_command("edit.comment", cx);
+            let uncommented = this
+                .buffer
+                .as_ref()
+                .map(|buffer| !buffer.line(2).trim_start().starts_with('%'))
+                .unwrap_or(false);
+
+            // two lines to a bulleted list
+            if let Some(buffer) = this.buffer.as_mut() {
+                buffer.select_range(2, 0, 0);
+                buffer.move_vertical(1, true);
+            }
+            this.run_command("list.bullet", cx);
+            let listed = this
+                .buffer
+                .as_ref()
+                .map(|buffer| {
+                    (0..buffer.line_count()).any(|line| buffer.line(line).contains("\\begin{itemize}"))
+                        && (0..buffer.line_count()).any(|line| buffer.line(line).contains("\\item "))
+                })
+                .unwrap_or(false);
+
+            // a citation leaves the caret inside its braces
+            for _ in 0..12 {
+                if this.buffer.as_ref().map(|buffer| buffer.text()) == Some(before.clone()) {
+                    break;
+                }
+                if let Some(buffer) = this.buffer.as_mut() {
+                    buffer.undo();
+                }
+            }
+            this.run_command("insert.citation", cx);
+            let cited = this
+                .buffer
+                .as_ref()
+                .map(|buffer| {
+                    buffer.line(buffer.cursor.line).contains("\\cite{}")
+                        && buffer.caret_chars() < buffer.line(buffer.cursor.line).len()
+                })
+                .unwrap_or(false);
+
+            for _ in 0..12 {
+                if this.buffer.as_ref().map(|buffer| buffer.text()) == Some(before.clone()) {
+                    break;
+                }
+                if let Some(buffer) = this.buffer.as_mut() {
+                    buffer.undo();
+                }
+            }
+            let restored_edits = this.buffer.as_ref().map(|buffer| buffer.text()) == Some(before);
+            println!(
+                "PROBE edit_commands bold={bolded} comment={commented} uncomment={uncommented} list={listed} cite={cited} restored={restored_edits}"
+            );
+        }
+
+        // 6. the palette ranks through the view's own state
         this.open_palette(cx);
         this.palette_query = "cmp".to_string();
         this.refresh_palette();

@@ -265,8 +265,13 @@ impl Buffer {
     /// The selected text, if there is a selection.
     pub fn selected_text(&self) -> Option<String> {
         let (start, end) = self.selection()?;
+        Some(self.text_in_range(start, end))
+    }
+
+    /// The text between two points, which may span lines.
+    fn text_in_range(&self, start: Point, end: Point) -> String {
         if start.line == end.line {
-            return Some(self.line(start.line)[start.col..end.col].to_string());
+            return self.line(start.line)[start.col..end.col].to_string();
         }
         let mut out = String::new();
         out.push_str(&self.line(start.line)[start.col..]);
@@ -276,7 +281,7 @@ impl Buffer {
         }
         out.push('\n');
         out.push_str(&self.line(end.line)[..end.col]);
-        Some(out)
+        out
     }
 
     /// Select `from..to` (character columns) on a line, clamped to it.
@@ -310,12 +315,174 @@ impl Buffer {
         self.delete_selection_interior(EditKind::Other)
     }
 
+    /// Wrap the selection — or the word under the caret — in `open`..`close`.
+    ///
+    /// Returns the range of the wrapped text so a caller can leave the caret
+    /// inside the braces, which is where an author wants to be after asking for
+    /// \\textbf{}.
+    pub fn wrap(&mut self, open: &str, close: &str) -> bool {
+        let (start, end) = match self.selection() {
+            Some(selection) => selection,
+            None => {
+                let line = self.cursor.line;
+                let text = self.line(line).to_string();
+                let caret = self.cursor.col;
+                let start = text[..caret]
+                    .char_indices()
+                    .rev()
+                    .find(|(_, character)| !character.is_alphanumeric())
+                    .map(|(offset, character)| offset + character.len_utf8())
+                    .unwrap_or(0);
+                let end = text[caret..]
+                    .char_indices()
+                    .find(|(_, character)| !character.is_alphanumeric())
+                    .map(|(offset, _)| caret + offset)
+                    .unwrap_or(text.len());
+                (Point::new(line, start), Point::new(line, end))
+            }
+        };
+        // The range is authoritative, not `selected_text`: with no selection the
+        // range was widened to the word under the caret, and asking for the
+        // selection again would hand back an empty string.
+        let body = self.text_in_range(start, end);
+        let replacement = format!("{open}{body}{close}");
+        self.replace_range(start, end, &replacement);
+        // Put the caret between the delimiters, before the closing one.
+        let inside = format!("{open}{body}").len();
+        let line = start.line;
+        let col = start.col + inside;
+        self.cursor = Point::new(line, col);
+        self.anchor = self.cursor;
+        self.typing = false;
+        true
+    }
+
+    /// Toggle `%` on every line the selection touches.
+    ///
+    /// Commenting is all-or-nothing: if any line is uncommented they all get a
+    /// comment, which is what "comment this" means when half of it already is.
+    pub fn toggle_comment(&mut self) -> bool {
+        let (start, end) = match self.selection() {
+            Some(selection) => selection,
+            None => (self.cursor, self.cursor),
+        };
+        let first = start.line;
+        let last = end.line.min(self.lines.len().saturating_sub(1));
+        let all_commented =
+            (first..=last).all(|line| self.line(line).trim_start().starts_with('%'));
+
+        for line in first..=last {
+            let text = self.line(line).to_string();
+            let indent = text.len() - text.trim_start().len();
+            if all_commented {
+                // Remove the marker and the one space we add, nothing else.
+                let rest = &text[indent..];
+                let stripped = rest.trim_start_matches('%').trim_start_matches(' ');
+                let new = format!("{}{}", &text[..indent], stripped);
+                self.replace_range(Point::new(line, 0), Point::new(line, text.len()), &new);
+            } else {
+                let new = format!("{}% {}", &text[..indent], &text[indent..]);
+                self.replace_range(Point::new(line, 0), Point::new(line, text.len()), &new);
+            }
+        }
+        self.anchor = Point::new(first, 0);
+        self.cursor = Point::new(last, self.line(last).len());
+        self.typing = false;
+        true
+    }
+
+    /// Wrap the selected lines in an environment, one `\item` per line.
+    ///
+    /// This is the "make this a list" gesture: the lines become items rather
+    /// than being left as bare text inside an environment, which is the state
+    /// LaTeX rejects.
+    pub fn to_list(&mut self, environment: &str) -> bool {
+        let (start, end) = match self.selection() {
+            Some(selection) => selection,
+            None => {
+                // No selection: make an empty list to type into.
+                self.insert(&format!(
+                    "\\begin{{{environment}}}\n  \\item \n\\end{{{environment}}}\n"
+                ));
+                return true;
+            }
+        };
+        let first = start.line;
+        let last = end.line.min(self.lines.len().saturating_sub(1));
+        let mut body = String::new();
+        for line in first..=last {
+            let text = self.line(line).trim();
+            if text.is_empty() {
+                continue;
+            }
+            // An existing \item is not doubled: re-listing a list should be
+            // idempotent.
+            if text.starts_with("\\item") {
+                body.push_str(&format!("  {text}\n"));
+            } else {
+                body.push_str(&format!("  \\item {text}\n"));
+            }
+        }
+        let block = format!("\\begin{{{environment}}}\n{body}\\end{{{environment}}}");
+        let whole = self.lines[first..=last].join("\n");
+        self.replace_range(Point::new(first, 0), Point::new(last, whole.len()), &block);
+        self.typing = false;
+        true
+    }
+
+    /// Insert text at the caret, replacing the selection.
+    pub fn insert_block(&mut self, text: &str) {
+        self.insert(text);
+        self.typing = false;
+    }
+
     /// Replace `from..to` on the caret's line with `text`, leaving the caret at
     /// the end of the insertion.
     ///
     /// Byte offsets, and the caller is expected to pass offsets of ASCII query
     /// text (a command name). The buffer stores lines as `String`, so this is
     /// exact for UTF-8 rather than pretending columns are characters.
+    /// Replace the text between two points with `text`, joining or splitting
+    /// lines as needed. One undo step for the whole replacement: a wrap that
+    /// took three undos to reverse would be worse than the edit.
+    pub fn replace_range(&mut self, start: Point, end: Point, text: &str) {
+        let (start, end) = if (start.line, start.col) <= (end.line, end.col) {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let start_line = start.line.min(self.lines.len() - 1);
+        let end_line = end.line.min(self.lines.len() - 1);
+        let start_col = start.col.min(self.lines[start_line].len());
+        let end_col = end.col.min(self.lines[end_line].len());
+
+        let head = self.lines[start_line][..start_col].to_string();
+        let tail = self.lines[end_line][end_col..].to_string();
+
+        self.record(EditKind::Other);
+        let mut pieces: Vec<String> = text.split('\n').map(str::to_string).collect();
+        let count = pieces.len();
+        if count == 1 {
+            let body = pieces.remove(0);
+            let merged = format!("{head}{body}{tail}");
+            self.lines.splice(start_line..=end_line, [merged]);
+            self.cursor = Point::new(start_line, head.len() + body.len());
+        } else {
+            let first = pieces.remove(0);
+            let last = pieces.pop().unwrap_or_default();
+            let mut new_lines = Vec::with_capacity(count);
+            new_lines.push(format!("{head}{first}"));
+            new_lines.extend(pieces);
+            new_lines.push(format!("{last}{tail}"));
+            let cursor_line = start_line + count - 1;
+            let cursor_col = last.len();
+            self.lines.splice(start_line..=end_line, new_lines);
+            self.cursor = Point::new(cursor_line, cursor_col);
+        }
+        self.anchor = self.cursor;
+        self.touch();
+    }
+
     pub fn replace_line_range(&mut self, from: usize, to: usize, text: &str) {
         let line = self.cursor.line;
         let line_text = self.lines[line].clone();
@@ -549,5 +716,99 @@ mod tests {
         buf.backspace();
         assert_eq!(buf.text(), "naïe");
         assert!(buf.text().is_char_boundary(buf.cursor.col));
+    }
+
+    #[test]
+    fn wrap_uses_the_selection_and_leaves_the_caret_inside() {
+        let mut buf = buffer("hello world");
+        buf.select_range(0, 0, 5);
+        assert!(buf.wrap("\\textbf{", "}"));
+        assert_eq!(buf.text(), "\\textbf{hello} world");
+        // The caret sits before the closing brace, ready to type.
+        assert_eq!(buf.line(0)[..buf.cursor.col].chars().last(), Some('o'));
+        assert_eq!(&buf.line(0)[buf.cursor.col..], "} world");
+    }
+
+    #[test]
+    fn wrap_without_a_selection_takes_the_word_under_the_caret() {
+        let mut buf = buffer("a word here");
+        buf.move_to(Point::new(0, 4), false);
+        buf.wrap("\\emph{", "}");
+        assert_eq!(buf.text(), "a \\emph{word} here");
+    }
+
+    #[test]
+    fn wrap_is_one_undo_step() {
+        let mut buf = buffer("hello");
+        buf.select_all();
+        buf.wrap("\\textbf{", "}");
+        assert_eq!(buf.text(), "\\textbf{hello}");
+        buf.undo();
+        assert_eq!(buf.text(), "hello");
+    }
+
+    #[test]
+    fn comment_toggles_every_selected_line_together() {
+        let mut buf = buffer("one\ntwo\nthree");
+        buf.select_range(0, 0, 0);
+        buf.move_vertical(1, true);
+        assert!(buf.toggle_comment());
+        assert_eq!(buf.text(), "% one\n% two\nthree");
+        // Toggling again removes what it added, not the indentation.
+        buf.toggle_comment();
+        assert_eq!(buf.text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn comment_respects_indentation() {
+        let mut buf = buffer("    indented");
+        buf.move_to(Point::new(0, 6), false);
+        buf.toggle_comment();
+        assert_eq!(buf.text(), "    % indented");
+        buf.toggle_comment();
+        assert_eq!(buf.text(), "    indented");
+    }
+
+    #[test]
+    fn list_makes_items_out_of_the_selected_lines() {
+        let mut buf = buffer("first\nsecond");
+        buf.select_range(0, 0, 0);
+        buf.move_vertical(1, true);
+        assert!(buf.to_list("itemize"));
+        let text = buf.text();
+        assert!(text.starts_with("\\begin{itemize}\n"));
+        assert!(text.contains("  \\item first"));
+        assert!(text.contains("  \\item second"));
+        assert!(text.trim_end().ends_with("\\end{itemize}"));
+    }
+
+    #[test]
+    fn listing_twice_does_not_double_the_items() {
+        let mut buf = buffer("first\nsecond");
+        buf.select_range(0, 0, 0);
+        buf.move_vertical(1, true);
+        buf.to_list("itemize");
+        let once = buf.text();
+        buf.select_all();
+        buf.to_list("itemize");
+        assert!(!buf.text().contains("\\item \\item"));
+        assert!(buf.text().contains("\\item first"));
+        assert!(once.contains("\\item first"));
+    }
+
+    #[test]
+    fn replace_range_joins_lines_and_is_one_undo_step() {
+        let mut buf = buffer("a\nb\nc");
+        buf.replace_range(Point::new(0, 1), Point::new(2, 0), "X");
+        assert_eq!(buf.text(), "aXc");
+        buf.undo();
+        assert_eq!(buf.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn replace_range_handles_an_inverted_range() {
+        let mut buf = buffer("abc");
+        buf.replace_range(Point::new(0, 3), Point::new(0, 1), "Z");
+        assert_eq!(buf.text(), "aZ");
     }
 }
