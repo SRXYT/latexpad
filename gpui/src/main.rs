@@ -102,6 +102,12 @@ struct Latexpad {
     completion_items: Vec<&'static completions::Item>,
     completion_active: usize,
     completion_range: (usize, usize),
+    /// The command palette: open/closed, what is typed, which rows it currently
+    /// offers, and which row Enter would run.
+    palette_open: bool,
+    palette_query: String,
+    palette_ranked: Vec<usize>,
+    palette_active: usize,
     /// What the last compile's log said, parsed once so the status bar and the
     /// strip below the editor read the same list.
     problems: compile_log::Summary,
@@ -155,6 +161,10 @@ impl Latexpad {
             pdf_path: None,
             preview_generation: 0,
             problems: compile_log::Summary::default(),
+            palette_open: false,
+            palette_query: String::new(),
+            palette_ranked: Vec::new(),
+            palette_active: 0,
             completions_open: false,
             completion_items: Vec::new(),
             completion_active: 0,
@@ -177,6 +187,16 @@ impl Latexpad {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             app.open_project(root, cx);
         }
+        // Dev hook: open the palette at startup, optionally with a query, so a
+        // capture can show it without a keyboard.
+        if std::env::var_os("LATEXPAD_PALETTE").is_some() {
+            app.open_palette(cx);
+            if let Ok(query) = std::env::var("LATEXPAD_PALETTE_QUERY") {
+                app.palette_query = query;
+                app.refresh_palette();
+            }
+        }
+
         // Dev hook: type into the document at startup, so a capture can show a
         // transient UI (the completion list) without a keyboard.
         if let Ok(text) = std::env::var("LATEXPAD_TYPE") {
@@ -731,6 +751,26 @@ impl Render for Latexpad {
                             ),
                     ),
             )
+            // The palette sits under the chrome as a centred band. `anchored`
+            // and `deferred` exist in GPUI 0.2 but did not paint here, and a
+            // palette in the layout beats a popup that is not on screen; the
+            // floating card with its dimming backdrop is the next pass.
+            .when(self.palette_open, |root| {
+                root.child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .py_3()
+                        .bg(rgb(tokens.bg))
+                        .child(palette_view::palette_panel(
+                            tokens,
+                            palette::commands(),
+                            &self.palette_ranked,
+                            self.palette_active,
+                            &self.palette_query,
+                        )),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -803,6 +843,76 @@ impl Latexpad {
 
     fn cursor_col(&self) -> usize {
         self.buffer.as_ref().map(|b| b.caret_chars()).unwrap_or(0)
+    }
+
+    fn open_palette(&mut self, cx: &mut Context<Self>) {
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_active = 0;
+        self.palette_ranked = palette::rank("", palette::commands());
+        cx.notify();
+    }
+
+    fn refresh_palette(&mut self) {
+        self.palette_ranked = palette::rank(&self.palette_query, palette::commands());
+        self.palette_active = 0;
+    }
+
+    /// Run one command by id. The ids are the contract between `palette.rs` and
+    /// this dispatch — a command that is listed but not handled here says so in
+    /// the status bar rather than failing silently.
+    fn run_command(&mut self, id: &str, cx: &mut Context<Self>) {
+        match id {
+            "compile" => self.compile(cx),
+            "save" => self.save(cx),
+            "sidebar.toggle" => {
+                self.sidebar_open = !self.sidebar_open;
+                cx.notify();
+            }
+            "search.project" => {
+                self.sidebar_open = true;
+                self.sidebar_pane = SidebarPane::Search;
+                cx.notify();
+            }
+            "theme.next" => self.cycle_theme(cx),
+            "zoom.in" => {
+                self.zoom = (self.zoom * 1.1).min(4.0);
+                self.schedule_preview(cx);
+                cx.notify();
+            }
+            "zoom.out" => {
+                self.zoom = (self.zoom / 1.1).max(0.25);
+                self.schedule_preview(cx);
+                cx.notify();
+            }
+            "zoom.fit_width" => {
+                self.zoom = 1.0;
+                self.schedule_preview(cx);
+                cx.notify();
+            }
+            "edit.undo" => {
+                if let Some(buffer) = self.buffer.as_mut() {
+                    buffer.undo();
+                }
+                cx.notify();
+            }
+            "edit.redo" => {
+                if let Some(buffer) = self.buffer.as_mut() {
+                    buffer.redo();
+                }
+                cx.notify();
+            }
+            "doc.reload" => {
+                if let Some(path) = self.buffer.as_ref().map(|buffer| buffer.path.clone()) {
+                    self.open_document(path, cx);
+                }
+            }
+            "win.quit" => cx.quit(),
+            other => {
+                self.status = SharedString::from(format!("Not wired yet: {other}"));
+                cx.notify();
+            }
+        }
     }
 
     /// The problems the last compile reported: one row per problem, `file:line`
@@ -1179,6 +1289,7 @@ impl Latexpad {
                     cx.notify();
                 }
                 "t" => self.cycle_theme(cx),
+                "p" => self.open_palette(cx),
                 "s" => self.save(cx),
                 "enter" => self.compile(cx),
                 "q" => cx.quit(),
@@ -1227,6 +1338,48 @@ impl Latexpad {
                 }
             }
             self.run_search(cx);
+            return;
+        }
+
+        // The palette takes every key while it is up: a stray letter must not
+        // edit the document behind it.
+        if self.palette_open {
+            match key {
+                "escape" => self.palette_open = false,
+                "enter" => {
+                    let id = self
+                        .palette_ranked
+                        .get(self.palette_active)
+                        .and_then(|index| palette::commands().get(*index))
+                        .map(|command| command.id.to_string());
+                    self.palette_open = false;
+                    if let Some(id) = id {
+                        self.run_command(&id, cx);
+                    }
+                }
+                "down" => {
+                    let count = self.palette_ranked.len().min(12);
+                    if count > 0 {
+                        self.palette_active = (self.palette_active + 1) % count;
+                    }
+                }
+                "up" => {
+                    self.palette_active = self.palette_active.saturating_sub(1);
+                }
+                "backspace" => {
+                    self.palette_query.pop();
+                    self.refresh_palette();
+                }
+                _ => {
+                    if let Some(text) = event.keystroke.key_char.as_deref() {
+                        if !modifiers.control {
+                            self.palette_query.push_str(text);
+                            self.refresh_palette();
+                        }
+                    }
+                }
+            }
+            cx.notify();
             return;
         }
 
@@ -1459,6 +1612,34 @@ fn probe(cx: &mut App) {
             "PROBE restored={}",
             this.buffer.as_ref().map(|buffer| buffer.text()) == Some(before.clone())
         );
+
+        // 3. the palette ranks through the view's own state
+        this.open_palette(cx);
+        this.palette_query = "cmp".to_string();
+        this.refresh_palette();
+        println!(
+            "PROBE palette_top={:?} rows={}",
+            this.palette_ranked
+                .first()
+                .and_then(|index| palette::commands().get(*index))
+                .map(|command| command.id),
+            this.palette_ranked.len()
+        );
+        this.palette_open = false;
+        let theme_before = this.theme.id;
+        this.run_command("theme.next", cx);
+        println!(
+            "PROBE palette_dispatch theme_changed={} to={}",
+            this.theme.id != theme_before,
+            this.theme.id
+        );
+        let open_before = this.sidebar_open;
+        this.run_command("sidebar.toggle", cx);
+        println!(
+            "PROBE palette_dispatch sidebar_toggled={}",
+            this.sidebar_open != open_before
+        );
+        this.run_command("sidebar.toggle", cx);
 
         this.compile(cx);
         println!("PROBE compile_started");
