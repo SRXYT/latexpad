@@ -116,6 +116,12 @@ struct Latexpad {
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     preview_scroll: ScrollHandle,
     lint_scroll: ScrollHandle,
+    /// Fold ranges for the current text, and which of them are collapsed.
+    folds: Vec<fold::FoldRange>,
+    folded: std::collections::BTreeSet<usize>,
+    fold_revision: u64,
+    /// Visual row -> real line, rebuilt when the folds or the text change.
+    visible: Vec<usize>,
     /// The last lint pass and the revision it described.
     lint_diagnostics: Vec<latexpad_core::latex_lint::Diagnostic>,
     lint_rows: Vec<lint_view::Row>,
@@ -232,6 +238,10 @@ impl Latexpad {
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             preview_scroll: ScrollHandle::new(),
             lint_scroll: ScrollHandle::new(),
+            folds: Vec::new(),
+            folded: std::collections::BTreeSet::new(),
+            fold_revision: u64::MAX,
+            visible: Vec::new(),
             lint_diagnostics: Vec::new(),
             lint_rows: Vec::new(),
             lint_revision: u64::MAX,
@@ -273,6 +283,19 @@ impl Latexpad {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             app.open_project(root, cx);
         }
+        // Dev hook: collapse the largest region at startup.
+        if std::env::var_os("LATEXPAD_FOLD").is_some() {
+            app.refresh_folds();
+            if let Some(range) = app
+                .folds
+                .iter()
+                .max_by_key(|range| range.end_line - range.start_line)
+                .cloned()
+            {
+                app.toggle_fold(range.start_line);
+            }
+        }
+
         // Dev hook: open one of the menus so a capture can show it.
         if let Ok(index) = std::env::var("LATEXPAD_MENU") {
             if let Ok(index) = index.parse::<usize>() {
@@ -734,7 +757,8 @@ impl Render for Latexpad {
         let palette_overlay = self.palette_overlay(window);
 
         let source = {
-            let count = self.buffer.as_ref().map(|b| b.line_count()).unwrap_or(0);
+            self.refresh_folds();
+            let count = self.visible.len();
             let list = uniform_list(
                 "source",
                 count,
@@ -747,7 +771,10 @@ impl Render for Latexpad {
                     let cursor_line = buffer.cursor.line;
                     let caret_col = buffer.cursor.col;
                     for ix in range {
-                        let line = buffer.line(ix);
+                        // `ix` is a visual row; the map says which line it is.
+                        let real = this.visible.get(ix).copied().unwrap_or(0);
+                        let line = buffer.line(real);
+                        let ix = real;
                         // The selection's byte range on this row, if it touches it.
                         let row_selection = selection.and_then(|(start, end)| {
                             if ix < start.line || ix > end.line {
@@ -777,7 +804,56 @@ impl Render for Latexpad {
                                     .text_size(px(11.0))
                                     .text_color(rgb(tokens.muted))
                                     .child(format!("{}", ix + 1)),
-                            );
+                            )
+                            .child({
+                                // Fold marker: only rows that open a region get
+                                // one, so the gutter stays quiet elsewhere.
+                                let fold_here = this
+                                    .folds
+                                    .iter()
+                                    .find(|range| range.start_line == ix)
+                                    .map(|range| (range.start_line, range.end_line));
+                                let collapsed = fold_here.is_some() && this.folded.contains(&ix);
+                                div()
+                                    .w(px(12.0))
+                                    .text_size(px(10.0))
+                                    .text_color(rgb(tokens.muted))
+                                    .child(match fold_here {
+                                        Some(_) if collapsed => "\u{25b8}",
+                                        Some(_) => "\u{25be}",
+                                        None => "",
+                                    })
+                                    .when_some(fold_here, |marker, (start, _)| {
+                                        marker.on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _event, _window, cx| {
+                                                this.toggle_fold(start);
+                                                cx.notify();
+                                            }),
+                                        )
+                                    })
+                            })
+                            .children({
+                                // A folded row says how much it swallowed; a
+                                // marker with no count leaves the author guessing.
+                                this.folds
+                                    .iter()
+                                    .find(|range| {
+                                        range.start_line == ix && this.folded.contains(&ix)
+                                    })
+                                    .map(|range| {
+                                        div()
+                                            .px_2()
+                                            .rounded_md()
+                                            .bg(rgb(tokens.panel2))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(tokens.accent))
+                                            .child(format!(
+                                                "\u{22ef} {} lines",
+                                                range.end_line - range.start_line
+                                            ))
+                                    })
+                            });
 
                         // One child per coloured span, back to back: monospace
                         // means the runs join without drifting.
@@ -1298,6 +1374,56 @@ impl Latexpad {
             });
         })
         .detach();
+    }
+
+    /// Collapse or expand the region that starts on `line`.
+    fn toggle_fold(&mut self, line: usize) {
+        if !self.folded.remove(&line) {
+            self.folded.insert(line);
+        }
+        // The map is derived, so it is rebuilt rather than patched.
+        self.visible.clear();
+        self.refresh_folds();
+    }
+
+    /// Recompute folds and the visual-row map when the text changed.
+    ///
+    /// The editor is a fixed-height list, so a collapsed region cannot be hidden
+    /// by a layout trick — the list has to be told a smaller count and a mapping
+    /// from what it draws to which line that is.
+    fn refresh_folds(&mut self) {
+        let Some(buffer) = self.buffer.as_ref() else {
+            self.visible.clear();
+            return;
+        };
+        if buffer.revision == self.fold_revision && !self.visible.is_empty() {
+            return;
+        }
+        let lines: Vec<String> = (0..buffer.line_count())
+            .map(|line| buffer.line(line).to_string())
+            .collect();
+        self.folds = fold::compute(&lines);
+        // A fold whose start line no longer exists is dropped rather than
+        // applied to whatever line now holds that index.
+        let starts: std::collections::BTreeSet<usize> =
+            self.folds.iter().map(|range| range.start_line).collect();
+        self.folded.retain(|line| starts.contains(line));
+
+        let mut visible = Vec::with_capacity(lines.len());
+        let mut line = 0;
+        while line < lines.len() {
+            visible.push(line);
+            match self
+                .folds
+                .iter()
+                .find(|range| range.start_line == line && self.folded.contains(&line))
+            {
+                Some(range) => line = range.end_line + 1,
+                None => line += 1,
+            }
+        }
+        self.visible = visible;
+        self.fold_revision = buffer.revision;
     }
 
     /// Recount the document if it changed since the last count.
@@ -2619,6 +2745,27 @@ fn probe(cx: &mut App) {
         if let Some(buffer) = this.buffer.as_mut() {
             buffer.move_to(editor::Point::new(0, 0), false);
         }
+
+        // 4b. folding: the document environment folds, and collapsing it hides rows
+        this.refresh_folds();
+        let fold_count = this.folds.len();
+        let full_rows = this.visible.len();
+        let biggest = this
+            .folds
+            .iter()
+            .max_by_key(|range| range.end_line - range.start_line)
+            .cloned();
+        let mut collapsed_rows = full_rows;
+        let mut collapsed_label = String::new();
+        if let Some(range) = biggest {
+            collapsed_label = range.label.clone();
+            this.toggle_fold(range.start_line);
+            collapsed_rows = this.visible.len();
+            this.toggle_fold(range.start_line);
+        }
+        println!(
+            "PROBE folds count={fold_count} rows_before={full_rows} rows_after={collapsed_rows} biggest={collapsed_label:?}"
+        );
 
         // 5. the editing commands, each undone back to the text it started with
         if this.buffer.is_some() {
