@@ -26,14 +26,13 @@ overscroll); GPUI paints directly, so they have no equivalent to match.
 
 | probe | webview | native build |
 | --- | --- | --- |
-| `mainDocument` | detection plus a per-project override | override exists in the project sheet, but the engine row is the only one with a picker |
 | `windowCorners` | 10 px radius, square when maximised | palette and dialogs rounded, window square |
 
 ## Have
 
 `autosave` · `backwardsSelection` · `chrome` · `cleanup` · `comment` · `compile` ·
 `contextMenu` · `dividerGrip` · `drop` · `exportZip` · `folding` · `goToLine` · `grammar` ·
-`logJump` · `menuTracking` · `onePanel` · `print` · `projectSettings` · `railToggle` · `savePdf` ·
+`logJump` · `mainDocument` · `menuTracking` · `onePanel` · `print` · `projectSettings` · `railToggle` · `savePdf` ·
 `session` · `sidebarSide` · `split` · `table` · `themeGallery` · `themes` · `windowState` · `words`
 
 - `contextMenu`: tab menus (close, close others, copy path, reveal) and tree-row
@@ -56,6 +55,9 @@ overscroll); GPUI paints directly, so they have no equivalent to match.
   `start=("Files", true) lint=("Lint", false) problems=("Files", true)`.
 - `logJump`: a problem row carries its `file:line` and jumps there, resolving a
   relative path against the project root the way Tectonic reports it.
+- `mainDocument`: detection, plus a project-sheet row that cycles the main
+  document and writes it relative to the root. Probe: main.tex →
+  `sections/discussion.tex` → back to main.tex.
 - `menuTracking`: with a menu open, `←` and `→` walk the bar, one dropdown at a
   time, and Escape closes it.
 - `session`: every remembered tab reopens, in order, with the saved document

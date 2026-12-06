@@ -629,6 +629,21 @@ impl Latexpad {
             );
         }
 
+        // Dev hook: cycle the project's main document and say what it chose.
+        if std::env::var_os("LATEXPAD_MAIN_DOC").is_some() {
+            let before = app.main_document.clone();
+            app.cycle_project_setting(ProjectAction::Document, cx);
+            let first = app.project.main_document.clone();
+            let resolved = app.main_document.clone();
+            app.cycle_project_setting(ProjectAction::Document, cx);
+            println!(
+                "PROBE main_doc before={:?} chosen={first:?} resolved={:?} next={:?}",
+                before.map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+                resolved.map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+                app.project.main_document
+            );
+        }
+
         // Dev hook: open the table wizard, drive it with keys, insert.
         if let Ok(mode) = std::env::var("LATEXPAD_TABLE") {
             app.run_command("insert.table", cx);
