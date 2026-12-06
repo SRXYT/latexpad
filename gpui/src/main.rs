@@ -30,9 +30,10 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgb, size, uniform_list, App, Application, Bounds, Context, FocusHandle, KeyDownEvent,
-    ScrollStrategy, SharedString, UniformListScrollHandle, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowOptions,
+    anchored, canvas, deferred, div, point, px, rgb, size, uniform_list, App, Application, Bounds,
+    Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, ScrollStrategy,
+    SharedString, UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowOptions,
 };
 
 use editor::{Buffer, Point};
@@ -60,6 +61,9 @@ const PREVIEW_W: f32 = 430.0;
 /// Breathing room between the page and the pane's edges.
 const PAGE_INSET: f32 = 16.0;
 const MONO: &str = "Hack";
+/// Width of one character of `MONO` at 13 px, in logical pixels. See
+/// `completion_card` for why this is a constant rather than a measurement.
+const MONO_ADVANCE: f32 = 7.8;
 
 struct Latexpad {
     root: Option<PathBuf>,
@@ -102,6 +106,9 @@ struct Latexpad {
     completion_items: Vec<&'static completions::Item>,
     completion_active: usize,
     completion_range: (usize, usize),
+    /// The source pane's bounds in window coordinates, written by a zero-size
+    /// canvas each frame — the origin the completion popup anchors from.
+    source_bounds: std::rc::Rc<std::cell::RefCell<Option<Bounds<Pixels>>>>,
     /// The command palette: open/closed, what is typed, which rows it currently
     /// offers, and which row Enter would run.
     palette_open: bool,
@@ -161,6 +168,7 @@ impl Latexpad {
             pdf_path: None,
             preview_generation: 0,
             problems: compile_log::Summary::default(),
+            source_bounds: std::rc::Rc::new(std::cell::RefCell::new(None)),
             palette_open: false,
             palette_query: String::new(),
             palette_ranked: Vec::new(),
@@ -191,6 +199,7 @@ impl Latexpad {
         // capture can show it without a keyboard.
         if std::env::var_os("LATEXPAD_PALETTE").is_some() {
             app.open_palette(cx);
+            eprintln!("hook: palette open={} ", app.palette_open);
             if let Ok(query) = std::env::var("LATEXPAD_PALETTE_QUERY") {
                 app.palette_query = query;
                 app.refresh_palette();
@@ -551,15 +560,15 @@ impl Render for Latexpad {
         let theme_name = self.theme.name;
 
         // ---- the source pane ------------------------------------------------
-        let completion_strip = self.completion_strip();
         let completions_open = self.completions_open;
+        let palette_overlay = self.palette_overlay(window);
 
         let source = {
             let count = self.buffer.as_ref().map(|b| b.line_count()).unwrap_or(0);
             let list = uniform_list(
                 "source",
                 count,
-                cx.processor(move |this, range: std::ops::Range<usize>, _window, _cx| {
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                     let mut rows = Vec::with_capacity(range.len());
                     let Some(buffer) = this.buffer.as_ref() else {
                         return rows;
@@ -634,6 +643,12 @@ impl Render for Latexpad {
                         } else if line.is_empty() {
                             spans = spans.child(div().h(px(ROW_H)).child(" "));
                         }
+                        let row = row.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                                this.place_caret(ix, f32::from(event.position.x), cx);
+                            }),
+                        );
                         rows.push(row.child(spans));
                     }
                     rows
@@ -647,6 +662,20 @@ impl Render for Latexpad {
                 .flex_col()
                 .flex_1()
                 .overflow_hidden()
+                // First child of the column, so its bounds are the column's
+                // *top*. A zero-height canvas placed last reports the bottom of
+                // the column, which is what put the completion popup a
+                // screenful low.
+                .child({
+                    let sink = self.source_bounds.clone();
+                    canvas(
+                        move |bounds, _window, _cx| {
+                            *sink.borrow_mut() = Some(bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .h(px(0.0))
+                })
                 .child(
                     // Tab strip. One document for now; the tab model is lane 5.
                     div()
@@ -672,11 +701,6 @@ impl Render for Latexpad {
                         ),
                 )
                 .child(list)
-                // The list is docked under the editor for now. Anchoring it at
-                // the caret needs the pane's bounds in window coordinates,
-                // which is the next pass; a list that works beats a popup that
-                // is in the wrong place.
-                .when(completions_open, |column| column.child(completion_strip))
                 .when(!self.problems.problems.is_empty(), |column| {
                     column.child(self.problems_strip())
                 })
@@ -751,26 +775,6 @@ impl Render for Latexpad {
                             ),
                     ),
             )
-            // The palette sits under the chrome as a centred band. `anchored`
-            // and `deferred` exist in GPUI 0.2 but did not paint here, and a
-            // palette in the layout beats a popup that is not on screen; the
-            // floating card with its dimming backdrop is the next pass.
-            .when(self.palette_open, |root| {
-                root.child(
-                    div()
-                        .flex()
-                        .justify_center()
-                        .py_3()
-                        .bg(rgb(tokens.bg))
-                        .child(palette_view::palette_panel(
-                            tokens,
-                            palette::commands(),
-                            &self.palette_ranked,
-                            self.palette_active,
-                            &self.palette_query,
-                        )),
-                )
-            })
             .child(
                 div()
                     .flex()
@@ -833,6 +837,13 @@ impl Render for Latexpad {
                             .child(format!("{:.0}%", self.zoom * 100.0)),
                     ),
             )
+            // Overlays last: `deferred` paints them after their ancestors, so
+            // where they sit in the tree does not matter — only that they are
+            // in it.
+            .when(completions_open, |root| {
+                root.child(self.completion_popup(window))
+            })
+            .when(self.palette_open, |root| root.child(palette_overlay))
     }
 }
 
@@ -856,6 +867,43 @@ impl Latexpad {
     fn refresh_palette(&mut self) {
         self.palette_ranked = palette::rank(&self.palette_query, palette::commands());
         self.palette_active = 0;
+    }
+
+    /// Put the caret where the pointer asked for it.
+    ///
+    /// The pane reports its own origin, the row comes from the click's line,
+    /// and the column from the monospace advance — the same constants the
+    /// completion popup uses, so a click and a popup agree about where a
+    /// character is.
+    fn place_caret(&mut self, line: usize, window_x: f32, cx: &mut Context<Self>) {
+        let origin_x = self
+            .source_bounds
+            .borrow()
+            .map(|bounds| f32::from(bounds.origin.x))
+            .unwrap_or(0.0);
+        let column = ((window_x - origin_x - 64.0) / MONO_ADVANCE).max(0.0) as usize;
+        let Some(buffer) = self.buffer.as_mut() else {
+            return;
+        };
+        let line = line.min(buffer.line_count().saturating_sub(1));
+        // Clamp to a character boundary: `move_to` takes bytes, and a click
+        // between characters must not land inside one.
+        let text = buffer.line(line);
+        let mut byte = 0;
+        for (seen, (offset, _)) in text.char_indices().enumerate() {
+            if seen == column {
+                byte = offset;
+                break;
+            }
+            byte = offset;
+        }
+        if column >= text.chars().count() {
+            byte = text.len();
+        }
+        buffer.move_to(editor::Point::new(line, byte), false);
+        self.follow_cursor();
+        self.refresh_completions();
+        cx.notify();
     }
 
     /// Run one command by id. The ids are the contract between `palette.rs` and
@@ -970,43 +1018,81 @@ impl Latexpad {
         strip
     }
 
-    /// The completion rows. One row per candidate, the highlighted one on the
-    /// selection colour, the detail column on the right — the shape every
-    /// editor uses, because it is the one that needs no legend.
-    fn completion_strip(&self) -> impl IntoElement {
+    /// The completion list, placed just under the caret.
+    ///
+    /// Window coordinates, like the palette: `anchored` defaults to `Local`,
+    /// which measures from wherever this deferred element sits in the tree —
+    /// the bottom of the root column — and that put the card near the status
+    /// bar. The pane's own origin comes from a zero-size canvas in the pane,
+    /// and the caret's column from the monospace advance.
+    fn completion_popup(&self, window: &Window) -> impl IntoElement {
+        let (origin_x, origin_y) = self
+            .source_bounds
+            .borrow()
+            .map(|bounds| (f32::from(bounds.origin.x), f32::from(bounds.origin.y)))
+            .unwrap_or((0.0, 0.0));
+        let (column, line) = self
+            .buffer
+            .as_ref()
+            .map(|buffer| (buffer.caret_chars(), buffer.cursor.line))
+            .unwrap_or((0, 0));
+        let row = line.saturating_sub(self.anchor_line) as f32;
+        let x = origin_x + 64.0 + column as f32 * MONO_ADVANCE;
+        // The point given to `anchored` is the card's *bottom* edge in practice
+        // (its top lands at `y - height`), so the row below the caret is the
+        // point, plus the card's own height to push the top edge there.
+        // `anchored` puts the child's top-left at the point (measured, not
+        // assumed), so the point is simply the row below the caret. 30 px is
+        // the tab strip between the column's top and the first source row.
+        let y = origin_y + 30.0 + (row + 1.0) * ROW_H;
+        let _ = window;
+
+        deferred(
+            anchored()
+                .position_mode(gpui::AnchoredPositionMode::Window)
+                .position(point(px(x), px(y)))
+                .snap_to_window_with_margin(px(8.0))
+                .child(completion_card(
+                    self.tokens,
+                    &self.completion_items,
+                    self.completion_active,
+                )),
+        )
+    }
+
+    /// The palette: a dimming backdrop covering the window, with the card
+    /// centred near the top — the layout every command palette uses, and the
+    /// backdrop is what makes it read as a layer above the app.
+    fn palette_overlay(&self, window: &Window) -> impl IntoElement {
         let tokens = self.tokens;
-        let mut strip = div()
-            .flex()
-            .flex_col()
-            .bg(rgb(tokens.panel))
-            .border_t_1()
-            .border_color(rgb(tokens.border));
-        for (index, item) in self.completion_items.iter().enumerate() {
-            let active = index == self.completion_active;
-            strip = strip.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .h(px(22.0))
-                    .px_3()
-                    .items_center()
-                    .justify_between()
-                    .when(active, |row| row.bg(rgb(tokens.selection)))
-                    .child(
-                        div()
-                            .font_family(MONO)
-                            .text_size(px(12.5))
-                            .child(item.label),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(rgb(tokens.muted))
-                            .child(item.detail),
-                    ),
-            );
-        }
-        strip
+        let viewport = window.viewport_size();
+        let width: f32 = viewport.width.into();
+        let height: f32 = viewport.height.into();
+
+        deferred(
+            anchored()
+                .position_mode(gpui::AnchoredPositionMode::Window)
+                .position(point(px(0.0), px(0.0)))
+                .child(
+                    div()
+                        .w(px(width))
+                        .h(px(height))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .pt(px(90.0))
+                        // 0xRRGGBBAA: dark enough to push the app back, light enough
+                        // to keep the shape of what is behind it.
+                        .bg(gpui::rgba(0x0b0b0dcc))
+                        .child(palette_view::palette_panel(
+                            tokens,
+                            palette::commands(),
+                            &self.palette_ranked,
+                            self.palette_active,
+                            &self.palette_query,
+                        )),
+                ),
+        )
     }
 
     /// A rail button: the active section is filled with the accent, and
@@ -1136,7 +1222,7 @@ impl Latexpad {
         let list = uniform_list(
             "tree",
             entries.len(),
-            cx.processor(move |_this, range: std::ops::Range<usize>, _window, _cx| {
+            cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
                 let mut rows = Vec::with_capacity(range.len());
                 for ix in range {
                     let entry = &entries[ix];
@@ -1145,6 +1231,8 @@ impl Latexpad {
                     } else {
                         tokens.muted
                     };
+                    let target = entry.path.clone();
+                    let openable = entry.is_document();
                     rows.push(
                         div()
                             .flex()
@@ -1154,6 +1242,18 @@ impl Latexpad {
                             .pl(px(10.0 + entry.depth as f32 * 12.0))
                             .text_size(px(12.5))
                             .text_color(rgb(color))
+                            .when(openable, |row| {
+                                // Only documents are clickable: a folder row
+                                // that silently did nothing would read as a bug.
+                                row.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _event, _window, cx| {
+                                        if this.buffer.as_ref().map(|b| &b.path) != Some(&target) {
+                                            this.open_document(target.clone(), cx);
+                                        }
+                                    }),
+                                )
+                            })
                             .child(entry.label.clone()),
                     );
                 }
@@ -1463,6 +1563,62 @@ fn completion_query(before: &str) -> Option<(usize, &str)> {
     Some((index + 1, query))
 }
 
+/// The completion card: the rows, drawn once and placed by `completion_popup`.
+///
+/// It is attached *inside* the caret's row, so `anchored`'s default `Local`
+/// position mode measures from that row — which is exactly the origin the
+/// popup wants. Anchoring in window coordinates measured from the deferred
+/// element's own place in the tree (after the status bar) and put the card at
+/// the bottom of the window instead.
+///
+/// The x offset uses a constant advance: gpui 0.2.2 keeps `TextSystem::font_id`
+/// private, so a view cannot measure the font. 13 px Hack advances 7.8 px per
+/// character (0.6 em), which is exact for the editor's own font.
+fn completion_card(
+    tokens: ThemeTokens,
+    items: &[&'static completions::Item],
+    active: usize,
+) -> impl IntoElement {
+    let mut card = div()
+        .w(px(300.0))
+        .flex()
+        .flex_col()
+        .py_1()
+        .bg(rgb(tokens.panel))
+        .border_1()
+        .border_color(rgb(tokens.border))
+        .rounded_md()
+        .shadow_lg();
+    for (index, item) in items.iter().enumerate() {
+        let is_active = index == active;
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .h(px(22.0))
+                .px_2()
+                .gap_3()
+                .items_center()
+                .when(is_active, |row| row.bg(rgb(tokens.selection)))
+                .child(
+                    div()
+                        .flex_1()
+                        .font_family(MONO)
+                        .text_size(px(12.5))
+                        .child(item.label),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(tokens.muted))
+                        .child(item.detail),
+                ),
+        );
+    }
+
+    card
+}
+
 /// One run of source text, in the editor's monospace font.
 fn source_text(text: &str, color: u32) -> impl IntoElement {
     div()
@@ -1613,7 +1769,23 @@ fn probe(cx: &mut App) {
             this.buffer.as_ref().map(|buffer| buffer.text()) == Some(before.clone())
         );
 
-        // 3. the palette ranks through the view's own state
+        // 3. a click places the caret: same maths the mouse handler uses, with
+        // the x expressed the way a pointer reports it (window coordinates).
+        let pane_x = this
+            .source_bounds
+            .borrow()
+            .map(|bounds| f32::from(bounds.origin.x))
+            .unwrap_or(0.0);
+        this.place_caret(2, pane_x + 64.0 + 5.0 * MONO_ADVANCE, cx);
+        if let Some(buffer) = this.buffer.as_ref() {
+            println!(
+                "PROBE click_caret line={} col={}",
+                buffer.cursor.line + 1,
+                buffer.caret_chars()
+            );
+        }
+
+        // 4. the palette ranks through the view's own state
         this.open_palette(cx);
         this.palette_query = "cmp".to_string();
         this.refresh_palette();
