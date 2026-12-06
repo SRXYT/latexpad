@@ -115,6 +115,9 @@ struct Latexpad {
     palette_query: String,
     palette_ranked: Vec<usize>,
     palette_active: usize,
+    /// The SyncTeX index the last compile produced: page point -> source line,
+    /// and back. `None` until a compile with `--synctex` has run.
+    synctex: Option<latexpad_core::SyncTeX>,
     /// What the last compile's log said, parsed once so the status bar and the
     /// strip below the editor read the same list.
     problems: compile_log::Summary,
@@ -167,6 +170,7 @@ impl Latexpad {
             preview: None,
             pdf_path: None,
             preview_generation: 0,
+            synctex: None,
             problems: compile_log::Summary::default(),
             source_bounds: std::rc::Rc::new(std::cell::RefCell::new(None)),
             palette_open: false,
@@ -213,6 +217,20 @@ impl Latexpad {
                 buffer.insert(&text);
             }
             app.refresh_completions();
+        }
+
+        // Dev hook: a selection to look at, since drag input needs a pointer.
+        // `LATEXPAD_SELECT=line,from,to` — one-based line, character columns.
+        if let Ok(spec) = std::env::var("LATEXPAD_SELECT") {
+            let parts: Vec<usize> = spec
+                .split(',')
+                .filter_map(|part| part.trim().parse().ok())
+                .collect();
+            if let [line, from, to] = parts[..] {
+                if let Some(buffer) = app.buffer.as_mut() {
+                    buffer.select_range(line - 1, from, to);
+                }
+            }
         }
 
         // Dev hook: start with a query in the search section.
@@ -316,6 +334,12 @@ impl Latexpad {
                         }
                         // One parse, two readers: the status chip and the strip.
                         this.problems = compile_log::parse(&output.log);
+                        // The index is what turns the page into a way into the
+                        // source; a compile without it leaves the old one, which
+                        // still describes the document that is on screen.
+                        if output.synctex.is_some() {
+                            this.synctex = output.synctex.clone();
+                        }
                         this.status = SharedString::from(if output.ok {
                             format!(
                                 "Compiled {} in {} ms",
@@ -576,12 +600,17 @@ impl Render for Latexpad {
                     let selection = buffer.selection();
                     let cursor_line = buffer.cursor.line;
                     let caret_col = buffer.cursor.col;
-
                     for ix in range {
                         let line = buffer.line(ix);
-                        let selected = selection
-                            .map(|(start, end)| ix >= start.line && ix <= end.line)
-                            .unwrap_or(false);
+                        // The selection's byte range on this row, if it touches it.
+                        let row_selection = selection.and_then(|(start, end)| {
+                            if ix < start.line || ix > end.line {
+                                return None;
+                            }
+                            let from = if ix == start.line { start.col } else { 0 };
+                            let to = if ix == end.line { end.col } else { line.len() };
+                            (to > from).then_some((from, to))
+                        });
 
                         let row = div()
                             .flex()
@@ -594,7 +623,6 @@ impl Render for Latexpad {
                             // -level caret box is the next pass, once text
                             // metrics are wired through `TextSystem::advance`.
                             .when(ix == cursor_line, |row| row.bg(rgb(tokens.panel2)))
-                            .when(selected, |row| row.bg(rgb(tokens.selection)))
                             .child(
                                 div()
                                     .w(px(52.0))
@@ -623,18 +651,52 @@ impl Render for Latexpad {
                                 Kind::Math => this.theme.syntax.atom,
                             };
                             let (from, to) = (span.start, span.end);
-                            if is_caret_line && !caret_drawn && caret_col >= from && caret_col <= to
-                            {
-                                if caret_col > from {
-                                    spans = spans.child(source_text(&line[from..caret_col], color));
+
+                            // Cut the span at the selection edges, so the tint
+                            // covers exactly the selected characters rather than
+                            // the whole row.
+                            let mut pieces: Vec<(usize, usize, bool)> = Vec::new();
+                            match row_selection {
+                                Some((sel_from, sel_to)) if sel_to > from && sel_from < to => {
+                                    let cut = sel_from.clamp(from, to);
+                                    let cut_end = sel_to.clamp(from, to);
+                                    if cut > from {
+                                        pieces.push((from, cut, false));
+                                    }
+                                    pieces.push((cut, cut_end, true));
+                                    if cut_end < to {
+                                        pieces.push((cut_end, to, false));
+                                    }
                                 }
-                                spans = spans.child(caret_bar(tokens));
-                                if caret_col < to {
-                                    spans = spans.child(source_text(&line[caret_col..to], color));
+                                _ => pieces.push((from, to, false)),
+                            }
+
+                            for (a, b, selected) in pieces {
+                                if b <= a {
+                                    continue;
                                 }
-                                caret_drawn = true;
-                            } else if to > from {
-                                spans = spans.child(source_text(&line[from..to], color));
+                                let tint = move |element: gpui::Div| {
+                                    if selected {
+                                        element.bg(rgb(tokens.selection))
+                                    } else {
+                                        element
+                                    }
+                                };
+                                if is_caret_line && !caret_drawn && caret_col >= a && caret_col <= b
+                                {
+                                    if caret_col > a {
+                                        spans = spans
+                                            .child(tint(source_text(&line[a..caret_col], color)));
+                                    }
+                                    spans = spans.child(caret_bar(tokens));
+                                    if caret_col < b {
+                                        spans = spans
+                                            .child(tint(source_text(&line[caret_col..b], color)));
+                                    }
+                                    caret_drawn = true;
+                                } else {
+                                    spans = spans.child(tint(source_text(&line[a..b], color)));
+                                }
                             }
                         }
                         if is_caret_line && !caret_drawn {
@@ -799,7 +861,7 @@ impl Render for Latexpad {
                     )
                     .when(sidebar_open, |row| row.child(self.sidebar(cx)))
                     .child(source)
-                    .child(self.preview()),
+                    .child(self.preview(window, cx)),
             )
             .child(
                 div()
@@ -867,6 +929,57 @@ impl Latexpad {
     fn refresh_palette(&mut self) {
         self.palette_ranked = palette::rank(&self.palette_query, palette::commands());
         self.palette_active = 0;
+    }
+
+    /// Turn a click on the page into a caret in the source.
+    ///
+    /// `local` is the click in the page bitmap, `shown` the bitmap's size on
+    /// screen and `page` its size in points. All the arithmetic lives in
+    /// `synctex_view`, so this only has to decide what to do with the answer.
+    fn jump_to_source(&mut self, local: (f32, f32), shown: (f32, f32), cx: &mut Context<Self>) {
+        if self.synctex.is_none() {
+            self.status = SharedString::from("No SyncTeX index yet — compile first");
+            cx.notify();
+            return;
+        }
+        let Some(page) = self.preview.as_ref() else {
+            return;
+        };
+        let page_index = page.index as u32;
+        let page_pt = page.size;
+
+        // Scoped so the borrow of `self.synctex` ends before anything mutates.
+        let hit = {
+            let Some(index) = self.synctex.as_ref() else {
+                return;
+            };
+            synctex_view::reverse_at(index, page_index, local.0, local.1, shown, page_pt)
+        };
+
+        let Some(hit) = hit else {
+            self.status = SharedString::from("Nothing in the source at that spot");
+            cx.notify();
+            return;
+        };
+
+        let target = std::path::PathBuf::from(&hit.file);
+        let current = self.buffer.as_ref().map(|buffer| buffer.path.clone());
+        if current.as_ref() != Some(&target) && target.is_file() {
+            self.open_document(target, cx);
+        }
+        let line = (hit.line as usize).saturating_sub(1);
+        if let Some(buffer) = self.buffer.as_mut() {
+            let line = line.min(buffer.line_count().saturating_sub(1));
+            let column = hit
+                .column
+                .map(|column| column.saturating_sub(1) as usize)
+                .unwrap_or(0);
+            buffer.move_to(editor::Point::new(line, column), false);
+        }
+        self.follow_cursor();
+        self.refresh_completions();
+        self.status = SharedString::from(format!("Jumped to line {}", hit.line));
+        cx.notify();
     }
 
     /// Put the caret where the pointer asked for it.
@@ -1284,8 +1397,15 @@ impl Latexpad {
     /// The preview pane. Until the pdfium lane lands, it shows the page the
     /// renderer will paint into: the frame, the count, the zoom. Being explicit
     /// about what is missing beats a grey rectangle that lies about progress.
-    fn preview(&self) -> impl IntoElement {
+    fn preview(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens;
+        // Where the page sits, from layout constants rather than measured
+        // bounds: title bar 34 + sweep 2, the pane header 30, and `pt_4` 16.
+        // The pane is a fixed width, so its left edge is the window's right
+        // edge minus that width.
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let pane_x = viewport_w - PREVIEW_W;
+        let page_top = 36.0 + 30.0 + 16.0;
         let zoom = self.zoom;
         let pages = self.pages.max(1);
         let width = 300.0 * zoom;
@@ -1346,11 +1466,27 @@ impl Latexpad {
                 });
                 match page {
                     Some((image, width, height)) => {
+                        let page_x = pane_x + (PREVIEW_W - width) / 2.0;
+                        let shown = (width, height);
                         div().flex_1().flex().justify_center().pt_4().child(
                             div()
                                 .w(px(width))
                                 .h(px(height))
                                 .shadow_lg()
+                                // A click on the page becomes a caret in the
+                                // source (SyncTeX reverse search).
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(
+                                        move |this, event: &MouseDownEvent, _window, cx| {
+                                            let local = (
+                                                f32::from(event.position.x) - page_x,
+                                                f32::from(event.position.y) - page_top,
+                                            );
+                                            this.jump_to_source(local, shown, cx);
+                                        },
+                                    ),
+                                )
                                 .child(gpui::img(image).w(px(width)).h(px(height))),
                         )
                     }
@@ -1406,6 +1542,39 @@ impl Latexpad {
                     self.zoom = (self.zoom / 1.1).max(0.25);
                     self.schedule_preview(cx);
                     cx.notify();
+                }
+                "a" => {
+                    if let Some(buffer) = self.buffer.as_mut() {
+                        buffer.select_all();
+                    }
+                }
+                "c" => {
+                    if let Some(text) = self
+                        .buffer
+                        .as_ref()
+                        .and_then(|buffer| buffer.selected_text())
+                    {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                    }
+                }
+                "x" => {
+                    if let Some(text) = self
+                        .buffer
+                        .as_ref()
+                        .and_then(|buffer| buffer.selected_text())
+                    {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        if let Some(buffer) = self.buffer.as_mut() {
+                            buffer.delete_selection();
+                        }
+                    }
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        if let Some(buffer) = self.buffer.as_mut() {
+                            buffer.insert(&text);
+                        }
+                    }
                 }
                 "z" => {
                     if let Some(buffer) = self.buffer.as_mut() {
@@ -1620,7 +1789,7 @@ fn completion_card(
 }
 
 /// One run of source text, in the editor's monospace font.
-fn source_text(text: &str, color: u32) -> impl IntoElement {
+fn source_text(text: &str, color: u32) -> gpui::Div {
     div()
         .font_family(MONO)
         .text_size(px(13.0))
@@ -1785,7 +1954,32 @@ fn probe(cx: &mut App) {
             );
         }
 
-        // 4. the palette ranks through the view's own state
+        // 4. clipboard: what is already there, then a round-trip
+        let initial = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        println!(
+            "PROBE clipboard_initial={:?}",
+            &initial[..initial.len().min(24)]
+        );
+        if let Some(buffer) = this.buffer.as_mut() {
+            buffer.select_all();
+        }
+        let selected = this
+            .buffer
+            .as_ref()
+            .and_then(|buffer| buffer.selected_text())
+            .unwrap_or_default();
+        // The write itself is only exercised by a real key press: gpui's Wayland
+        // clipboard needs the serial from a key event, so a probe cannot fake a
+        // copy. What is provable here is the text a Ctrl+C would hand over.
+        println!("PROBE clipboard selected={}", selected.len());
+        if let Some(buffer) = this.buffer.as_mut() {
+            buffer.move_to(editor::Point::new(0, 0), false);
+        }
+
+        // 5. the palette ranks through the view's own state
         this.open_palette(cx);
         this.palette_query = "cmp".to_string();
         this.refresh_palette();
@@ -1829,11 +2023,27 @@ fn probe(cx: &mut App) {
             let Some(view) = window.downcast::<Latexpad>() else {
                 return;
             };
-            let _ = view.update(cx, |this, _window, _cx| {
+            let _ = view.update(cx, |this, _window, cx| {
                 println!(
                     "PROBE status={} pages={} engine={}",
                     this.status, this.pages, this.engine
                 );
+                // SyncTeX: a click a quarter of the way down the page must land
+                // on a real source line.
+                if let Some(page) = this.preview.as_ref() {
+                    let (page_w, page_h) = page.size;
+                    let shown_w = (PREVIEW_W - PAGE_INSET * 2.0) * this.zoom;
+                    let shown_h = shown_w * (page_h / page_w);
+                    let before = this.buffer.as_ref().map(|b| b.cursor.line);
+                    this.jump_to_source((shown_w * 0.5, shown_h * 0.25), (shown_w, shown_h), cx);
+                    let after = this.buffer.as_ref().map(|b| b.cursor.line);
+                    println!(
+                        "PROBE synctex line={} moved={} status={}",
+                        after.map(|line| line + 1).unwrap_or(0),
+                        before != after,
+                        this.status
+                    );
+                }
                 println!("PROBE DONE");
             });
         });

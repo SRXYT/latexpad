@@ -262,6 +262,54 @@ impl Buffer {
         self.typing = false;
     }
 
+    /// The selected text, if there is a selection.
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection()?;
+        if start.line == end.line {
+            return Some(self.line(start.line)[start.col..end.col].to_string());
+        }
+        let mut out = String::new();
+        out.push_str(&self.line(start.line)[start.col..]);
+        for line in start.line + 1..end.line {
+            out.push('\n');
+            out.push_str(self.line(line));
+        }
+        out.push('\n');
+        out.push_str(&self.line(end.line)[..end.col]);
+        Some(out)
+    }
+
+    /// Select `from..to` (character columns) on a line, clamped to it.
+    pub fn select_range(&mut self, line: usize, from: usize, to: usize) {
+        let line = line.min(self.lines.len().saturating_sub(1));
+        let (from, to) = {
+            let text = self.line(line);
+            let clamp = |column: usize| {
+                text.char_indices()
+                    .nth(column)
+                    .map(|(offset, _)| offset)
+                    .unwrap_or(text.len())
+            };
+            (clamp(from), clamp(to))
+        };
+        self.anchor = Point::new(line, from);
+        self.cursor = Point::new(line, to);
+        self.typing = false;
+    }
+
+    /// Select the whole document.
+    pub fn select_all(&mut self) {
+        self.anchor = Point::new(0, 0);
+        let last = self.lines.len().saturating_sub(1);
+        self.cursor = Point::new(last, self.line(last).len());
+        self.typing = false;
+    }
+
+    /// Delete the selection, reporting whether there was one.
+    pub fn delete_selection(&mut self) -> bool {
+        self.delete_selection_interior(EditKind::Other)
+    }
+
     /// Replace `from..to` on the caret's line with `text`, leaving the caret at
     /// the end of the insertion.
     ///
