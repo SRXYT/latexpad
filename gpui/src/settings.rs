@@ -23,6 +23,11 @@ pub struct Settings {
     pub split: bool,
     /// Save the document a moment after typing stops.
     pub autosave: bool,
+    /// Window size, so the next run opens where this one was left.
+    pub window_width: f32,
+    pub window_height: f32,
+    /// Whether the window was maximised.
+    pub window_maximised: bool,
     /// Documents to reopen, most recent first.
     pub open_documents: Vec<String>,
     /// The document that had focus.
@@ -38,6 +43,9 @@ impl Default for Settings {
             sidebar_pane: "files".to_string(),
             split: false,
             autosave: false,
+            window_width: 1280.0,
+            window_height: 820.0,
+            window_maximised: false,
             open_documents: Vec::new(),
             active_document: None,
         }
@@ -93,6 +101,21 @@ impl Settings {
                 }
                 "split" => settings.split = value == "true",
                 "autosave" => settings.autosave = value == "true",
+                "window_width" => {
+                    if let Ok(width) = value.parse::<f32>() {
+                        if (640.0..=16384.0).contains(&width) {
+                            settings.window_width = width;
+                        }
+                    }
+                }
+                "window_height" => {
+                    if let Ok(height) = value.parse::<f32>() {
+                        if (480.0..=16384.0).contains(&height) {
+                            settings.window_height = height;
+                        }
+                    }
+                }
+                "window_maximised" => settings.window_maximised = value == "true",
                 "open_documents" => {
                     settings.open_documents = value
                         .split('\u{1f}')
@@ -121,6 +144,9 @@ impl Settings {
         out.push_str(&format!("sidebar_pane = {}\n", self.sidebar_pane));
         out.push_str(&format!("split = {}\n", self.split));
         out.push_str(&format!("autosave = {}\n", self.autosave));
+        out.push_str(&format!("window_width = {}\n", self.window_width));
+        out.push_str(&format!("window_height = {}\n", self.window_height));
+        out.push_str(&format!("window_maximised = {}\n", self.window_maximised));
         out.push_str(&format!(
             "open_documents = {}\n",
             self.open_documents.join("\u{1f}")
@@ -162,6 +188,9 @@ mod tests {
             sidebar_pane: "search".to_string(),
             split: true,
             autosave: true,
+            window_width: 1600.0,
+            window_height: 900.0,
+            window_maximised: true,
             open_documents: vec!["/tmp/a.tex".to_string(), "/tmp/b.tex".to_string()],
             active_document: Some("/tmp/b.tex".to_string()),
         };

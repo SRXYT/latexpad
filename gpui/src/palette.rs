@@ -219,6 +219,11 @@ pub fn commands() -> &'static [Command] {
             keys: "",
         },
         Command {
+            id: "word.count",
+            title: "Word Count…",
+            keys: "",
+        },
+        Command {
             id: "autosave.toggle",
             title: "Toggle Autosave",
             keys: "",

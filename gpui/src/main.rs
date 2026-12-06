@@ -9,6 +9,7 @@
 
 // Leaves that are being written in parallel: pure logic with their own tests,
 // declared here so they are compiled and checked before the view adopts them.
+mod assets;
 #[allow(dead_code)]
 mod compile_log;
 #[allow(dead_code)]
@@ -173,6 +174,12 @@ enum SidebarPane {
     Lint,
 }
 
+/// How many pages the preview rasterises up front.
+///
+/// Each page is a texture; rendering a long book eagerly is how an editor runs
+/// out of memory on the first compile of a thesis.
+const EAGER_PAGES: usize = 24;
+
 /// Row height in the editor. Fixed, because the list is virtualised on it —
 /// and 20 px at 13 px text is the pitch the webview build used.
 const ROW_H: f32 = 20.0;
@@ -185,7 +192,7 @@ const PAGE_INSET: f32 = 16.0;
 const MONO: &str = "Hack";
 /// Width of one character of `MONO` at 13 px, in logical pixels. See
 /// `completion_card` for why this is a constant rather than a measurement.
-const MONO_ADVANCE: f32 = 7.8;
+const MONO_ADVANCE: f32 = 8.4;
 
 struct Latexpad {
     root: Option<PathBuf>,
@@ -231,6 +238,12 @@ struct Latexpad {
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     lint_scroll: ScrollHandle,
+    /// The window size last written to settings.
+    saved_window: (f32, f32),
+    /// The window's current mode, remembered for `persist`, which has no window.
+    window_mode: Option<WindowBounds>,
+    /// The word-count sheet, when it is open.
+    words_open: bool,
     /// The symbol picker, when it is open.
     symbols_open: bool,
     /// Save a moment after typing stops, and the revision last saved.
@@ -319,6 +332,21 @@ impl Latexpad {
             None => theme::default_theme(),
         };
         let tokens = theme.tokens;
+        // The session is captured now: `open_project` persists, and persisting
+        // rewrites `open_documents` from the live tab list — which is empty at
+        // this point. Reading it after that would restore a one-tab session.
+        let session_paths: Vec<PathBuf> = saved
+            .open_documents
+            .iter()
+            .rev()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .collect();
+        let session_active: Option<PathBuf> = saved
+            .active_document
+            .as_ref()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
         let engine = latexpad_core::compiler::find_engine()
             .map(|engine| SharedString::from(engine.path.to_string_lossy().into_owned()))
             .unwrap_or_else(|_| SharedString::from("no engine found"));
@@ -368,6 +396,9 @@ impl Latexpad {
             sync_marker: None,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             lint_scroll: ScrollHandle::new(),
+            saved_window: (saved.window_width, saved.window_height),
+            window_mode: None,
+            words_open: false,
             symbols_open: false,
             autosave: saved.autosave,
             autosave_revision: u64::MAX,
@@ -507,25 +538,21 @@ impl Latexpad {
 
         // Dev hook: type into the document at startup, so a capture can show a
         // transient UI (the completion list) without a keyboard.
-        // Reopen what was open last time, as long as it is still there: a saved
-        // path is a hint, not a promise, and a missing file must not stop the
-        // project's default document from opening.
-        let restored = app
-            .settings
-            .active_document
-            .as_ref()
-            .map(PathBuf::from)
-            .filter(|path| path.is_file());
-        if let Some(path) = restored {
+        // Reopen what was open last time, in the order it was left. The saved
+        // list is most-recent-first, so it is replayed backwards and the active
+        // document takes the focus at the end.
+        for path in session_paths {
+            if app.tabs.contains(&path) {
+                continue;
+            }
             app.open_document(path, cx);
-            // Opening recorded it again; the list is kept as loaded.
-            app.open_documents = app
-                .settings
-                .open_documents
-                .iter()
-                .map(PathBuf::from)
-                .collect();
         }
+        if let Some(path) = session_active {
+            app.activate_tab(&path, cx);
+        }
+        // The tab list is the session now; write it back so an ordinary quit
+        // leaves the same list behind.
+        app.persist();
 
         if let Ok(text) = std::env::var("LATEXPAD_TYPE") {
             if let Some(buffer) = app.buffer.as_mut() {
@@ -916,11 +943,16 @@ impl Latexpad {
         .detach();
     }
 
-    /// Rasterise page 1 for the preview pane.
+    /// Rasterise the pages of the preview.
     ///
     /// `scale` is the zoom times the display scale, so the bitmap is rendered
     /// at the size it is shown and the page text stays sharp. Rendering is CPU
     /// work and runs on the background executor.
+    ///
+    /// Only the first [`EAGER_PAGES`] are rendered. A bitmap is held per page,
+    /// and a 200-page book at 2x would be gigabytes: bounding the work keeps the
+    /// app usable on real documents until pages are rendered as they scroll into
+    /// view. Until then, the strip says how many pages exist.
     fn render_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         // Rasterise at twice the pane width: sharp at 100 %, still sharp at
         // 200 %, and a page-sized texture instead of a screen-sized one.
@@ -939,7 +971,7 @@ impl Latexpad {
                             }
                             Err(error) => return (pages, count, Some(error)),
                         }
-                        if pages.len() >= count {
+                        if pages.len() >= count || pages.len() >= EAGER_PAGES {
                             return (pages, count, None);
                         }
                     }
@@ -1076,6 +1108,152 @@ impl Latexpad {
     }
 }
 
+/// Height of the custom title bar, in the webview's measurement.
+const TITLEBAR_H: f32 = 34.0;
+
+/// One window control: minimise, maximise or close.
+///
+/// The window is undecorated, so these are the only way to reach those verbs.
+fn window_button(
+    id: &'static str,
+    icon: &'static str,
+    close: bool,
+    tokens: crate::theme::ThemeTokens,
+    cx: &mut Context<Latexpad>,
+) -> impl IntoElement {
+    div()
+        .id(gpui::ElementId::Name(id.into()))
+        .w(px(38.0))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(tokens.muted))
+        .hover(move |button| {
+            if close {
+                // A close button that does not look like one is a trap.
+                button.bg(rgb(tokens.error)).text_color(rgb(0xffffff))
+            } else {
+                button.bg(rgb(tokens.panel2))
+            }
+        })
+        .child(
+            gpui::svg()
+                .path(icon)
+                .size(px(12.0))
+                .text_color(rgb(tokens.muted)),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |_this, _event, window, cx| match id {
+                "min" => window.minimize_window(),
+                "max" => window.zoom_window(),
+                _ => cx.quit(),
+            }),
+        )
+}
+
+/// The Compile button, as the webview draws it: accent fill, 13 px, 6 px radius.
+fn compile_button(
+    tokens: crate::theme::ThemeTokens,
+    cx: &mut Context<Latexpad>,
+) -> impl IntoElement {
+    div()
+        .id("compile")
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .bg(rgb(tokens.accent))
+        .text_color(rgb(tokens.accent_text))
+        .text_size(px(13.0))
+        .child("Compile")
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _event, _window, cx| {
+                this.run_command("compile", cx);
+            }),
+        )
+}
+
+/// A status-bar chip: a coloured dot, a label, and a click that opens the panel
+/// the chip is about — the webview's compile and grammar chips.
+fn status_chip(
+    tokens: crate::theme::ThemeTokens,
+    id: &'static str,
+    dot: u32,
+    label: &str,
+    count: usize,
+    cx: &mut Context<Latexpad>,
+) -> impl IntoElement {
+    let label = label.to_string();
+    div()
+        .id(gpui::ElementId::Name(id.into()))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(5.0))
+        .text_size(px(12.0))
+        .text_color(rgb(tokens.muted))
+        .hover(|chip| chip.bg(rgb(tokens.panel2)))
+        .child(div().size(px(7.0)).rounded_full().bg(rgb(dot)))
+        .child(label)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, _window, cx| {
+                // The chip is the way into the panel that explains the count.
+                this.sidebar_open = true;
+                this.sidebar_pane = if id == "compile-chip" {
+                    // Compile problems are not a sidebar section; say so in the
+                    // status bar rather than opening an unrelated panel.
+                    this.sidebar_pane
+                } else {
+                    SidebarPane::Lint
+                };
+                if id == "compile-chip" {
+                    this.status = SharedString::from(compile_log::describe(&this.problems));
+                }
+                let _ = count;
+                this.persist();
+                cx.notify();
+            }),
+        )
+}
+
+/// One end of the floating zoom control.
+fn zoom_button(
+    tokens: crate::theme::ThemeTokens,
+    id: &'static str,
+    glyph: &'static str,
+    cx: &mut Context<Latexpad>,
+) -> impl IntoElement {
+    let command = if id == "zoom-in" {
+        "zoom.in"
+    } else {
+        "zoom.out"
+    };
+    div()
+        .id(gpui::ElementId::Name(id.into()))
+        .w(px(22.0))
+        .h(px(22.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .text_size(px(13.0))
+        .text_color(rgb(tokens.muted))
+        .hover(|button| button.bg(rgb(tokens.panel2)).text_color(rgb(tokens.text)))
+        .child(glyph)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, _window, cx| {
+                this.run_command(command, cx);
+            }),
+        )
+}
+
 impl Render for Latexpad {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.focus.is_focused(window) {
@@ -1084,25 +1262,15 @@ impl Render for Latexpad {
 
         // Counting is cached against the buffer's revision, so this is a compare
         // on most frames and a walk of the document only after an edit.
+        self.remember_window(window);
         self.refresh_stats();
         self.schedule_lint(cx);
         self.schedule_autosave(cx);
-        let word_count_label = format!(
-            "{} words · {}",
-            self.stats.words,
-            if self.stats.reading_minutes < 1.0 {
-                "under a minute".to_string()
-            } else {
-                format!("{} min", self.stats.reading_minutes.round() as usize)
-            }
-        );
         let tokens = self.tokens;
         let sidebar_open = self.sidebar_open;
         let status = self.status.clone();
         let engine = self.engine.clone();
         let dirty = self.buffer.as_ref().map(|b| b.dirty).unwrap_or(false);
-        let compile_ms = self.compile_ms;
-        let theme_name = self.theme.name;
 
         // ---- the source pane ------------------------------------------------
         let completions_open = self.completions_open;
@@ -1110,6 +1278,7 @@ impl Render for Latexpad {
         let prompt_overlay = self.prompt_overlay(window);
         let theme_overlay = self.theme_overlay(window, cx);
         let symbols_overlay = self.symbols_overlay(window, cx);
+        let words_overlay = self.words_overlay(window, cx);
 
         let source = {
             self.refresh_folds();
@@ -1156,7 +1325,7 @@ impl Render for Latexpad {
                                     .w(px(52.0))
                                     .pl_3()
                                     .text_right()
-                                    .text_size(px(11.0))
+                                    .text_size(px(11.5))
                                     .text_color(rgb(tokens.muted))
                                     .child(format!("{}", ix + 1)),
                             )
@@ -1316,14 +1485,16 @@ impl Render for Latexpad {
                     .h(px(0.0))
                 })
                 .child({
-                    // The tab strip: one cell per open document, the active one
-                    // carrying the editor's background so it reads as attached.
+                    // The tab strip: a chip per open document, 32 px tall with
+                    // the top corners rounded, the active one taking the editor's
+                    // own background so it reads as attached to it.
                     let active_path = self.buffer.as_ref().map(|buffer| buffer.path.clone());
                     let mut strip = div()
                         .flex()
                         .flex_row()
-                        .h(px(30.0))
                         .items_end()
+                        .gap(px(2.0))
+                        .h(px(32.0))
                         .bg(rgb(tokens.panel))
                         .border_b_1()
                         .border_color(rgb(tokens.border));
@@ -1345,24 +1516,31 @@ impl Render for Latexpad {
                             .unwrap_or_else(|| "document".to_string());
                         strip = strip.child(
                             div()
+                                .h(px(32.0))
+                                .w(px(150.0))
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap_2()
-                                .h(px(30.0))
-                                .px_3()
-                                .when(active, |tab| tab.bg(rgb(tokens.bg)))
+                                .gap(px(6.0))
+                                .px(px(10.0))
+                                .rounded_t(px(8.0))
+                                .border_1()
+                                .border_b_0()
+                                .border_color(rgb(tokens.border))
+                                .bg(rgb(if active { tokens.bg } else { tokens.panel2 }))
                                 .text_size(px(12.5))
                                 .text_color(rgb(if active { tokens.text } else { tokens.muted }))
-                                .child(name)
+                                .child(div().flex_1().truncate().child(name))
                                 .when(dirty, |tab| {
-                                    tab.child(div().size_2().rounded_full().bg(rgb(tokens.accent)))
+                                    tab.child(
+                                        div().size(px(6.0)).rounded_full().bg(rgb(tokens.accent)),
+                                    )
                                 })
                                 .child(
                                     div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .text_size(px(11.0))
+                                        .px(px(2.0))
+                                        .rounded(px(4.0))
+                                        .text_size(px(14.0))
                                         .text_color(rgb(tokens.muted))
                                         .hover(|close| {
                                             close
@@ -1406,7 +1584,7 @@ impl Render for Latexpad {
                     list.into_any_element()
                 })
                 .when(!self.problems.problems.is_empty(), |column| {
-                    column.child(self.problems_strip())
+                    column.child(self.problems_strip(cx))
                 })
         };
 
@@ -1422,64 +1600,67 @@ impl Render for Latexpad {
                 this.handle_key(event, window, cx);
                 cx.notify();
             }))
-            // Title bar: the app's own chrome, so the window can stay undecorated.
+            // Title bar: the title centred and the window controls at the right,
+            // exactly as the webview build has it. The menus live in the bar
+            // below, because that is where the webview puts them.
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .h(px(34.0))
-                    .px_3()
+                    .h(px(TITLEBAR_H))
                     .items_center()
-                    .justify_between()
+                    .justify_center()
+                    .relative()
                     .bg(rgb(tokens.panel))
                     .border_b_1()
                     .border_color(rgb(tokens.border))
                     .child(
                         div()
-                            .flex()
-                            .gap_1()
-                            .items_center()
-                            .children(self.menu_titles(cx))
-                            .child(
-                                div()
-                                    .ml_3()
-                                    .text_size(px(12.5))
-                                    .text_color(rgb(tokens.muted))
-                                    .child("latexpad"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(tokens.muted))
-                                    .child(theme_name),
-                            ),
+                            .text_size(px(12.5))
+                            .text_color(rgb(tokens.muted))
+                            .child("latexpad"),
                     )
                     .child(
                         div()
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .h(px(TITLEBAR_H))
                             .flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(tokens.accent))
-                                    .text_color(rgb(tokens.accent_text))
-                                    .text_size(px(12.0))
-                                    .child("Compile"),
-                            )
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(tokens.panel2))
-                                    .text_color(rgb(tokens.muted))
-                                    .text_size(px(12.0))
-                                    .child("Ctrl+Enter"),
-                            ),
+                            .flex_row()
+                            .child(window_button(
+                                "min",
+                                "icons/minimise.svg",
+                                false,
+                                tokens,
+                                cx,
+                            ))
+                            .child(window_button(
+                                "max",
+                                "icons/maximise.svg",
+                                false,
+                                tokens,
+                                cx,
+                            ))
+                            .child(window_button("close", "icons/close.svg", true, tokens, cx)),
                     ),
+            )
+            // Toolbar: menus on the left, Compile on the right, as in the
+            // webview's `.topbar`.
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .bg(rgb(tokens.panel))
+                    .border_b_1()
+                    .border_color(rgb(tokens.border))
+                    .children(self.menu_titles(cx))
+                    .child(div().flex_1())
+                    .child(compile_button(tokens, cx)),
             )
             .children(self.menu_dropdown(cx))
             .child(
@@ -1491,7 +1672,7 @@ impl Render for Latexpad {
                     // Icon rail.
                     .child(
                         div()
-                            .w(px(44.0))
+                            .w(px(46.0))
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -1500,50 +1681,82 @@ impl Render for Latexpad {
                             .bg(rgb(tokens.panel))
                             .border_r_1()
                             .border_color(rgb(tokens.border))
-                            .child(self.rail_button(SidebarPane::Files, "Files", cx))
-                            .child(self.rail_button(SidebarPane::Outline, "Outline", cx))
-                            .child(self.rail_button(SidebarPane::Search, "Search", cx))
-                            .child(self.rail_button(SidebarPane::Lint, "Lint", cx)),
+                            .child(self.rail_button(
+                                SidebarPane::Files,
+                                "icons/files.svg",
+                                "Files",
+                                cx,
+                            ))
+                            .child(self.rail_button(
+                                SidebarPane::Outline,
+                                "icons/outline.svg",
+                                "Outline",
+                                cx,
+                            ))
+                            .child(self.rail_button(
+                                SidebarPane::Search,
+                                "icons/search.svg",
+                                "Search",
+                                cx,
+                            )), // Three sections, as the webview has: the lint pane is
+                                // reached from the grammar chip, not the rail.
                     )
                     .when(sidebar_open, |row| row.child(self.sidebar(cx)))
                     .child(source)
                     .child(self.preview(window, cx)),
             )
+            // Status bar: the message on the left; the compile and grammar chips,
+            // the engine and the cursor on the right — the webview's order.
             .child(
                 div()
                     .flex()
                     .flex_row()
-                    .h(px(26.0))
-                    .px_3()
                     .items_center()
-                    .justify_between()
+                    .gap(px(14.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
                     .bg(rgb(tokens.panel))
                     .border_t_1()
                     .border_color(rgb(tokens.border))
-                    .text_size(px(11.5))
-                    .text_color(rgb(tokens.muted))
+                    .text_size(px(12.0))
+                    .text_color(rgb(tokens.text))
+                    .child(div().truncate().child(status))
+                    .child(div().flex_1())
+                    .child(status_chip(
+                        tokens,
+                        "compile-chip",
+                        if self.problems.problems.is_empty() {
+                            tokens.muted
+                        } else {
+                            tokens.error
+                        },
+                        &compile_log::describe(&self.problems),
+                        self.problems.problems.len(),
+                        cx,
+                    ))
+                    .child(status_chip(
+                        tokens,
+                        "grammar-chip",
+                        if self.lint_diagnostics.is_empty() {
+                            tokens.muted
+                        } else {
+                            tokens.warn
+                        },
+                        &format!("Grammar {}", self.lint_diagnostics.len()),
+                        self.lint_diagnostics.len(),
+                        cx,
+                    ))
                     .child(
                         div()
-                            .flex()
-                            .gap_4()
-                            .items_center()
-                            .child(status)
-                            .when(compile_ms > 0, |row| row.child(format!("{compile_ms} ms")))
-                            .child(compile_log::describe(&self.problems))
+                            .text_size(px(11.5))
+                            .text_color(rgb(tokens.muted))
                             .child(engine),
                     )
                     .child(
                         div()
-                            .flex()
-                            .gap_4()
-                            .items_center()
-                            .child(format!(
-                                "{}:{}",
-                                self.cursor_line() + 1,
-                                self.cursor_col() + 1
-                            ))
-                            .child(word_count_label)
-                            .child(format!("{:.0}%", self.zoom * 100.0)),
+                            .text_size(px(11.5))
+                            .text_color(rgb(tokens.muted))
+                            .child(format!("Ln {}", self.cursor_line() + 1)),
                     ),
             )
             // Overlays last: `deferred` paints them after their ancestors, so
@@ -1556,6 +1769,7 @@ impl Render for Latexpad {
             .when(self.prompt.is_some(), |root| root.child(prompt_overlay))
             .when(self.theme_picker, |root| root.child(theme_overlay))
             .when(self.symbols_open, |root| root.child(symbols_overlay))
+            .when(self.words_open, |root| root.child(words_overlay))
     }
 }
 
@@ -1564,6 +1778,7 @@ impl Latexpad {
         self.buffer.as_ref().map(|b| b.cursor.line).unwrap_or(0)
     }
 
+    #[allow(dead_code)] // the status bar shows the line only; kept for the caret work
     fn cursor_col(&self) -> usize {
         self.buffer.as_ref().map(|b| b.caret_chars()).unwrap_or(0)
     }
@@ -2261,6 +2476,28 @@ impl Latexpad {
     ///
     /// One writer for all of it: a per-field save would produce four writes for
     /// one user gesture, and the last one would still have to be correct.
+    /// Record the window's size for the next run, if it changed.
+    fn remember_window(&mut self, window: &Window) {
+        let bounds = window.window_bounds();
+        self.window_mode = Some(bounds);
+        let (width, height) = match bounds {
+            WindowBounds::Windowed(bounds) => {
+                (f32::from(bounds.size.width), f32::from(bounds.size.height))
+            }
+            WindowBounds::Maximized(bounds) => {
+                (f32::from(bounds.size.width), f32::from(bounds.size.height))
+            }
+            WindowBounds::Fullscreen(bounds) => {
+                (f32::from(bounds.size.width), f32::from(bounds.size.height))
+            }
+        };
+        if (width - self.saved_window.0).abs() < 1.0 && (height - self.saved_window.1).abs() < 1.0 {
+            return;
+        }
+        self.saved_window = (width, height);
+        self.persist();
+    }
+
     fn persist(&mut self) {
         self.settings.theme = self.theme.id.to_string();
         self.settings.zoom = self.zoom;
@@ -2274,6 +2511,12 @@ impl Latexpad {
         .to_string();
         self.settings.split = self.split;
         self.settings.autosave = self.autosave;
+        self.settings.window_width = self.saved_window.0;
+        self.settings.window_height = self.saved_window.1;
+        self.settings.window_maximised = matches!(
+            self.window_mode,
+            Some(WindowBounds::Maximized(_)) | Some(WindowBounds::Fullscreen(_))
+        );
         self.settings.open_documents = self
             .open_documents
             .iter()
@@ -2389,6 +2632,10 @@ impl Latexpad {
                 );
                 cx.notify();
             }
+            "word.count" => {
+                self.words_open = true;
+                cx.notify();
+            }
             "insert.symbol" => {
                 self.symbols_open = true;
                 cx.notify();
@@ -2464,7 +2711,7 @@ impl Latexpad {
     /// The problems the last compile reported: one row per problem, `file:line`
     /// on the left, the message next, the severity on the right. Errors first,
     /// because that is the order the parser returns and the order that matters.
-    fn problems_strip(&self) -> impl IntoElement {
+    fn problems_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens;
         let mut strip = div()
             .flex()
@@ -2483,6 +2730,10 @@ impl Latexpad {
                 (None, Some(line)) => format!("line {line}"),
                 (None, None) => String::new(),
             };
+            // A problem names a place; a row that cannot take you there is a
+            // list, not a tool.
+            let target_file = problem.file.clone();
+            let target_line = problem.line;
             strip = strip.child(
                 div()
                     .flex()
@@ -2491,6 +2742,32 @@ impl Latexpad {
                     .px_3()
                     .gap_3()
                     .items_center()
+                    .hover(|row| row.bg(rgb(tokens.panel2)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this: &mut Latexpad, _event, _window, cx| {
+                            if let (Some(file), Some(line)) = (target_file.clone(), target_line) {
+                                // The log's path may be relative to the project
+                                // root, which is how Tectonic reports it.
+                                let mut path = std::path::PathBuf::from(&file);
+                                if !path.is_absolute() {
+                                    if let Some(root) = this.root.clone() {
+                                        let joined = root.join(&path);
+                                        if joined.is_file() {
+                                            path = joined;
+                                        }
+                                    }
+                                }
+                                if path.is_file()
+                                    && this.buffer.as_ref().map(|b| &b.path) != Some(&path)
+                                {
+                                    this.open_document(path, cx);
+                                }
+                                this.jump_to_line(line as usize);
+                            }
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
                             .w(px(120.0))
@@ -2561,6 +2838,119 @@ impl Latexpad {
     /// The palette: a dimming backdrop covering the window, with the card
     /// centred near the top — the layout every command palette uses, and the
     /// backdrop is what makes it read as a layer above the app.
+    /// The text of the section the caret is in.
+    ///
+    /// A section runs from its `\section` (or `\chapter`) to the next heading of
+    /// the same or a higher level, which is what "this section" means in a word
+    /// count. Falls back to the whole document when the caret is in the preamble.
+    fn section_text(&self) -> Option<String> {
+        let buffer = self.buffer.as_ref()?;
+        let caret = buffer.cursor.line;
+        let is_heading = |line: &str| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("\\section")
+                || trimmed.starts_with("\\chapter")
+                || trimmed.starts_with("\\part")
+        };
+        let start = (0..=caret)
+            .rev()
+            .find(|line| is_heading(buffer.line(*line)));
+        let start = start?;
+        let end = (caret + 1..buffer.line_count())
+            .find(|line| is_heading(buffer.line(*line)))
+            .map(|line| line - 1)
+            .unwrap_or(buffer.line_count() - 1);
+        let text: Vec<&str> = (start..=end.min(buffer.line_count() - 1))
+            .map(|line| buffer.line(line))
+            .collect();
+        Some(text.join("\n"))
+    }
+
+    /// The word-count sheet: selection, section, document.
+    fn words_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.tokens;
+        let viewport = window.viewport_size();
+        let width: f32 = viewport.width.into();
+        let height: f32 = viewport.height.into();
+
+        let selection = self
+            .buffer
+            .as_ref()
+            .and_then(|buffer| buffer.selected_text())
+            .map(|text| wordstats::selection(&text))
+            .map(|stats| wordstats::summary(&stats))
+            .unwrap_or_else(|| "Nothing selected".to_string());
+        let section = self
+            .section_text()
+            .map(|text| wordstats::document(&text))
+            .map(|stats| wordstats::summary(&stats))
+            .unwrap_or_else(|| "No section here".to_string());
+        let document = wordstats::summary(&self.stats);
+
+        let row = |label: &str, value: String| {
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .gap(px(16.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(rgb(tokens.border))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(tokens.muted))
+                        .child(label.to_string()),
+                )
+                .child(div().text_size(px(12.5)).child(value))
+        };
+
+        deferred(
+            anchored()
+                .position_mode(gpui::AnchoredPositionMode::Window)
+                .position(point(px(0.0), px(0.0)))
+                .child(
+                    div()
+                        .w(px(width))
+                        .h(px(height))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::rgba(0x0b0b0dcc))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.words_open = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(420.0))
+                                .flex()
+                                .flex_col()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(rgb(tokens.border))
+                                .bg(rgb(tokens.panel))
+                                .shadow_lg()
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(10.0))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(tokens.muted))
+                                        .child("WORD COUNT"),
+                                )
+                                .child(row("Selection", selection))
+                                .child(row("Section", section))
+                                .child(row("Whole document", document)),
+                        ),
+                ),
+        )
+    }
+
     /// The symbol picker: one grid, one click, one insertion.
     fn symbols_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = self.tokens;
@@ -2896,9 +3286,85 @@ impl Latexpad {
 
     /// A rail button: the active section is filled with the accent, and
     /// clicking the section that is already showing closes the panel.
+    /// A sidebar header: the section's name, an optional status line, and the
+    /// refresh button the files pane carries.
+    fn sidebar_head(
+        &self,
+        title: &str,
+        status: Option<&str>,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tokens = self.tokens;
+        let mut head = div()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(rgb(tokens.border))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.0))
+                            .text_color(rgb(tokens.muted))
+                            .child(title.to_uppercase()),
+                    )
+                    .when(refresh, |row| {
+                        row.child(
+                            div()
+                                .id("sidebar-refresh")
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.0))
+                                .text_color(rgb(tokens.muted))
+                                .hover(|button| button.bg(rgb(tokens.panel2)))
+                                .child(
+                                    gpui::svg()
+                                        .path("icons/refresh.svg")
+                                        .size(px(13.0))
+                                        .text_color(rgb(tokens.muted)),
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    if let Some(root) = this.root.clone() {
+                                        this.entries = tree::scan(&root);
+                                        this.outline =
+                                            latexpad_core::outline::outline_of_project(&root)
+                                                .unwrap_or_default();
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        if let Some(status) = status {
+            head = head.child(
+                div()
+                    .px(px(10.0))
+                    .pb(px(6.0))
+                    .text_size(px(11.0))
+                    .text_color(rgb(tokens.muted))
+                    .child(status.to_string()),
+            );
+        }
+        head
+    }
+
+    /// A rail button: an 18 px icon in a 34 px well, with the accent tick the
+    /// webview draws down its left edge when the section is showing.
     fn rail_button(
         &self,
         pane: SidebarPane,
+        icon: &'static str,
         label: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -2906,19 +3372,34 @@ impl Latexpad {
         let active = self.sidebar_open && self.sidebar_pane == pane;
         div()
             .id(gpui::ElementId::Name(label.into()))
-            .size_5()
-            .rounded_md()
+            .relative()
+            .w(px(34.0))
+            .h(px(34.0))
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(8.0))
-            .bg(rgb(if active { tokens.accent } else { tokens.panel2 }))
-            .text_color(rgb(if active {
-                tokens.accent_text
-            } else {
-                tokens.muted
-            }))
-            .child(label.chars().next().unwrap_or('?').to_string())
+            .rounded(px(8.0))
+            .when(active, |button| button.bg(rgb(tokens.panel2)))
+            .text_color(rgb(if active { tokens.accent } else { tokens.muted }))
+            .hover(|button| button.bg(rgb(tokens.panel2)))
+            .when(active, |button| {
+                button.child(
+                    div()
+                        .absolute()
+                        .left(px(-6.0))
+                        .top(px(7.0))
+                        .h(px(20.0))
+                        .w(px(2.0))
+                        .rounded_full()
+                        .bg(rgb(tokens.accent)),
+                )
+            })
+            .child(
+                gpui::svg()
+                    .path(icon)
+                    .size(px(18.0))
+                    .text_color(rgb(if active { tokens.accent } else { tokens.muted })),
+            )
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 if this.sidebar_open && this.sidebar_pane == pane {
                     this.sidebar_open = false;
@@ -2943,9 +3424,9 @@ impl Latexpad {
                 let open = self.open_menu == Some(index);
                 let slot_sink = sink.clone();
                 div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
                     .when(open, |title| title.bg(rgb(tokens.panel2)))
                     .text_size(px(12.5))
                     .text_color(rgb(if open { tokens.text } else { tokens.muted }))
@@ -3105,33 +3586,18 @@ impl Latexpad {
             }
 
             return div()
-                .w(px(260.0))
+                .w(px(240.0))
                 .flex()
                 .flex_col()
                 .bg(rgb(tokens.panel))
                 .border_r_1()
                 .border_color(rgb(tokens.border))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .px_3()
-                        .py_2()
-                        .gap_3()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(rgb(tokens.muted))
-                                .child("LINT"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(rgb(tokens.muted))
-                                .child(format!("{spelling} spelling · {grammar} grammar")),
-                        ),
-                )
+                .child(self.sidebar_head(
+                    "Lint",
+                    Some(&format!("{spelling} spelling · {grammar} grammar")),
+                    false,
+                    cx,
+                ))
                 .child(
                     div()
                         .id("lint-list")
@@ -3200,20 +3666,18 @@ impl Latexpad {
                 );
             }
             return div()
-                .w(px(220.0))
+                .w(px(240.0))
                 .flex()
                 .flex_col()
                 .bg(rgb(tokens.panel))
                 .border_r_1()
                 .border_color(rgb(tokens.border))
-                .child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_size(px(10.5))
-                        .text_color(rgb(tokens.muted))
-                        .child("OUTLINE"),
-                )
+                .child(self.sidebar_head(
+                    "Outline",
+                    Some("Sections, chapters and subsections."),
+                    false,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -3236,20 +3700,18 @@ impl Latexpad {
 
         if self.sidebar_pane == SidebarPane::Search {
             return div()
-                .w(px(260.0))
+                .w(px(240.0))
                 .flex()
                 .flex_col()
                 .bg(rgb(tokens.panel))
                 .border_r_1()
                 .border_color(rgb(tokens.border))
-                .child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_size(px(10.5))
-                        .text_color(rgb(tokens.muted))
-                        .child("SEARCH"),
-                )
+                .child(self.sidebar_head(
+                    "Search",
+                    Some("Every .tex, .bib, .sty and .cls file."),
+                    false,
+                    cx,
+                ))
                 .child(
                     // The query is drawn as a row rather than a text field: the
                     // app already owns the keyboard while the editor has focus,
@@ -3424,20 +3886,13 @@ impl Latexpad {
         .flex_1();
 
         div()
-            .w(px(220.0))
+            .w(px(240.0))
             .flex()
             .flex_col()
             .bg(rgb(tokens.panel))
             .border_r_1()
             .border_color(rgb(tokens.border))
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_size(px(10.5))
-                    .text_color(rgb(tokens.muted))
-                    .child(title.to_uppercase()),
-            )
+            .child(self.sidebar_head(&title, None, true, cx))
             .child(list)
     }
 
@@ -3609,45 +4064,59 @@ impl Latexpad {
             .w(px(PREVIEW_W))
             .flex()
             .flex_col()
+            .relative()
             // GPUI does not clip children by default: without this a zoomed page
             // paints straight over the editor instead of staying in its pane.
             .overflow_hidden()
             .bg(rgb(tokens.panel2))
             .border_l_1()
             .border_color(rgb(tokens.border))
+            .child(body)
+            // The zoom control floats over the page, top-right, as in the
+            // webview: a strip above the page would push the paper down every
+            // time the pane was used.
             .child(
                 div()
+                    .absolute()
+                    .top(px(10.0))
+                    .right(px(12.0))
                     .flex()
                     .flex_row()
-                    .h(px(30.0))
-                    .px_3()
                     .items_center()
-                    .justify_between()
-                    .border_b_1()
+                    .gap(px(2.0))
+                    .p(px(3.0))
+                    .rounded(px(10.0))
+                    .border_1()
                     .border_color(rgb(tokens.border))
+                    .bg(rgb(tokens.panel))
+                    .shadow_md()
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .px(px(6.0))
+                            .text_size(px(11.0))
                             .text_color(rgb(tokens.muted))
-                            .child(if self.pages.is_empty() {
-                                format!("page 1 of {count}")
-                            } else {
-                                format!("{} of {count} pages", self.pages.len())
-                            }),
+                            .child(format!("{} of {}", self.pages.len().max(1), count)),
                     )
+                    .child(zoom_button(tokens, "zoom-out", "\u{2212}", cx))
                     .child(
-                        div().flex().flex_row().items_center().gap_2().child(
-                            div()
-                                .px_2()
-                                .rounded_md()
-                                .bg(rgb(tokens.panel))
-                                .text_color(rgb(tokens.accent))
-                                .text_size(px(11.5))
-                                .child(format!("{:.0}%", self.zoom * 100.0)),
-                        ),
-                    ),
+                        div()
+                            .id("zoom-reset")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(tokens.text))
+                            .hover(|button| button.bg(rgb(tokens.panel2)))
+                            .child(format!("{:.0}%", self.zoom * 100.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _event, _window, cx| {
+                                    this.run_command("zoom.fit_width", cx);
+                                }),
+                            ),
+                    )
+                    .child(zoom_button(tokens, "zoom-in", "+", cx)),
             )
-            .child(body)
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -3955,7 +4424,7 @@ fn completion_card(
 fn source_text(text: &str, color: u32) -> gpui::Div {
     div()
         .font_family(MONO)
-        .text_size(px(13.0))
+        .text_size(px(14.0))
         .text_color(rgb(color))
         .child(text.to_string())
 }
@@ -3977,44 +4446,54 @@ fn count_pages(pdf: &[u8]) -> u32 {
 }
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
-        // Harper builds its dictionary on the first call, which takes seconds.
-        // Doing it now, in the background, means the first real lint does not
-        // pay that cost while the author is typing.
-        cx.background_executor()
-            .spawn(async {
-                let _ = latexpad_core::latex_lint::lint_latex("");
-            })
-            .detach();
+    Application::new()
+        .with_assets(assets::Assets)
+        .run(|cx: &mut App| {
+            // Harper builds its dictionary on the first call, which takes seconds.
+            // Doing it now, in the background, means the first real lint does not
+            // pay that cost while the author is typing.
+            cx.background_executor()
+                .spawn(async {
+                    let _ = latexpad_core::latex_lint::lint_latex("");
+                })
+                .detach();
 
-        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                window_min_size: Some(size(px(720.0), px(480.0))),
-                app_id: Some("latexpad".to_string()),
-                ..Default::default()
-            },
-            |_window, cx| cx.new(Latexpad::new),
-        )
-        .expect("open the main window");
-        cx.activate(true);
+            // The window opens where it was left: a remembered size is the one the
+            // author already arranged their desktop around.
+            let (start_w, start_h) = {
+                let saved = settings::Settings::path()
+                    .map(|path| settings::Settings::load(&path))
+                    .unwrap_or_default();
+                (saved.window_width, saved.window_height)
+            };
+            let bounds = Bounds::centered(None, size(px(start_w), px(start_h)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_decorations: Some(WindowDecorations::Client),
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    window_min_size: Some(size(px(720.0), px(480.0))),
+                    app_id: Some("latexpad".to_string()),
+                    ..Default::default()
+                },
+                |_window, cx| cx.new(Latexpad::new),
+            )
+            .expect("open the main window");
+            cx.activate(true);
 
-        // A probe that drives the real view: it edits, undoes, saves and
-        // compiles, then prints what happened. The GUI is on screen for the
-        // duration, so it runs in a dev build only.
-        if std::env::var_os("LATEXPAD_PROBE").is_some() {
-            cx.spawn(async move |cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(600))
-                    .await;
-                let _ = cx.update(probe);
-            })
-            .detach();
-        }
-    });
+            // A probe that drives the real view: it edits, undoes, saves and
+            // compiles, then prints what happened. The GUI is on screen for the
+            // duration, so it runs in a dev build only.
+            if std::env::var_os("LATEXPAD_PROBE").is_some() {
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                    let _ = cx.update(probe);
+                })
+                .detach();
+            }
+        });
 }
 
 /// `LATEXPAD_PROBE=1` — the same idea as the webview build's dev hooks: drive
@@ -4391,6 +4870,11 @@ fn probe(cx: &mut App) {
             .await;
         let _ = cx.update(|cx| {
             let _ = view.update(cx, |this, _window, _cx| {
+                println!(
+                    "PROBE late pages_rendered={} page_count={}",
+                    this.pages.len(),
+                    this.page_count
+                );
                 println!(
                     "PROBE lint_late rows={} diagnostics={} counts={:?} first={:?}",
                     this.lint_rows.len(),

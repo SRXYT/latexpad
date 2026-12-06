@@ -193,6 +193,11 @@ pub fn menus() -> Vec<Menu> {
                     keys: "Ctrl+B",
                 },
                 Item {
+                    label: "Word Count…",
+                    command: "word.count",
+                    keys: "",
+                },
+                Item {
                     label: "Split Editor",
                     command: "editor.split",
                     keys: "",
