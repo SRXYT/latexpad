@@ -54,6 +54,42 @@ use theme::ThemeTokens;
 /// Which section the sidebar is showing. The rail switches between them; the
 /// panel beside it changes while the rail stays put, the same disclosure rule
 /// the webview build used.
+/// What the prompt bar is asking for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    GotoLine,
+    Find,
+}
+
+/// The prompt bar's state: what it asks, what has been typed, and the matches
+/// a find has produced so far.
+#[derive(Debug, Clone)]
+struct Prompt {
+    kind: PromptKind,
+    value: String,
+    /// (line, start column, end column) in character columns.
+    matches: Vec<(usize, usize, usize)>,
+    active: usize,
+}
+
+impl Prompt {
+    fn new(kind: PromptKind) -> Prompt {
+        Prompt {
+            kind,
+            value: String::new(),
+            matches: Vec::new(),
+            active: 0,
+        }
+    }
+
+    fn title(&self) -> &'static str {
+        match self.kind {
+            PromptKind::GotoLine => "Go to line",
+            PromptKind::Find => "Find in document",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarPane {
     Files,
@@ -116,6 +152,8 @@ struct Latexpad {
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     preview_scroll: ScrollHandle,
     lint_scroll: ScrollHandle,
+    /// The prompt bar, when it is open.
+    prompt: Option<Prompt>,
     /// Fold ranges for the current text, and which of them are collapsed.
     folds: Vec<fold::FoldRange>,
     folded: std::collections::BTreeSet<usize>,
@@ -238,6 +276,7 @@ impl Latexpad {
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             preview_scroll: ScrollHandle::new(),
             lint_scroll: ScrollHandle::new(),
+            prompt: None,
             folds: Vec::new(),
             folded: std::collections::BTreeSet::new(),
             fold_revision: u64::MAX,
@@ -283,6 +322,28 @@ impl Latexpad {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             app.open_project(root, cx);
         }
+        // Dev hook: open the prompt bar with a query, so a capture can show it.
+        if let Ok(query) = std::env::var("LATEXPAD_FIND") {
+            app.prompt = Some(Prompt::new(PromptKind::Find));
+            if let Some(prompt) = app.prompt.as_mut() {
+                prompt.value = query;
+            }
+            app.refresh_prompt_matches();
+            // The scroll is applied after the first paint: a list that has not
+            // been laid out yet has nothing to scroll to, and the request would
+            // be dropped silently.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.apply_prompt_match();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+
         // Dev hook: collapse the largest region at startup.
         if std::env::var_os("LATEXPAD_FOLD").is_some() {
             app.refresh_folds();
@@ -755,6 +816,7 @@ impl Render for Latexpad {
         // ---- the source pane ------------------------------------------------
         let completions_open = self.completions_open;
         let palette_overlay = self.palette_overlay(window);
+        let prompt_overlay = self.prompt_overlay(window);
 
         let source = {
             self.refresh_folds();
@@ -1133,6 +1195,7 @@ impl Render for Latexpad {
                 root.child(self.completion_popup(window))
             })
             .when(self.palette_open, |root| root.child(palette_overlay))
+            .when(self.prompt.is_some(), |root| root.child(prompt_overlay))
     }
 }
 
@@ -1376,6 +1439,166 @@ impl Latexpad {
         .detach();
     }
 
+    /// Open the prompt bar.
+    fn open_prompt(&mut self, kind: PromptKind, cx: &mut Context<Self>) {
+        self.prompt = Some(Prompt::new(kind));
+        self.completions_open = false;
+        self.palette_open = false;
+        cx.notify();
+    }
+
+    /// Recompute a find prompt's matches from the current buffer.
+    ///
+    /// Case-insensitive: an author looking for "Section" is not asking about
+    /// capitalisation, and a case-sensitive default finds nothing often enough
+    /// to feel broken.
+    fn refresh_prompt_matches(&mut self) {
+        let Some(prompt) = self.prompt.as_mut() else {
+            return;
+        };
+        if prompt.kind != PromptKind::Find {
+            return;
+        }
+        prompt.matches.clear();
+        prompt.active = 0;
+        if prompt.value.is_empty() {
+            return;
+        }
+        let Some(buffer) = self.buffer.as_ref() else {
+            return;
+        };
+        let needle = prompt.value.to_lowercase();
+        for line in 0..buffer.line_count() {
+            let text = buffer.line(line);
+            let lower = text.to_lowercase();
+            let mut offset = 0;
+            while let Some(found) = lower[offset..].find(&needle) {
+                let start = offset + found;
+                let end = start + needle.len();
+                // Byte offsets become character columns so the caret lands
+                // where the reader sees the word, not where the bytes are.
+                let start_col = text[..start].chars().count();
+                let end_col = text[..end].chars().count();
+                prompt.matches.push((line, start_col, end_col));
+                offset = end.max(offset + 1);
+                if offset >= lower.len() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Select the prompt's current match and scroll to it.
+    fn apply_prompt_match(&mut self) {
+        let Some(prompt) = self.prompt.as_ref() else {
+            return;
+        };
+        let Some(&(line, start, end)) = prompt.matches.get(prompt.active) else {
+            return;
+        };
+        if let Some(buffer) = self.buffer.as_mut() {
+            buffer.select_range(line, start, end);
+        }
+        self.follow_cursor();
+    }
+
+    /// Enter in the prompt bar.
+    fn commit_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.prompt.clone() else {
+            return;
+        };
+        match prompt.kind {
+            PromptKind::GotoLine => {
+                if let Ok(line) = prompt.value.trim().parse::<usize>() {
+                    self.jump_to_line(line);
+                }
+                self.prompt = None;
+            }
+            PromptKind::Find => {
+                if !prompt.matches.is_empty() {
+                    // Enter steps to the next match, which is what a find bar
+                    // does when the current one is already selected.
+                    let next = (prompt.active + 1) % prompt.matches.len();
+                    if let Some(prompt) = self.prompt.as_mut() {
+                        prompt.active = next;
+                    }
+                    self.apply_prompt_match();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Feed a key to the prompt bar. Returns true when it was consumed.
+    fn prompt_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(prompt) = self.prompt.as_ref() else {
+            return false;
+        };
+        let kind = prompt.kind;
+        let key = event.keystroke.key.as_str();
+
+        if key == "escape" {
+            self.prompt = None;
+            cx.notify();
+            return true;
+        }
+        if key == "enter" {
+            self.commit_prompt(cx);
+            return true;
+        }
+        // Tab and the arrows step through matches without leaving the bar.
+        if kind == PromptKind::Find && matches!(key, "tab" | "down") {
+            if let Some(prompt) = self.prompt.as_mut() {
+                if !prompt.matches.is_empty() {
+                    prompt.active = (prompt.active + 1) % prompt.matches.len();
+                }
+            }
+            self.apply_prompt_match();
+            cx.notify();
+            return true;
+        }
+        if key == "backspace" {
+            if let Some(prompt) = self.prompt.as_mut() {
+                prompt.value.pop();
+            }
+            self.refresh_prompt_matches();
+            self.apply_prompt_match();
+            cx.notify();
+            return true;
+        }
+        if key == "space" {
+            if let Some(prompt) = self.prompt.as_mut() {
+                if kind == PromptKind::Find {
+                    prompt.value.push(' ');
+                }
+            }
+            self.refresh_prompt_matches();
+            cx.notify();
+            return true;
+        }
+        if let Some(character) = event.keystroke.key_char.as_ref() {
+            if !event.keystroke.modifiers.control && character.chars().all(|c| !c.is_control()) {
+                if let Some(prompt) = self.prompt.as_mut() {
+                    match kind {
+                        PromptKind::GotoLine => {
+                            if character.chars().all(|c| c.is_ascii_digit()) {
+                                prompt.value.push_str(character);
+                            }
+                        }
+                        PromptKind::Find => prompt.value.push_str(character),
+                    }
+                }
+                self.refresh_prompt_matches();
+                self.apply_prompt_match();
+                cx.notify();
+                return true;
+            }
+        }
+        // Everything else is swallowed: a find bar that types into the document
+        // behind it is a find bar that corrupts the document.
+        true
+    }
+
     /// Collapse or expand the region that starts on `line`.
     fn toggle_fold(&mut self, line: usize) {
         if !self.folded.remove(&line) {
@@ -1572,6 +1795,8 @@ impl Latexpad {
                 self.insert_template("\\cite{}");
                 cx.notify();
             }
+            "find.document" => self.open_prompt(PromptKind::Find, cx),
+            "goto.line" => self.open_prompt(PromptKind::GotoLine, cx),
             "doc.new" => {
                 self.new_document(cx);
             }
@@ -1700,6 +1925,89 @@ impl Latexpad {
     /// The palette: a dimming backdrop covering the window, with the card
     /// centred near the top — the layout every command palette uses, and the
     /// backdrop is what makes it read as a layer above the app.
+    /// The prompt bar: one input for going to a line and for finding text.
+    fn prompt_overlay(&self, window: &Window) -> impl IntoElement {
+        let tokens = self.tokens;
+        let viewport = window.viewport_size();
+        let width: f32 = viewport.width.into();
+        let prompt = self.prompt.clone().unwrap_or(Prompt::new(PromptKind::Find));
+        let detail = match prompt.kind {
+            PromptKind::GotoLine => "Enter a line number, then Enter".to_string(),
+            PromptKind::Find => {
+                if prompt.value.is_empty() {
+                    "Type to find".to_string()
+                } else if prompt.matches.is_empty() {
+                    "No matches".to_string()
+                } else {
+                    format!(
+                        "{} of {} · Enter for the next",
+                        prompt.active + 1,
+                        prompt.matches.len()
+                    )
+                }
+            }
+        };
+
+        deferred(
+            anchored()
+                .position_mode(gpui::AnchoredPositionMode::Window)
+                .position(point(px(0.0), px(0.0)))
+                .child(
+                    div()
+                        .w(px(width))
+                        .flex()
+                        .justify_center()
+                        .pt(px(40.0))
+                        .child(
+                            div()
+                                .w(px(420.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(tokens.accent))
+                                .bg(rgb(tokens.panel))
+                                .shadow_lg()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(tokens.muted))
+                                                .child(prompt.title().to_uppercase()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(tokens.muted))
+                                                .child(detail),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .text_size(px(13.0))
+                                        .text_color(rgb(tokens.text))
+                                        .child(if prompt.value.is_empty() {
+                                            "\u{258f}".to_string()
+                                        } else {
+                                            format!("{}\u{258f}", prompt.value)
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+    }
+
     fn palette_overlay(&self, window: &Window) -> impl IntoElement {
         let tokens = self.tokens;
         let viewport = window.viewport_size();
@@ -2275,9 +2583,23 @@ impl Latexpad {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
 
+        // The prompt bar owns the keyboard while it is open: a find field that
+        // types into the document behind it is a find field that corrupts it.
+        if self.prompt_key(event, cx) {
+            return;
+        }
+
         if modifiers.control {
             match key {
                 "f" => {
+                    self.open_prompt(PromptKind::Find, cx);
+                    return;
+                }
+                "g" => {
+                    self.open_prompt(PromptKind::GotoLine, cx);
+                    return;
+                }
+                "F" => {
                     self.sidebar_open = true;
                     self.sidebar_pane = SidebarPane::Search;
                     cx.notify();
@@ -2765,6 +3087,38 @@ fn probe(cx: &mut App) {
         }
         println!(
             "PROBE folds count={fold_count} rows_before={full_rows} rows_after={collapsed_rows} biggest={collapsed_label:?}"
+        );
+
+        // 4c. prompt bar: find selects its first match, goto moves the caret
+        this.open_prompt(PromptKind::Find, cx);
+        if let Some(prompt) = this.prompt.as_mut() {
+            prompt.value = "section".to_string();
+        }
+        this.refresh_prompt_matches();
+        this.apply_prompt_match();
+        let (found_line, found_count, found_selected) = (
+            this.prompt.as_ref().and_then(|prompt| prompt.matches.first().map(|m| m.0)),
+            this.prompt.as_ref().map(|prompt| prompt.matches.len()).unwrap_or(0),
+            this.buffer.as_ref().and_then(|buffer| buffer.selected_text()),
+        );
+        this.commit_prompt(cx);
+        let stepped = this.prompt.as_ref().map(|prompt| prompt.active).unwrap_or(0);
+        println!(
+            "PROBE prompt find matches={found_count} first_line={:?} selected={:?} stepped_to={stepped}",
+            found_line.map(|line| line + 1),
+            found_selected
+        );
+        this.prompt = None;
+
+        this.open_prompt(PromptKind::GotoLine, cx);
+        if let Some(prompt) = this.prompt.as_mut() {
+            prompt.value = "40".to_string();
+        }
+        this.commit_prompt(cx);
+        println!(
+            "PROBE prompt goto line={} prompt_open={}",
+            this.buffer.as_ref().map(|buffer| buffer.cursor.line + 1).unwrap_or(0),
+            this.prompt.is_some()
         );
 
         // 5. the editing commands, each undone back to the text it started with
