@@ -14,7 +14,12 @@ mod compile_log;
 #[allow(dead_code)]
 mod completions;
 mod editor;
+#[allow(dead_code)]
+mod fold;
 mod highlight;
+#[allow(dead_code)]
+mod lint_view;
+mod menus;
 mod palette;
 #[allow(dead_code)]
 mod palette_view;
@@ -25,6 +30,8 @@ mod synctex_view;
 mod theme;
 mod themes_data;
 mod tree;
+#[allow(dead_code)]
+mod wordstats;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -111,6 +118,11 @@ struct Latexpad {
     settings: settings::Settings,
     /// Split the editor into two panes.
     split: bool,
+    /// Which top-level menu is open, if any.
+    open_menu: Option<usize>,
+    /// Each menu title's bounds, written during paint so its dropdown can hang
+    /// under it — the same reporting trick the completion popup uses.
+    menu_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     /// Documents opened this run, most recent first. Restored on the next one.
     open_documents: Vec<PathBuf>,
     /// Where that page came from, so a zoom can re-rasterise it.
@@ -210,6 +222,8 @@ impl Latexpad {
             preview_scroll: ScrollHandle::new(),
             settings: saved.clone(),
             split: saved.split,
+            open_menu: None,
+            menu_bounds: Rc::new(RefCell::new(Vec::new())),
             open_documents: Vec::new(),
             pdf_path: None,
             preview_generation: 0,
@@ -242,6 +256,15 @@ impl Latexpad {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             app.open_project(root, cx);
         }
+        // Dev hook: open one of the menus so a capture can show it.
+        if let Ok(index) = std::env::var("LATEXPAD_MENU") {
+            if let Ok(index) = index.parse::<usize>() {
+                if index < menus::menus().len() {
+                    app.open_menu = Some(index);
+                }
+            }
+        }
+
         // Dev hook: open the palette at startup, optionally with a query, so a
         // capture can show it without a keyboard.
         if std::env::var_os("LATEXPAD_PALETTE").is_some() {
@@ -888,10 +911,12 @@ impl Render for Latexpad {
                     .child(
                         div()
                             .flex()
-                            .gap_4()
+                            .gap_1()
                             .items_center()
+                            .children(self.menu_titles(cx))
                             .child(
                                 div()
+                                    .ml_3()
                                     .text_size(px(12.5))
                                     .text_color(rgb(tokens.muted))
                                     .child("latexpad"),
@@ -930,6 +955,7 @@ impl Render for Latexpad {
                             ),
                     ),
             )
+            .children(self.menu_dropdown(cx))
             .child(
                 div()
                     .flex()
@@ -1397,6 +1423,122 @@ impl Latexpad {
                 this.persist();
                 cx.notify();
             }))
+    }
+
+    /// The menu titles in the title bar, each a button that opens its dropdown.
+    fn menu_titles(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let tokens = self.tokens;
+        let sink = self.menu_bounds.clone();
+        sink.borrow_mut().resize(menus::menus().len(), None);
+        menus::menus()
+            .into_iter()
+            .enumerate()
+            .map(|(index, menu)| {
+                let open = self.open_menu == Some(index);
+                let slot_sink = sink.clone();
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .when(open, |title| title.bg(rgb(tokens.panel2)))
+                    .text_size(px(12.5))
+                    .text_color(rgb(if open { tokens.text } else { tokens.muted }))
+                    .child(
+                        canvas(
+                            // This canvas sits at the title's top-left, so its
+                            // bounds are the title's box.
+                            move |bounds, _window, _cx| {
+                                if let Some(slot) = slot_sink.borrow_mut().get_mut(index) {
+                                    let _ = slot.insert(bounds);
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .h(px(0.0)),
+                    )
+                    .child(menu.title)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.open_menu = if this.open_menu == Some(index) {
+                                None
+                            } else {
+                                Some(index)
+                            };
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The open menu's dropdown, hung under its title.
+    fn menu_dropdown(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let index = self.open_menu?;
+        let menu = menus::menus().into_iter().nth(index)?;
+        let bounds = self.menu_bounds.borrow().get(index).copied().flatten()?;
+        let tokens = self.tokens;
+        let x = f32::from(bounds.origin.x);
+        let y = f32::from(bounds.origin.y) + f32::from(bounds.size.height) + 2.0;
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .py_1()
+            .min_w(px(220.0))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(tokens.border))
+            .bg(rgb(tokens.panel))
+            .shadow_lg();
+
+        for item in menu.items {
+            if item.is_separator() {
+                card = card.child(div().my_1().h(px(1.0)).bg(rgb(tokens.border)));
+                continue;
+            }
+            let command = item.command;
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_6()
+                    .px_3()
+                    .h(px(24.0))
+                    .text_size(px(12.5))
+                    .text_color(rgb(tokens.text))
+                    .hover(|row| row.bg(rgb(tokens.panel2)))
+                    .child(item.label)
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(tokens.muted))
+                            .child(item.keys),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.open_menu = None;
+                            this.run_command(command, cx);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        }
+
+        Some(
+            deferred(
+                anchored()
+                    .position_mode(gpui::AnchoredPositionMode::Window)
+                    .position(point(px(x), px(y)))
+                    .snap_to_window_with_margin(px(6.0))
+                    .child(card),
+            )
+            .into_any_element(),
+        )
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
