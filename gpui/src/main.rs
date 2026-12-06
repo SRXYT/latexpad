@@ -123,6 +123,26 @@ const SYMBOLS: &[(&str, &str)] = &[
     ("}", "\\}"),
 ];
 
+/// What a context-menu row does when it is clicked.
+#[derive(Debug, Clone)]
+enum ContextAction {
+    Command(&'static str),
+    CloseTab(usize),
+    CloseOtherTabs(usize),
+    CopyPath(std::path::PathBuf),
+    Reveal(std::path::PathBuf),
+    OpenPath(std::path::PathBuf),
+    CompilePath(std::path::PathBuf),
+}
+
+/// A context menu: where it was asked for, and what it offers.
+#[derive(Debug, Clone)]
+struct ContextMenu {
+    x: f32,
+    y: f32,
+    items: Vec<(&'static str, ContextAction)>,
+}
+
 /// Which side of the body a pane sits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -271,6 +291,8 @@ struct Latexpad {
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     lint_scroll: ScrollHandle,
+    /// The context menu, when one is open.
+    context_menu: Option<ContextMenu>,
     /// Which side the sidebar sits on, and which side the preview sits on.
     sidebar_side: Side,
     preview_side: Side,
@@ -438,6 +460,7 @@ impl Latexpad {
             sync_marker: None,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             lint_scroll: ScrollHandle::new(),
+            context_menu: None,
             sidebar_side: Side::from_setting(&saved.sidebar_side, Side::Left),
             preview_side: Side::from_setting(&saved.preview_side, Side::Right),
             preview_width: saved.preview_width.clamp(MIN_PREVIEW_W, 1200.0),
@@ -497,6 +520,35 @@ impl Latexpad {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             app.open_project(root, cx);
         }
+        // Dev hook: open a context menu, so a capture can show it.
+        if let Ok(which) = std::env::var("LATEXPAD_CONTEXT") {
+            let path = app
+                .buffer
+                .as_ref()
+                .map(|buffer| buffer.path.clone())
+                .unwrap_or_default();
+            let items = if which == "tree" {
+                vec![
+                    ("Open", ContextAction::OpenPath(path.clone())),
+                    ("Compile this file", ContextAction::CompilePath(path.clone())),
+                    ("Copy Path", ContextAction::CopyPath(path.clone())),
+                    ("Reveal in Files", ContextAction::Reveal(path)),
+                ]
+            } else {
+                vec![
+                    ("Close", ContextAction::CloseTab(0)),
+                    ("Close Others", ContextAction::CloseOtherTabs(0)),
+                    ("Copy Path", ContextAction::CopyPath(path.clone())),
+                    ("Reveal in Files", ContextAction::Reveal(path)),
+                ]
+            };
+            app.context_menu = Some(ContextMenu {
+                x: 120.0,
+                y: 96.0,
+                items,
+            });
+        }
+
         // Dev hook: open the symbol picker.
         if std::env::var_os("LATEXPAD_SYMBOLS").is_some() {
             app.symbols_open = true;
@@ -1313,7 +1365,6 @@ impl Render for Latexpad {
         self.schedule_lint(cx);
         self.schedule_autosave(cx);
         let tokens = self.tokens;
-        let sidebar_open = self.sidebar_open;
         let status = self.status.clone();
         let engine = self.engine.clone();
         let dirty = self.buffer.as_ref().map(|b| b.dirty).unwrap_or(false);
@@ -1325,6 +1376,7 @@ impl Render for Latexpad {
         let theme_overlay = self.theme_overlay(window, cx);
         let symbols_overlay = self.symbols_overlay(window, cx);
         let words_overlay = self.words_overlay(window, cx);
+        let context_overlay = self.context_overlay(cx);
 
         let source = {
             self.refresh_folds();
@@ -1604,8 +1656,27 @@ impl Render for Latexpad {
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _event, _window, cx| {
-                                        this.activate_tab(&target, cx);
+                                    cx.listener({
+                                        let target = target.clone();
+                                        move |this, _event, _window, cx| {
+                                            this.activate_tab(&target, cx);
+                                        }
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener({
+                                        let target = target.clone();
+                                        move |this, event, _window, cx| {
+                                        let path = target.clone();
+                                        let items = vec![
+                                            ("Close", ContextAction::CloseTab(index)),
+                                            ("Close Others", ContextAction::CloseOtherTabs(index)),
+                                            ("Copy Path", ContextAction::CopyPath(path.clone())),
+                                            ("Reveal in Files", ContextAction::Reveal(path)),
+                                        ];
+                                        this.open_context_menu(event, items, cx);
+                                        }
                                     }),
                                 ),
                         );
@@ -1825,6 +1896,7 @@ impl Render for Latexpad {
             .when(self.theme_picker, |root| root.child(theme_overlay))
             .when(self.symbols_open, |root| root.child(symbols_overlay))
             .when(self.words_open, |root| root.child(words_overlay))
+            .when_some(context_overlay, |root, menu| root.child(menu))
     }
 }
 
@@ -3354,6 +3426,103 @@ impl Latexpad {
 
     /// A rail button: the active section is filled with the accent, and
     /// clicking the section that is already showing closes the panel.
+    /// Open a context menu at the pointer.
+    fn open_context_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        items: Vec<(&'static str, ContextAction)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(ContextMenu {
+            x: f32::from(event.position.x),
+            y: f32::from(event.position.y),
+            items,
+        });
+        cx.notify();
+    }
+
+    /// Run a context menu's action and close it.
+    fn run_context_action(&mut self, action: ContextAction, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        match action {
+            ContextAction::Command(id) => self.run_command(id, cx),
+            ContextAction::CloseTab(index) => self.close_tab(index, cx),
+            ContextAction::CloseOtherTabs(index) => {
+                // Backwards, so the indices of the tabs still to remove stay valid.
+                for other in (0..self.tabs.len()).rev() {
+                    if other != index {
+                        self.close_tab(other, cx);
+                    }
+                }
+            }
+            ContextAction::CopyPath(path) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                    path.to_string_lossy().into_owned(),
+                ));
+                self.status = SharedString::from("Path copied");
+            }
+            ContextAction::Reveal(path) => {
+                // The file manager is the platform's business; `xdg-open` on the
+                // parent is the one thing that works without knowing which.
+                if let Some(parent) = path.parent() {
+                    let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+                    self.status = SharedString::from(format!("Opened {}", parent.display()));
+                }
+            }
+            ContextAction::OpenPath(path) => self.open_document(path, cx),
+            ContextAction::CompilePath(path) => {
+                self.open_document(path, cx);
+                self.compile(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The open context menu, hung at the pointer.
+    fn context_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.context_menu.clone()?;
+        let tokens = self.tokens;
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .py(px(4.0))
+            .min_w(px(200.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(tokens.border))
+            .bg(rgb(tokens.panel))
+            .shadow_lg();
+        for (label, action) in menu.items {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .h(px(26.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.5))
+                    .text_color(rgb(tokens.text))
+                    .hover(|row| row.bg(rgb(tokens.panel2)))
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.run_context_action(action.clone(), cx);
+                        }),
+                    ),
+            );
+        }
+        Some(
+            deferred(
+                anchored()
+                    .position_mode(gpui::AnchoredPositionMode::Window)
+                    .position(point(px(menu.x), px(menu.y)))
+                    .snap_to_window_with_margin(px(6.0))
+                    .child(card),
+            )
+            .into_any_element(),
+        )
+    }
+
     /// The icon rail. It travels with the sidebar, so it is built once and
     /// placed on whichever side the layout asks for.
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4002,9 +4171,32 @@ impl Latexpad {
                                 // that silently did nothing would read as a bug.
                                 row.on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _event, _window, cx| {
-                                        if this.buffer.as_ref().map(|b| &b.path) != Some(&target) {
-                                            this.open_document(target.clone(), cx);
+                                    cx.listener({
+                                        let target = target.clone();
+                                        move |this, _event, _window, cx| {
+                                            if this.buffer.as_ref().map(|b| &b.path) != Some(&target)
+                                            {
+                                                this.open_document(target.clone(), cx);
+                                            }
+                                        }
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener({
+                                        let target = target.clone();
+                                        move |this, event, _window, cx| {
+                                        let path = target.clone();
+                                        let items = vec![
+                                            ("Open", ContextAction::OpenPath(path.clone())),
+                                            (
+                                                "Compile this file",
+                                                ContextAction::CompilePath(path.clone()),
+                                            ),
+                                            ("Copy Path", ContextAction::CopyPath(path.clone())),
+                                            ("Reveal in Files", ContextAction::Reveal(path)),
+                                        ];
+                                        this.open_context_menu(event, items, cx);
                                         }
                                     }),
                                 )
