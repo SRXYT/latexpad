@@ -10,10 +10,14 @@
 // Leaves that are being written in parallel: pure logic with their own tests,
 // declared here so they are compiled and checked before the view adopts them.
 #[allow(dead_code)]
+mod compile_log;
+#[allow(dead_code)]
 mod completions;
 mod editor;
 mod highlight;
 mod palette;
+#[allow(dead_code)]
+mod palette_view;
 mod panels;
 mod pdf;
 mod synctex_view;
@@ -92,6 +96,15 @@ struct Latexpad {
     preview: Option<pdf::RenderedPage>,
     /// Where that page came from, so a zoom can re-rasterise it.
     pdf_path: Option<PathBuf>,
+    /// The completion list, when a query is being typed. `completion_range` is
+    /// the byte range on the caret's line that accepting replaces.
+    completions_open: bool,
+    completion_items: Vec<&'static completions::Item>,
+    completion_active: usize,
+    completion_range: (usize, usize),
+    /// What the last compile's log said, parsed once so the status bar and the
+    /// strip below the editor read the same list.
+    problems: compile_log::Summary,
     /// Bumped per zoom step; a render whose generation is stale is dropped, so
     /// holding Ctrl+= does not queue ten rasterisations.
     preview_generation: u64,
@@ -141,6 +154,11 @@ impl Latexpad {
             preview: None,
             pdf_path: None,
             preview_generation: 0,
+            problems: compile_log::Summary::default(),
+            completions_open: false,
+            completion_items: Vec::new(),
+            completion_active: 0,
+            completion_range: (0, 0),
             zoom: 1.0,
             anchor_line: 0,
             display_scale: 1.0,
@@ -159,6 +177,15 @@ impl Latexpad {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             app.open_project(root, cx);
         }
+        // Dev hook: type into the document at startup, so a capture can show a
+        // transient UI (the completion list) without a keyboard.
+        if let Ok(text) = std::env::var("LATEXPAD_TYPE") {
+            if let Some(buffer) = app.buffer.as_mut() {
+                buffer.insert(&text);
+            }
+            app.refresh_completions();
+        }
+
         // Dev hook: start with a query in the search section.
         if let Ok(query) = std::env::var("LATEXPAD_QUERY") {
             app.search_query = query;
@@ -258,6 +285,8 @@ impl Latexpad {
                             this.pdf_path = Some(path.clone());
                             this.render_preview(path, cx);
                         }
+                        // One parse, two readers: the status chip and the strip.
+                        this.problems = compile_log::parse(&output.log);
                         this.status = SharedString::from(if output.ok {
                             format!(
                                 "Compiled {} in {} ms",
@@ -265,7 +294,7 @@ impl Latexpad {
                                 output.duration_ms
                             )
                         } else {
-                            "Compile failed — see the log".to_string()
+                            format!("Compile failed — {}", compile_log::describe(&this.problems))
                         });
                     }
                     Err(error) => this.status = SharedString::from(error),
@@ -341,6 +370,59 @@ impl Latexpad {
             self.pdf_path = Some(pdf.clone());
             self.render_preview(pdf, cx);
         }
+    }
+
+    /// Recompute the completion list from what is behind the caret.
+    ///
+    /// The trigger is the query a LaTeX author is always inside when they want
+    /// completions: the run of letters after the most recent backslash, or the
+    /// name after `\begin{`. Anything else (a comment, a finished command, a
+    /// line break `\\`) closes the list rather than showing stale rows.
+    fn refresh_completions(&mut self) {
+        self.completions_open = false;
+        self.completion_items.clear();
+        let Some(buffer) = self.buffer.as_ref() else {
+            return;
+        };
+        let line = buffer.line(buffer.cursor.line);
+        let col = buffer.cursor.col.min(line.len());
+        let before = &line[..col];
+
+        let Some((start, query)) = completion_query(before) else {
+            return;
+        };
+        let math = completions::in_math(before);
+        let items = completions::matches(query, math, 8);
+        if items.is_empty() {
+            return;
+        }
+        self.completion_items = items;
+        self.completion_active = 0;
+        self.completion_range = (start, col);
+        self.completions_open = true;
+    }
+
+    /// Put the highlighted item into the buffer.
+    fn accept_completion(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .completion_items
+            .get(self.completion_active)
+            .copied()
+            .or_else(|| self.completion_items.first().copied())
+        else {
+            return;
+        };
+        let (from, to) = self.completion_range;
+        if let Some(buffer) = self.buffer.as_mut() {
+            buffer.replace_line_range(from, to, item.insert);
+            // `\section{}` leaves the braces empty; the caret belongs inside.
+            if item.insert.ends_with("{}") {
+                buffer.move_left(false);
+            }
+        }
+        self.completions_open = false;
+        self.follow_cursor();
+        cx.notify();
     }
 
     /// Re-rasterise after a zoom step, once the user stops pressing.
@@ -449,6 +531,9 @@ impl Render for Latexpad {
         let theme_name = self.theme.name;
 
         // ---- the source pane ------------------------------------------------
+        let completion_strip = self.completion_strip();
+        let completions_open = self.completions_open;
+
         let source = {
             let count = self.buffer.as_ref().map(|b| b.line_count()).unwrap_or(0);
             let list = uniform_list(
@@ -567,6 +652,14 @@ impl Render for Latexpad {
                         ),
                 )
                 .child(list)
+                // The list is docked under the editor for now. Anchoring it at
+                // the caret needs the pane's bounds in window coordinates,
+                // which is the next pass; a list that works beats a popup that
+                // is in the wrong place.
+                .when(completions_open, |column| column.child(completion_strip))
+                .when(!self.problems.problems.is_empty(), |column| {
+                    column.child(self.problems_strip())
+                })
         };
 
         div()
@@ -684,6 +777,7 @@ impl Render for Latexpad {
                             .items_center()
                             .child(status)
                             .when(compile_ms > 0, |row| row.child(format!("{compile_ms} ms")))
+                            .child(compile_log::describe(&self.problems))
                             .child(engine),
                     )
                     .child(
@@ -709,6 +803,100 @@ impl Latexpad {
 
     fn cursor_col(&self) -> usize {
         self.buffer.as_ref().map(|b| b.caret_chars()).unwrap_or(0)
+    }
+
+    /// The problems the last compile reported: one row per problem, `file:line`
+    /// on the left, the message next, the severity on the right. Errors first,
+    /// because that is the order the parser returns and the order that matters.
+    fn problems_strip(&self) -> impl IntoElement {
+        let tokens = self.tokens;
+        let mut strip = div()
+            .flex()
+            .flex_col()
+            .bg(rgb(tokens.panel))
+            .border_t_1()
+            .border_color(rgb(tokens.border));
+        for problem in &self.problems.problems {
+            let (severity, color) = match problem.severity {
+                compile_log::Severity::Error => ("error", tokens.error),
+                compile_log::Severity::Warning => ("warning", tokens.warn),
+            };
+            let location = match (&problem.file, problem.line) {
+                (Some(file), Some(line)) => format!("{file}:{line}"),
+                (Some(file), None) => file.clone(),
+                (None, Some(line)) => format!("line {line}"),
+                (None, None) => String::new(),
+            };
+            strip = strip.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .h(px(22.0))
+                    .px_3()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(120.0))
+                            .text_size(px(11.5))
+                            .text_color(rgb(tokens.muted))
+                            .child(location),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .child(problem.message.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(color))
+                            .child(severity),
+                    ),
+            );
+        }
+        strip
+    }
+
+    /// The completion rows. One row per candidate, the highlighted one on the
+    /// selection colour, the detail column on the right — the shape every
+    /// editor uses, because it is the one that needs no legend.
+    fn completion_strip(&self) -> impl IntoElement {
+        let tokens = self.tokens;
+        let mut strip = div()
+            .flex()
+            .flex_col()
+            .bg(rgb(tokens.panel))
+            .border_t_1()
+            .border_color(rgb(tokens.border));
+        for (index, item) in self.completion_items.iter().enumerate() {
+            let active = index == self.completion_active;
+            strip = strip.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .h(px(22.0))
+                    .px_3()
+                    .items_center()
+                    .justify_between()
+                    .when(active, |row| row.bg(rgb(tokens.selection)))
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_size(px(12.5))
+                            .child(item.label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(tokens.muted))
+                            .child(item.detail),
+                    ),
+            );
+        }
+        strip
     }
 
     /// A rail button: the active section is filled with the accent, and
@@ -1042,6 +1230,37 @@ impl Latexpad {
             return;
         }
 
+        // While the list is open it owns the navigation keys, and Tab accepts
+        // instead of indenting — the same trade the webview build made when it
+        // put the completion binding ahead of the indentation one.
+        if self.completions_open {
+            match key {
+                "tab" | "enter" => {
+                    self.accept_completion(cx);
+                    return;
+                }
+                "down" => {
+                    let count = self.completion_items.len();
+                    if count > 0 {
+                        self.completion_active = (self.completion_active + 1) % count;
+                    }
+                    cx.notify();
+                    return;
+                }
+                "up" => {
+                    self.completion_active = self.completion_active.saturating_sub(1);
+                    cx.notify();
+                    return;
+                }
+                "escape" => {
+                    self.completions_open = false;
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         let extend = modifiers.shift;
         let Some(buffer) = self.buffer.as_mut() else {
             return;
@@ -1068,7 +1287,27 @@ impl Latexpad {
             }
         }
         self.follow_cursor();
+        self.refresh_completions();
     }
+}
+
+/// The query behind the caret, if the caret sits in a position where
+/// completions make sense: the letters after the last backslash, or the
+/// environment name after `\begin{`.
+fn completion_query(before: &str) -> Option<(usize, &str)> {
+    if let Some(index) = before.rfind("\\begin{") {
+        let query = &before[index + "\\begin{".len()..];
+        if !query.is_empty() && query.chars().all(|c| c.is_ascii_alphanumeric() || c == '*') {
+            return Some((index + "\\begin{".len(), query));
+        }
+    }
+    let index = before.rfind('\\')?;
+    let query = &before[index + 1..];
+    // `\\` is a line break and a bare backslash is silence: neither opens a list.
+    if query.is_empty() || !query.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some((index + 1, query))
 }
 
 /// One run of source text, in the editor's monospace font.
@@ -1131,6 +1370,12 @@ fn main() {
 /// `LATEXPAD_PROBE=1` — the same idea as the webview build's dev hooks: drive
 /// the real view, print the result, so behaviour is checked by running it
 /// rather than by looking at it.
+///
+/// Every step reads the buffer back and prints a boolean, and the probe undoes
+/// its own edits until the document matches what it captured at the start — a
+/// fixed number of undos is wrong the moment an edit coalesces differently,
+/// and a probe that leaves text in a fixture is a probe that writes to the
+/// user's file.
 fn probe(cx: &mut App) {
     let Some(window) = cx.windows().into_iter().next() else {
         return;
@@ -1140,32 +1385,80 @@ fn probe(cx: &mut App) {
     };
 
     let _ = view.update(cx, |this, _window, cx| {
-        let Some(buffer) = this.buffer.as_mut() else {
+        let Some(before) = this.buffer.as_ref().map(|buffer| buffer.text()) else {
             println!("PROBE: no document open");
             return;
         };
-        let before = buffer.text();
+        let path = this
+            .buffer
+            .as_ref()
+            .map(|buffer| buffer.path.display().to_string())
+            .unwrap_or_default();
+        let lines = this
+            .buffer
+            .as_ref()
+            .map(|buffer| buffer.line_count())
+            .unwrap_or(0);
+        println!("PROBE document={path} lines={lines}");
+
+        // 1. an insertion at the top lands, and undo puts the text back
+        if let Some(buffer) = this.buffer.as_mut() {
+            buffer.move_to(Point::new(0, 0), false);
+            buffer.insert("% probe\n");
+        }
+        let inserted = this
+            .buffer
+            .as_ref()
+            .map(|buffer| buffer.text().starts_with("% probe\n"))
+            .unwrap_or(false);
+        println!("PROBE inserted_line0={inserted}");
+        if let Some(buffer) = this.buffer.as_mut() {
+            buffer.undo();
+        }
         println!(
-            "PROBE document={} lines={}",
-            buffer.path.display(),
-            buffer.line_count()
+            "PROBE undo_restored={}",
+            this.buffer.as_ref().map(|buffer| buffer.text()) == Some(before.clone())
         );
 
-        buffer.move_to(Point::new(0, 0), false);
-        buffer.insert("% probe\n");
-        let after_insert = buffer.text();
+        // 2. a command query opens the list, and accepting it inserts the snippet
+        if let Some(buffer) = this.buffer.as_mut() {
+            buffer.move_end(false);
+            buffer.insert("\\sec");
+        }
+        this.refresh_completions();
         println!(
-            "PROBE inserted_line0={}",
-            after_insert.starts_with("% probe\n")
+            "PROBE completions_open={} first={:?}",
+            this.completions_open,
+            this.completion_items.first().map(|item| item.label)
         );
-
-        buffer.undo();
-        println!("PROBE undo_restored={}", buffer.text() == before);
-
-        buffer.move_end(false);
-        buffer.insert(" ");
-        buffer.backspace();
-        println!("PROBE edit_round_trip={}", buffer.text() == before);
+        let accepted = this.completions_open;
+        if accepted {
+            this.accept_completion(cx);
+        }
+        println!(
+            "PROBE completion_inserted={}",
+            accepted
+                && this
+                    .buffer
+                    .as_ref()
+                    .map(|buffer| buffer.text().contains("\\section{"))
+                    .unwrap_or(false)
+        );
+        // Undo until the text matches: each edit's coalescing is an
+        // implementation detail, so the probe asks for the invariant, not for
+        // one keystroke's worth of undo.
+        for _ in 0..12 {
+            if this.buffer.as_ref().map(|buffer| buffer.text()) == Some(before.clone()) {
+                break;
+            }
+            if let Some(buffer) = this.buffer.as_mut() {
+                buffer.undo();
+            }
+        }
+        println!(
+            "PROBE restored={}",
+            this.buffer.as_ref().map(|buffer| buffer.text()) == Some(before.clone())
+        );
 
         this.compile(cx);
         println!("PROBE compile_started");

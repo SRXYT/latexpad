@@ -262,6 +262,25 @@ impl Buffer {
         self.typing = false;
     }
 
+    /// Replace `from..to` on the caret's line with `text`, leaving the caret at
+    /// the end of the insertion.
+    ///
+    /// Byte offsets, and the caller is expected to pass offsets of ASCII query
+    /// text (a command name). The buffer stores lines as `String`, so this is
+    /// exact for UTF-8 rather than pretending columns are characters.
+    pub fn replace_line_range(&mut self, from: usize, to: usize, text: &str) {
+        let line = self.cursor.line;
+        let line_text = self.lines[line].clone();
+        let from = from.min(line_text.len());
+        let to = to.min(line_text.len()).max(from);
+        self.record(EditKind::Other);
+        self.lines[line] = format!("{}{}{}", &line_text[..from], text, &line_text[to..]);
+        let col = from + text.len();
+        self.cursor = Point::new(line, col);
+        self.anchor = self.cursor;
+        self.touch();
+    }
+
     pub fn undo(&mut self) {
         if let Some(snapshot) = self.undo.pop() {
             self.redo.push(self.snapshot());
