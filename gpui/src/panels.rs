@@ -1,238 +1,28 @@
-//! The sidebar panels: the project outline and the project search results.
+//! Pure helpers for the sidebar panels.
 //!
-//! Both are pure renders. They take the data `latexpad-core` produced and
-//! return a plain `div()` tree, so the parent can rebuild a panel on any frame
-//! without diffing state of its own. Scrolling, clicks and keyboard navigation
-//! deliberately live outside: the parent owns the scroll container and the
-//! document it opens, and neither can be expressed as a function argument here.
-//!
-//! The layout follows the webview build's outline and search panes: outline
-//! rows are indented by heading level, search rows keep a fixed line-number
-//! gutter, and a match is painted inside its line instead of being listed as a
-//! separate snippet.
-
-use gpui::prelude::*;
-use gpui::{div, px, rgb, Div, IntoElement};
-
-use crate::theme::{SyntaxColors, ThemeTokens};
-
-/// Row height for every row in both panels. Fixed, like the editor's rows, so
-/// the lists keep a steady rhythm whatever the theme's font metrics are.
-const ROW_H: f32 = 22.0;
+//! The rows themselves are built in the view, because a row has to carry a click
+//! handler and a handler needs the view's context. What lives here is everything
+//! that can be decided without one — grouping search hits by file, indenting an
+//! outline by heading level, capping a list, and the UTF-16 arithmetic a search
+//! preview needs — so it can be tested without a window.
 
 /// One heading level steps in by this much. The webview used 9 px on a narrow
 /// 240 px panel; 12 keeps seven levels distinguishable without wasting the
 /// width a title needs.
 const OUTLINE_INDENT: f32 = 12.0;
 
-/// Left padding before a level-1 heading, so the deepest level still has room.
-const OUTLINE_BASE_PAD: f32 = 8.0;
-
-/// The line-number gutter is fixed so numbers line up down the panel.
-const GUTTER_W: f32 = 40.0;
-
 /// A single-letter query can match thousands of lines. The webview build drew
-/// at most 200 rows, and a non-virtualised list should not paint more.
+/// at most 200 rows, and a list that is rebuilt on every keystroke should not
+/// build more than it can show.
 const MAX_HITS: usize = 200;
 
-/// The mono face the editor uses, so a preview reads like source.
-const MONO: &str = "Hack";
-
-/// The project outline: one row per heading, in reading order.
-///
-/// Shows the heading `title` exactly as written, with the `command` name beside
-/// it in the palette's dimmest ink so the title dominates. The row whose path
-/// matches `active` carries the selection background; matching by path alone is
-/// what the caller can know without tracking a heading index.
-///
-/// Does not scroll, handle clicks, or move a selection with the keyboard: the
-/// parent supplies the scroll container, and opening a heading needs the
-/// document state this function does not own.
-pub fn outline_panel(
-    tokens: ThemeTokens,
-    syntax: SyntaxColors,
-    entries: &[latexpad_core::OutlineEntry],
-    active: Option<&str>,
-) -> impl gpui::IntoElement {
-    let mut root = div().flex().flex_col().w_full().py_1();
-    if entries.is_empty() {
-        return root.child(muted_row(tokens, "No headings"));
-    }
-    for entry in entries {
-        root = root.child(outline_row(tokens, syntax, entry, active));
-    }
-    root
-}
-
-/// The project search results: one header per file, one row per matching line.
-///
-/// The header counts matches (`SearchHit::count`), not lines, because a line
-/// can contain many. Each row shows its line number in a fixed gutter and the
-/// preview with the first match painted in the accent colour. `query` is the
-/// fallback for a hit whose preview is empty, so such a row still shows what
-/// was searched for instead of a blank line.
-///
-/// Does not scroll or open a result: see [`outline_panel`].
-pub fn search_panel(
-    tokens: ThemeTokens,
-    hits: &[latexpad_core::SearchHit],
-    query: &str,
-) -> impl gpui::IntoElement {
-    let mut root = div().flex().flex_col().w_full().py_1();
-    if hits.is_empty() {
-        return root.child(muted_row(tokens, "No matches"));
-    }
-    for (path, rows) in grouped(capped(hits)) {
-        root = root.child(file_header(tokens, path, &rows));
-        for hit in rows {
-            root = root.child(search_row(tokens, hit, query));
-        }
-    }
-    root
-}
-
-/// One outline row: indent, command, title.
-fn outline_row(
-    tokens: ThemeTokens,
-    syntax: SyntaxColors,
-    entry: &latexpad_core::OutlineEntry,
-    active: Option<&str>,
-) -> impl IntoElement {
-    let selected = active == Some(entry.path.as_str());
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(ROW_H))
-        .pl(px(OUTLINE_BASE_PAD + outline_indent(entry.level)))
-        .pr_2()
-        .gap_2()
-        .when(selected, |row| row.bg(rgb(tokens.selection)))
-        .child(
-            div()
-                .flex_shrink_0()
-                .font_family(MONO)
-                .text_size(px(11.5))
-                // `comment` is the dimmest tone a theme defines, which is what
-                // "dim" has to mean when the palette is data.
-                .text_color(rgb(syntax.comment))
-                .child(entry.command.clone()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .truncate()
-                .text_size(px(12.5))
-                .text_color(rgb(tokens.text))
-                .child(entry.title.clone()),
-        )
-}
-
-/// A file header: file name on the left, total matches on the right.
-fn file_header(
-    tokens: ThemeTokens,
-    path: &str,
-    hits: &[&latexpad_core::SearchHit],
-) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(ROW_H))
-        .px_3()
-        .mt_1()
-        .gap_2()
-        .bg(rgb(tokens.panel2))
-        .child(
-            div()
-                .flex_1()
-                .truncate()
-                .text_size(px(12.0))
-                .text_color(rgb(tokens.text))
-                .child(file_label(path).to_string()),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(11.0))
-                .text_color(rgb(tokens.muted))
-                .child(total_matches(hits).to_string()),
-        )
-}
-
-/// One result row: line number, then the preview split around the match.
-fn search_row(
-    tokens: ThemeTokens,
-    hit: &latexpad_core::SearchHit,
-    query: &str,
-) -> impl IntoElement {
-    let (start, end) = highlight_ranges(hit);
-    let (before, matched, after) = split_preview(&hit.preview, start, end);
-    // A hit with no span and no preview would paint nothing; show the query
-    // instead, as the webview build did.
-    let matched = if matched.is_empty() && hit.preview.is_empty() {
-        query
-    } else {
-        matched
-    };
-
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(ROW_H))
-        .overflow_hidden()
-        .child(
-            div()
-                .w(px(GUTTER_W))
-                .flex_shrink_0()
-                .pr_2()
-                .text_right()
-                .text_size(px(11.0))
-                .text_color(rgb(tokens.muted))
-                .child(hit.line.to_string()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .overflow_hidden()
-                .child(mono_run(before, tokens.text))
-                .child(mono_run(matched, tokens.accent_text).bg(rgb(tokens.accent)))
-                .child(mono_run(after, tokens.text)),
-        )
-}
-
-/// One run of preview text in the panel's mono face.
-fn mono_run(text: &str, color: u32) -> Div {
-    div()
-        .font_family(MONO)
-        .text_size(px(12.0))
-        .whitespace_nowrap()
-        .text_color(rgb(color))
-        .child(text.to_string())
-}
-
-/// The muted row both panels show when they have nothing to list.
-fn muted_row(tokens: ThemeTokens, message: &str) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .h(px(ROW_H))
-        .px_3()
-        .text_size(px(12.0))
-        .text_color(rgb(tokens.muted))
-        .child(message.to_string())
-}
-
 /// How far a heading of `level` is indented: level 1 flush, one step per level.
-fn outline_indent(level: u8) -> f32 {
+pub fn outline_indent(level: u8) -> f32 {
     level.saturating_sub(1) as f32 * OUTLINE_INDENT
 }
 
 /// At most [`MAX_HITS`] rows, so the list cannot outgrow what a panel paints.
-fn capped(hits: &[latexpad_core::SearchHit]) -> &[latexpad_core::SearchHit] {
+pub fn capped(hits: &[latexpad_core::SearchHit]) -> &[latexpad_core::SearchHit] {
     &hits[..hits.len().min(MAX_HITS)]
 }
 
@@ -241,7 +31,7 @@ fn capped(hits: &[latexpad_core::SearchHit]) -> &[latexpad_core::SearchHit] {
 /// The search already returns rows sorted by path, so a linear scan preserves
 /// that order without building a map whose iteration order could reshuffle the
 /// list between keystrokes.
-fn grouped(hits: &[latexpad_core::SearchHit]) -> Vec<(&str, Vec<&latexpad_core::SearchHit>)> {
+pub fn grouped(hits: &[latexpad_core::SearchHit]) -> Vec<(&str, Vec<&latexpad_core::SearchHit>)> {
     let mut groups: Vec<(&str, Vec<&latexpad_core::SearchHit>)> = Vec::new();
     for hit in hits {
         match groups.iter_mut().find(|(path, _)| *path == hit.path) {
@@ -253,13 +43,13 @@ fn grouped(hits: &[latexpad_core::SearchHit]) -> Vec<(&str, Vec<&latexpad_core::
 }
 
 /// Matches in one file. `count` is per line, so the header needs the sum.
-fn total_matches(hits: &[&latexpad_core::SearchHit]) -> u32 {
+pub fn total_matches(hits: &[&latexpad_core::SearchHit]) -> u32 {
     hits.iter().map(|hit| hit.count).sum()
 }
 
 /// The last path component, for the file header. Both separators are accepted
 /// because a project may have been written on another platform.
-fn file_label(path: &str) -> &str {
+pub fn file_label(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
@@ -268,7 +58,7 @@ fn file_label(path: &str) -> &str {
 /// `column` is 1-based and counted from the start of the untrimmed line, while
 /// `preview` has its indent removed, so the indent is subtracted first. Both
 /// offsets are clamped to the preview: a stale hit must not panic a render.
-fn highlight_ranges(hit: &latexpad_core::SearchHit) -> (usize, usize) {
+pub fn highlight_ranges(hit: &latexpad_core::SearchHit) -> (usize, usize) {
     let preview_len = utf16_len(&hit.preview);
     let start = (hit.column.saturating_sub(1) as usize).saturating_sub(hit.indent as usize);
     let end = start.saturating_add(hit.length as usize);
@@ -280,7 +70,7 @@ fn highlight_ranges(hit: &latexpad_core::SearchHit) -> (usize, usize) {
 /// The offsets are converted back to byte boundaries because `&str` slices
 /// need them. An offset that lands inside a surrogate pair — only a malformed
 /// hit can produce one — is rounded up to the next character.
-fn split_preview(preview: &str, start: usize, end: usize) -> (&str, &str, &str) {
+pub fn split_preview(preview: &str, start: usize, end: usize) -> (&str, &str, &str) {
     let before = byte_index(preview, start);
     let matched = byte_index(preview, end).max(before);
     (
@@ -302,7 +92,7 @@ fn byte_index(text: &str, units: usize) -> usize {
     text.len()
 }
 
-fn utf16_len(text: &str) -> usize {
+pub fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 

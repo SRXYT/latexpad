@@ -155,7 +155,6 @@ struct Latexpad {
     sync_marker: Option<(usize, (f32, f32, f32, f32))>,
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
-    preview_scroll: ScrollHandle,
     lint_scroll: ScrollHandle,
     /// The prompt bar, when it is open.
     prompt: Option<Prompt>,
@@ -281,7 +280,6 @@ impl Latexpad {
             page_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(400.0)),
             sync_marker: None,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
-            preview_scroll: ScrollHandle::new(),
             lint_scroll: ScrollHandle::new(),
             prompt: None,
             folds: Vec::new(),
@@ -2371,6 +2369,82 @@ impl Latexpad {
                 );
         }
 
+        if self.sidebar_pane == SidebarPane::Outline {
+            let mut rows = Vec::new();
+            for entry in self.outline.iter() {
+                let path = entry.path.clone();
+                let line = entry.line as usize;
+                let label = entry.title.clone();
+                let indent = 8.0 + panels::outline_indent(entry.level);
+                rows.push(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .h(px(22.0))
+                        .pl(px(indent))
+                        .pr_2()
+                        .text_size(px(12.0))
+                        .text_color(rgb(tokens.text))
+                        .hover(|row| row.bg(rgb(tokens.panel2)))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(rgb(tokens.muted))
+                                .child(format!("L{}", entry.line)),
+                        )
+                        .child(div().overflow_hidden().child(label))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this: &mut Latexpad, _event, _window, cx| {
+                                // The outline spans files, so a heading in
+                                // another document opens it first.
+                                let target = std::path::PathBuf::from(&path);
+                                if this.buffer.as_ref().map(|b| &b.path) != Some(&target) {
+                                    this.open_document(target, cx);
+                                }
+                                this.jump_to_line(line);
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            return div()
+                .w(px(220.0))
+                .flex()
+                .flex_col()
+                .bg(rgb(tokens.panel))
+                .border_r_1()
+                .border_color(rgb(tokens.border))
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_size(px(10.5))
+                        .text_color(rgb(tokens.muted))
+                        .child("OUTLINE"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .when(rows.is_empty(), |list| {
+                            list.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(tokens.muted))
+                                    .child("No headings"),
+                            )
+                        })
+                        .children(rows),
+                );
+        }
+
         if self.sidebar_pane == SidebarPane::Search {
             return div()
                 .w(px(260.0))
@@ -2407,43 +2481,103 @@ impl Latexpad {
                             div().child(format!("{}▏", self.search_query))
                         }),
                 )
-                .child(div().flex_1().overflow_hidden().child(panels::search_panel(
-                    tokens,
-                    &self.search_hits,
-                    &self.search_query,
-                )));
-        }
-
-        if self.sidebar_pane == SidebarPane::Outline {
-            return div()
-                .w(px(220.0))
-                .flex()
-                .flex_col()
-                .bg(rgb(tokens.panel))
-                .border_r_1()
-                .border_color(rgb(tokens.border))
-                .child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_size(px(10.5))
-                        .text_color(rgb(tokens.muted))
-                        .child("OUTLINE"),
-                )
-                .child(
+                .child({
+                    let mut rows = Vec::new();
+                    // Grouping, capping and the UTF-16 arithmetic all come from
+                    // `panels`, which is where they are tested; this only wraps
+                    // them in elements and attaches the jump.
+                    for (path, hits) in panels::grouped(panels::capped(&self.search_hits)) {
+                        let name = panels::file_label(path).to_string();
+                        let total = panels::total_matches(&hits);
+                        rows.push(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .px_3()
+                                .pt_2()
+                                .pb_1()
+                                .text_size(px(10.5))
+                                .text_color(rgb(tokens.muted))
+                                .child(name)
+                                .child(format!("{total}")),
+                        );
+                        for hit in hits {
+                            let file = path.to_string();
+                            let line = hit.line as usize;
+                            let (before, matched, after) = {
+                                let (start, end) = panels::highlight_ranges(hit);
+                                panels::split_preview(&hit.preview, start, end)
+                            };
+                            rows.push(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .items_center()
+                                    .px_3()
+                                    .h(px(22.0))
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(tokens.text))
+                                    .hover(|row| row.bg(rgb(tokens.panel2)))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(tokens.muted))
+                                            .child(format!("{}", hit.line)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .overflow_hidden()
+                                            .child(before.to_string())
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(tokens.accent))
+                                                    .child(matched.to_string()),
+                                            )
+                                            .child(after.to_string()),
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(
+                                            move |this: &mut Latexpad, _event, _window, cx| {
+                                                let target = std::path::PathBuf::from(&file);
+                                                if this.buffer.as_ref().map(|b| &b.path)
+                                                    != Some(&target)
+                                                {
+                                                    this.open_document(target, cx);
+                                                }
+                                                this.jump_to_line(line);
+                                                cx.notify();
+                                            },
+                                        ),
+                                    ),
+                            );
+                        }
+                    }
                     div()
                         .flex_1()
+                        .flex()
+                        .flex_col()
                         .overflow_hidden()
-                        .child(panels::outline_panel(
-                            tokens,
-                            self.theme.syntax,
-                            &self.outline,
-                            self.buffer
-                                .as_ref()
-                                .map(|buffer| buffer.path.to_string_lossy().into_owned())
-                                .as_deref(),
-                        )),
-                );
+                        .when(self.search_hits.is_empty(), |list| {
+                            list.child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(tokens.muted))
+                                    .child(if self.search_query.is_empty() {
+                                        "Type to search the project"
+                                    } else {
+                                        "No matches"
+                                    }),
+                            )
+                        })
+                        .children(rows)
+                });
         }
 
         let entries = self.entries.clone();
@@ -2550,9 +2684,6 @@ impl Latexpad {
                 )
             })
             .collect();
-        let entity = cx.entity().downgrade();
-        let marker = self.sync_marker;
-        let page_list = self.page_list.clone();
 
         let body: gpui::AnyElement = if pages.is_empty() {
             div()
@@ -2570,7 +2701,7 @@ impl Latexpad {
             let marker = self.sync_marker;
             let bounds_sink = self.page_bounds.clone();
             bounds_sink.borrow_mut().resize(items.len(), None);
-            gpui::list(self.page_list.clone(), move |index, _window, cx| {
+            gpui::list(self.page_list.clone(), move |index, _window, _cx| {
                 let Some((image, shown_h, width_pt)) = items.get(index).cloned() else {
                     return div().into_any_element();
                 };
