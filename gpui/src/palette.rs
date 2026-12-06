@@ -219,6 +219,11 @@ pub fn commands() -> &'static [Command] {
             keys: "",
         },
         Command {
+            id: "project.settings",
+            title: "Project Settings…",
+            keys: "",
+        },
+        Command {
             id: "view.sidebar_side",
             title: "Move Sidebar to the Other Side",
             keys: "",

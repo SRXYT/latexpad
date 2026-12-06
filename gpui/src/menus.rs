@@ -95,6 +95,11 @@ pub fn menus() -> Vec<Menu> {
                 },
                 Item::separator(),
                 Item {
+                    label: "Project Settings…",
+                    command: "project.settings",
+                    keys: "",
+                },
+                Item {
                     label: "Settings",
                     command: "settings.open",
                     keys: "Ctrl+,",

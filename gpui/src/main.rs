@@ -26,6 +26,7 @@ mod palette;
 mod palette_view;
 mod panels;
 mod pdf;
+mod project_settings;
 mod settings;
 mod synctex_view;
 mod theme;
@@ -126,13 +127,20 @@ const SYMBOLS: &[(&str, &str)] = &[
 /// What a context-menu row does when it is clicked.
 #[derive(Debug, Clone)]
 enum ContextAction {
-    Command(&'static str),
     CloseTab(usize),
     CloseOtherTabs(usize),
     CopyPath(std::path::PathBuf),
     Reveal(std::path::PathBuf),
     OpenPath(std::path::PathBuf),
     CompilePath(std::path::PathBuf),
+}
+
+/// Which project setting a click steps.
+#[derive(Debug, Clone)]
+enum ProjectAction {
+    Document,
+    Engine,
+    Args,
 }
 
 /// A context menu: where it was asked for, and what it offers.
@@ -291,6 +299,10 @@ struct Latexpad {
     /// Bounds of each rendered page, written by their canvases during paint.
     page_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
     lint_scroll: ScrollHandle,
+    /// This project's build settings: root document, engine, extra arguments.
+    project: project_settings::ProjectSettings,
+    /// The project-settings sheet, when it is open.
+    project_sheet: bool,
     /// The context menu, when one is open.
     context_menu: Option<ContextMenu>,
     /// Which side the sidebar sits on, and which side the preview sits on.
@@ -460,6 +472,8 @@ impl Latexpad {
             sync_marker: None,
             page_bounds: Rc::new(RefCell::new(Vec::new())),
             lint_scroll: ScrollHandle::new(),
+            project: project_settings::ProjectSettings::default(),
+            project_sheet: false,
             context_menu: None,
             sidebar_side: Side::from_setting(&saved.sidebar_side, Side::Left),
             preview_side: Side::from_setting(&saved.preview_side, Side::Right),
@@ -516,10 +530,25 @@ impl Latexpad {
         // Absolute paths throughout: the core resolves the main document and
         // writes `.latexpad/` relative to the root, and a relative "." makes
         // that resolution depend on the shell's working directory.
+        let mut session_paths = session_paths;
+        let mut session_active = session_active;
         if let Some(root) = root {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
+            // A project named on the command line wins over the remembered
+            // session: reopening yesterday's document from another project
+            // instead of the one that was asked for is not a restore, it is a
+            // misfire.
+            session_paths.retain(|path| path.starts_with(&root));
+            if session_active.as_ref().map(|path| !path.starts_with(&root)) == Some(true) {
+                session_active = None;
+            }
             app.open_project(root, cx);
         }
+        // Dev hook: open the project sheet.
+        if std::env::var_os("LATEXPAD_PROJECT").is_some() {
+            app.project_sheet = true;
+        }
+
         // Dev hook: open a context menu, so a capture can show it.
         if let Ok(which) = std::env::var("LATEXPAD_CONTEXT") {
             let path = app
@@ -530,7 +559,10 @@ impl Latexpad {
             let items = if which == "tree" {
                 vec![
                     ("Open", ContextAction::OpenPath(path.clone())),
-                    ("Compile this file", ContextAction::CompilePath(path.clone())),
+                    (
+                        "Compile this file",
+                        ContextAction::CompilePath(path.clone()),
+                    ),
                     ("Copy Path", ContextAction::CopyPath(path.clone())),
                     ("Reveal in Files", ContextAction::Reveal(path)),
                 ]
@@ -683,12 +715,20 @@ impl Latexpad {
 
     fn open_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         self.entries = tree::scan(&root);
+        self.project = project_settings::ProjectSettings::load(&root);
         // The outline is read from disk, not from the buffer, so it never
         // drifts from what is saved. It costs ~10 ms on a normal project and
         // ~300 ms on a 300-file book; that lands on the open path, once.
         self.outline = latexpad_core::outline::outline_of_project(&root).unwrap_or_default();
         self.root = Some(root);
-        if let Some(path) = tree::main_document(&self.entries) {
+        // A project may name its root document; detection is the fallback, not
+        // the rule.
+        let chosen = self
+            .root
+            .as_ref()
+            .and_then(|root| self.project.main_document_path(root));
+        let detected = tree::main_document(&self.entries);
+        if let Some(path) = chosen.or(detected) {
             self.main_document = Some(path.clone());
             self.open_document(path, cx);
         } else {
@@ -851,13 +891,19 @@ impl Latexpad {
                 }
             }
         }
+        let engine_name = self.project.engine.clone();
+        let extra_args = self.project.args.clone();
         self.status = SharedString::from("Compiling…");
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let options = latexpad_core::compiler::CompileOptions {
+                engine: latexpad_core::compiler::EngineChoice::parse(&engine_name),
+                extra_args: extra_args.clone(),
+            };
             let output = cx
                 .background_executor()
-                .spawn(async move { latexpad_core::compiler::compile(&document) })
+                .spawn(async move { latexpad_core::compiler::compile_with(&document, &options) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match output {
@@ -1377,6 +1423,7 @@ impl Render for Latexpad {
         let symbols_overlay = self.symbols_overlay(window, cx);
         let words_overlay = self.words_overlay(window, cx);
         let context_overlay = self.context_overlay(cx);
+        let project_overlay = self.project_overlay(window, cx);
 
         let source = {
             self.refresh_folds();
@@ -1668,14 +1715,20 @@ impl Render for Latexpad {
                                     cx.listener({
                                         let target = target.clone();
                                         move |this, event, _window, cx| {
-                                        let path = target.clone();
-                                        let items = vec![
-                                            ("Close", ContextAction::CloseTab(index)),
-                                            ("Close Others", ContextAction::CloseOtherTabs(index)),
-                                            ("Copy Path", ContextAction::CopyPath(path.clone())),
-                                            ("Reveal in Files", ContextAction::Reveal(path)),
-                                        ];
-                                        this.open_context_menu(event, items, cx);
+                                            let path = target.clone();
+                                            let items = vec![
+                                                ("Close", ContextAction::CloseTab(index)),
+                                                (
+                                                    "Close Others",
+                                                    ContextAction::CloseOtherTabs(index),
+                                                ),
+                                                (
+                                                    "Copy Path",
+                                                    ContextAction::CopyPath(path.clone()),
+                                                ),
+                                                ("Reveal in Files", ContextAction::Reveal(path)),
+                                            ];
+                                            this.open_context_menu(event, items, cx);
                                         }
                                     }),
                                 ),
@@ -1897,6 +1950,7 @@ impl Render for Latexpad {
             .when(self.symbols_open, |root| root.child(symbols_overlay))
             .when(self.words_open, |root| root.child(words_overlay))
             .when_some(context_overlay, |root, menu| root.child(menu))
+            .when(self.project_sheet, |root| root.child(project_overlay))
     }
 }
 
@@ -2776,6 +2830,10 @@ impl Latexpad {
             }
             "doc.open" => self.open_prompt(PromptKind::OpenPath, cx),
             "project.open" => self.open_prompt(PromptKind::OpenProject, cx),
+            "project.settings" => {
+                self.project_sheet = true;
+                cx.notify();
+            }
             "view.sidebar_side" => {
                 self.sidebar_side = self.sidebar_side.opposite();
                 self.persist();
@@ -3004,6 +3062,233 @@ impl Latexpad {
             .map(|line| buffer.line(line))
             .collect();
         Some(text.join("\n"))
+    }
+
+    /// The project sheet: which document is the root, which engine runs, what
+    /// arguments it gets.
+    ///
+    /// Rows cycle rather than open a text field: the engine list is fixed, the
+    /// document list is the project's own `.tex` files, and the arguments are a
+    /// short set of flags people actually pass. Nothing here needs typing.
+    fn project_overlay(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = self.tokens;
+        let viewport = window.viewport_size();
+        let width: f32 = viewport.width.into();
+        let height: f32 = viewport.height.into();
+
+        let current_document = self
+            .project
+            .main_document
+            .clone()
+            .or_else(|| {
+                self.main_document.as_ref().and_then(|path| {
+                    self.root.as_ref().and_then(|root| {
+                        path.strip_prefix(root)
+                            .ok()
+                            .map(|rel| rel.to_string_lossy().into_owned())
+                    })
+                })
+            })
+            .unwrap_or_else(|| "detected".to_string());
+
+        let engines = [
+            "auto",
+            "tectonic",
+            "latexmk",
+            "latexmk-xelatex",
+            "latexmk-lualatex",
+        ];
+        let arg_presets: [(&str, Vec<String>); 4] = [
+            ("none", Vec::new()),
+            ("-shell-escape", vec!["-shell-escape".to_string()]),
+            ("-synctex=1", vec!["-synctex=1".to_string()]),
+            (
+                "-shell-escape -synctex=1",
+                vec!["-shell-escape".to_string(), "-synctex=1".to_string()],
+            ),
+        ];
+        let current_args = self.project.args.join(" ");
+
+        let row = |label: &str, value: String, action: ProjectAction| {
+            div()
+                .id(gpui::ElementId::Name(format!("project-{label}").into()))
+                .flex()
+                .flex_row()
+                .justify_between()
+                .gap(px(16.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(rgb(tokens.border))
+                .hover(|row| row.bg(rgb(tokens.panel2)))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(tokens.muted))
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(rgb(tokens.text))
+                        .child(value),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.cycle_project_setting(action.clone(), cx);
+                    }),
+                )
+        };
+
+        deferred(
+            anchored()
+                .position_mode(gpui::AnchoredPositionMode::Window)
+                .position(point(px(0.0), px(0.0)))
+                .child(
+                    div()
+                        .w(px(width))
+                        .h(px(height))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::rgba(0x0b0b0dcc))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.project_sheet = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(460.0))
+                                .flex()
+                                .flex_col()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(rgb(tokens.border))
+                                .bg(rgb(tokens.panel))
+                                .shadow_lg()
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(10.0))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(tokens.muted))
+                                        .child("PROJECT SETTINGS"),
+                                )
+                                .child(row(
+                                    "Main document",
+                                    current_document,
+                                    ProjectAction::Document,
+                                ))
+                                .child(row(
+                                    "Engine",
+                                    self.project.engine.clone(),
+                                    ProjectAction::Engine,
+                                ))
+                                .child(row(
+                                    "Arguments",
+                                    if current_args.is_empty() {
+                                        "none".to_string()
+                                    } else {
+                                        current_args
+                                    },
+                                    ProjectAction::Args,
+                                ))
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(tokens.muted))
+                                        .child(
+                                            "Click a row to change it. Saved in .latexpad/project.",
+                                        ),
+                                )
+                                .children({
+                                    // Keep the engine list and the presets alive for
+                                    // the click handlers above.
+                                    let _ = (&engines, &arg_presets);
+                                    None::<gpui::AnyElement>
+                                }),
+                        ),
+                ),
+        )
+    }
+
+    /// Step a project setting to its next value and save.
+    fn cycle_project_setting(&mut self, action: ProjectAction, cx: &mut Context<Self>) {
+        let engines = [
+            "auto",
+            "tectonic",
+            "latexmk",
+            "latexmk-xelatex",
+            "latexmk-lualatex",
+        ];
+        let presets: [(&str, Vec<String>); 4] = [
+            ("none", Vec::new()),
+            ("-shell-escape", vec!["-shell-escape".to_string()]),
+            ("-synctex=1", vec!["-synctex=1".to_string()]),
+            (
+                "-shell-escape -synctex=1",
+                vec!["-shell-escape".to_string(), "-synctex=1".to_string()],
+            ),
+        ];
+        match action {
+            ProjectAction::Engine => {
+                let index = engines
+                    .iter()
+                    .position(|engine| *engine == self.project.engine)
+                    .unwrap_or(0);
+                self.project.engine = engines[(index + 1) % engines.len()].to_string();
+            }
+            ProjectAction::Args => {
+                let current = self.project.args.join(" ");
+                let index = presets
+                    .iter()
+                    .position(|(_, args)| args.join(" ") == current)
+                    .unwrap_or(0);
+                self.project.args = presets[(index + 1) % presets.len()].1.clone();
+            }
+            ProjectAction::Document => {
+                let documents: Vec<std::path::PathBuf> = self
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.is_document())
+                    .map(|entry| entry.path.clone())
+                    .collect();
+                if documents.is_empty() {
+                    return;
+                }
+                let root = self.root.clone();
+                let current = self
+                    .project
+                    .main_document_path(&root.clone().unwrap_or_default())
+                    .or_else(|| self.main_document.clone());
+                let index = documents
+                    .iter()
+                    .position(|path| Some(path) == current.as_ref())
+                    .map(|index| (index + 1) % documents.len())
+                    .unwrap_or(0);
+                let chosen = documents[index].clone();
+                self.project.main_document = root.and_then(|root| {
+                    chosen
+                        .strip_prefix(&root)
+                        .ok()
+                        .map(|rel| rel.to_string_lossy().into_owned())
+                });
+                self.main_document = Some(chosen.clone());
+            }
+        }
+        if let Some(root) = self.root.clone() {
+            if let Err(error) = self.project.save(&root) {
+                self.status =
+                    SharedString::from(format!("Could not save project settings: {error}"));
+            }
+        }
+        cx.notify();
     }
 
     /// The word-count sheet: selection, section, document.
@@ -3445,7 +3730,6 @@ impl Latexpad {
     fn run_context_action(&mut self, action: ContextAction, cx: &mut Context<Self>) {
         self.context_menu = None;
         match action {
-            ContextAction::Command(id) => self.run_command(id, cx),
             ContextAction::CloseTab(index) => self.close_tab(index, cx),
             ContextAction::CloseOtherTabs(index) => {
                 // Backwards, so the indices of the tabs still to remove stay valid.
@@ -4174,7 +4458,8 @@ impl Latexpad {
                                     cx.listener({
                                         let target = target.clone();
                                         move |this, _event, _window, cx| {
-                                            if this.buffer.as_ref().map(|b| &b.path) != Some(&target)
+                                            if this.buffer.as_ref().map(|b| &b.path)
+                                                != Some(&target)
                                             {
                                                 this.open_document(target.clone(), cx);
                                             }
@@ -4186,17 +4471,20 @@ impl Latexpad {
                                     cx.listener({
                                         let target = target.clone();
                                         move |this, event, _window, cx| {
-                                        let path = target.clone();
-                                        let items = vec![
-                                            ("Open", ContextAction::OpenPath(path.clone())),
-                                            (
-                                                "Compile this file",
-                                                ContextAction::CompilePath(path.clone()),
-                                            ),
-                                            ("Copy Path", ContextAction::CopyPath(path.clone())),
-                                            ("Reveal in Files", ContextAction::Reveal(path)),
-                                        ];
-                                        this.open_context_menu(event, items, cx);
+                                            let path = target.clone();
+                                            let items = vec![
+                                                ("Open", ContextAction::OpenPath(path.clone())),
+                                                (
+                                                    "Compile this file",
+                                                    ContextAction::CompilePath(path.clone()),
+                                                ),
+                                                (
+                                                    "Copy Path",
+                                                    ContextAction::CopyPath(path.clone()),
+                                                ),
+                                                ("Reveal in Files", ContextAction::Reveal(path)),
+                                            ];
+                                            this.open_context_menu(event, items, cx);
                                         }
                                     }),
                                 )
