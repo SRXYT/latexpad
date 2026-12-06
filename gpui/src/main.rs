@@ -2036,6 +2036,18 @@ impl Render for Latexpad {
                         let row = row.on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                                // A click log for the times a click does not land
+                                // where the pointer is: the numbers say which
+                                // half of it (row, origin or advance) is wrong.
+                                if std::env::var_os("LATEXPAD_CLICKLOG").is_some() {
+                                    eprintln!(
+                                        "CLICK row={ix} x={} y={} origin={:?} advance={}",
+                                        f32::from(event.position.x),
+                                        f32::from(event.position.y),
+                                        this.text_origin.get(),
+                                        this.char_advance.get()
+                                    );
+                                }
                                 this.place_caret(ix, f32::from(event.position.x), cx);
                             }),
                         );
