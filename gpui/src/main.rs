@@ -822,6 +822,74 @@ impl Latexpad {
     }
 }
 
+impl Latexpad {
+    /// A second, read-only view of the same document.
+    ///
+    /// Deliberately simpler than the main pane: no caret and no selection tint,
+    /// because there is one caret and showing it twice would be a lie about
+    /// where typing goes. What it does have is its own scroll handle, so an
+    /// author can keep the preamble in view while working on the body.
+    fn split_pane(&self) -> gpui::AnyElement {
+        let tokens = self.tokens;
+        let syntax = self.theme.syntax;
+        let Some(buffer) = self.buffer.as_ref() else {
+            return div().into_any_element();
+        };
+        let lines: Vec<(usize, String)> = self
+            .visible
+            .iter()
+            .map(|line| (*line, buffer.line(*line).to_string()))
+            .collect();
+        let items = lines.clone();
+        uniform_list(
+            "source-split",
+            lines.len(),
+            move |range: std::ops::Range<usize>, _window, _cx| {
+                let mut rows = Vec::with_capacity(range.len());
+                for ix in range {
+                    let Some((number, text)) = items.get(ix) else {
+                        continue;
+                    };
+                    let mut spans = div().flex().flex_row().flex_1().overflow_hidden();
+                    for span in highlight::spans(text) {
+                        let colour = match span.kind {
+                            Kind::Text => tokens.text,
+                            Kind::Command => syntax.keyword,
+                            Kind::Comment => syntax.comment,
+                            Kind::Math => syntax.atom,
+                        };
+                        if span.end > span.start {
+                            spans = spans.child(source_text(&text[span.start..span.end], colour));
+                        }
+                    }
+                    rows.push(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .h(px(ROW_H))
+                            .items_center()
+                            .gap_3()
+                            .pr_3()
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .pl_3()
+                                    .text_right()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(tokens.muted))
+                                    .child(format!("{}", number + 1)),
+                            )
+                            .child(spans),
+                    );
+                }
+                rows
+            },
+        )
+        .flex_1()
+        .into_any_element()
+    }
+}
+
 impl Render for Latexpad {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.focus.is_focused(window) {
@@ -1084,7 +1152,24 @@ impl Render for Latexpad {
                                 }),
                         ),
                 )
-                .child(list)
+                .child(if self.split {
+                    // Two independent scroll positions, one rule between them.
+                    // The lists are direct flex children: wrapping them in a div
+                    // with `h_full` makes their height circular and they resolve
+                    // to zero, which paints an empty editor.
+                    let second = self.split_pane();
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .overflow_hidden()
+                        .child(list)
+                        .child(div().w(px(1.0)).bg(rgb(tokens.border)))
+                        .child(second)
+                        .into_any_element()
+                } else {
+                    list.into_any_element()
+                })
                 .when(!self.problems.problems.is_empty(), |column| {
                     column.child(self.problems_strip())
                 })
@@ -1887,7 +1972,8 @@ impl Latexpad {
                 self.persist();
                 cx.notify();
             }
-            "split.toggle" => {
+            // The menu says "editor.split"; both ids mean the same toggle.
+            "editor.split" | "split.toggle" => {
                 self.split = !self.split;
                 self.persist();
                 cx.notify();
