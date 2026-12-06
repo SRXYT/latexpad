@@ -7,10 +7,16 @@
 //! here is a placeholder that has to be thrown away — each surface below is
 //! where its lane plugs in.
 
+// Leaves that are being written in parallel: pure logic with their own tests,
+// declared here so they are compiled and checked before the view adopts them.
+#[allow(dead_code)]
+mod completions;
 mod editor;
 mod highlight;
+mod palette;
 mod panels;
 mod pdf;
+mod synctex_view;
 mod theme;
 mod themes_data;
 mod tree;
@@ -84,6 +90,11 @@ struct Latexpad {
     pages: u32,
     /// The rendered first page, once a compile has produced one.
     preview: Option<pdf::RenderedPage>,
+    /// Where that page came from, so a zoom can re-rasterise it.
+    pdf_path: Option<PathBuf>,
+    /// Bumped per zoom step; a render whose generation is stale is dropped, so
+    /// holding Ctrl+= does not queue ten rasterisations.
+    preview_generation: u64,
     zoom: f32,
     /// First line the source pane last scrolled to. See `follow_cursor`.
     anchor_line: usize,
@@ -128,6 +139,8 @@ impl Latexpad {
             compile_ms: 0,
             pages: 0,
             preview: None,
+            pdf_path: None,
+            preview_generation: 0,
             zoom: 1.0,
             anchor_line: 0,
             display_scale: 1.0,
@@ -242,6 +255,7 @@ impl Latexpad {
                         this.engine = SharedString::from(output.engine.clone());
                         this.pages = output.pdf.as_deref().map(count_pages).unwrap_or(0).max(1);
                         if let Some(path) = output.pdf_path.clone() {
+                            this.pdf_path = Some(path.clone());
                             this.render_preview(path, cx);
                         }
                         this.status = SharedString::from(if output.ok {
@@ -324,8 +338,33 @@ impl Latexpad {
             .join(latexpad_core::compiler::BUILD_DIR)
             .join(format!("{}.pdf", stem.to_string_lossy()));
         if pdf.is_file() {
+            self.pdf_path = Some(pdf.clone());
             self.render_preview(pdf, cx);
         }
+    }
+
+    /// Re-rasterise after a zoom step, once the user stops pressing.
+    ///
+    /// Each call bumps a generation; the render that finally runs is the one
+    /// whose generation still matches, so holding Ctrl+= rasterises once rather
+    /// than once per keypress.
+    fn schedule_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.pdf_path.clone() else {
+            return;
+        };
+        self.preview_generation += 1;
+        let generation = self.preview_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(140))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.preview_generation == generation {
+                    this.render_preview(path, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Rasterise page 1 for the preview pane.
@@ -422,6 +461,7 @@ impl Render for Latexpad {
                     };
                     let selection = buffer.selection();
                     let cursor_line = buffer.cursor.line;
+                    let caret_col = buffer.cursor.col;
 
                     for ix in range {
                         let line = buffer.line(ix);
@@ -453,24 +493,40 @@ impl Render for Latexpad {
 
                         // One child per coloured span, back to back: monospace
                         // means the runs join without drifting.
+                        //
+                        // The caret is drawn the same way — a 1.5 px bar spliced
+                        // into the run at the caret's byte offset. Splitting the
+                        // span instead of measuring text keeps the caret exact
+                        // for any font, and costs one extra element on one row.
                         let mut spans = div().flex().flex_row().flex_1().overflow_hidden();
+                        let mut caret_drawn = false;
+                        let is_caret_line = ix == cursor_line;
                         for span in highlight::spans(line) {
-                            let text = line[span.start..span.end].to_string();
                             let color = match span.kind {
                                 Kind::Text => tokens.text,
                                 Kind::Command => this.theme.syntax.keyword,
                                 Kind::Comment => this.theme.syntax.comment,
                                 Kind::Math => this.theme.syntax.atom,
                             };
-                            spans = spans.child(
-                                div()
-                                    .font_family(MONO)
-                                    .text_size(px(13.0))
-                                    .text_color(rgb(color))
-                                    .child(text),
-                            );
+                            let (from, to) = (span.start, span.end);
+                            if is_caret_line && !caret_drawn && caret_col >= from && caret_col <= to
+                            {
+                                if caret_col > from {
+                                    spans = spans.child(source_text(&line[from..caret_col], color));
+                                }
+                                spans = spans.child(caret_bar(tokens));
+                                if caret_col < to {
+                                    spans = spans.child(source_text(&line[caret_col..to], color));
+                                }
+                                caret_drawn = true;
+                            } else if to > from {
+                                spans = spans.child(source_text(&line[from..to], color));
+                            }
                         }
-                        if line.is_empty() {
+                        if is_caret_line && !caret_drawn {
+                            // An empty line, or a caret past the last span.
+                            spans = spans.child(caret_bar(tokens));
+                        } else if line.is_empty() {
                             spans = spans.child(div().h(px(ROW_H)).child(" "));
                         }
                         rows.push(row.child(spans));
@@ -944,10 +1000,12 @@ impl Latexpad {
                 }
                 "=" | "plus" => {
                     self.zoom = (self.zoom * 1.1).min(4.0);
+                    self.schedule_preview(cx);
                     cx.notify();
                 }
                 "-" => {
                     self.zoom = (self.zoom / 1.1).max(0.25);
+                    self.schedule_preview(cx);
                     cx.notify();
                 }
                 "z" => {
@@ -1011,6 +1069,21 @@ impl Latexpad {
         }
         self.follow_cursor();
     }
+}
+
+/// One run of source text, in the editor's monospace font.
+fn source_text(text: &str, color: u32) -> impl IntoElement {
+    div()
+        .font_family(MONO)
+        .text_size(px(13.0))
+        .text_color(rgb(color))
+        .child(text.to_string())
+}
+
+/// The caret: a bar the height of a row's text, drawn inside the run so its
+/// position needs no text measurement (see the row builder in `render`).
+fn caret_bar(tokens: ThemeTokens) -> impl IntoElement {
+    div().w(px(1.5)).h(px(15.0)).bg(rgb(tokens.accent))
 }
 
 /// Page count before the first render, read from the PDF bytes: `/Type /Page`
