@@ -101,6 +101,12 @@ body {
 body.maximized #app {
   border-radius: 0;
 }
+body.maximized .titlebar,
+body.maximized .window-controls,
+body.maximized .window-btn.close,
+body.maximized .statusbar {
+  border-radius: 0;
+}
 
 /*
  * While the window itself is being resized, the surface is square.
@@ -112,6 +118,12 @@ body.maximized #app {
  * last resize event — and the repaint gets to be a plain rectangle.
  */
 body.resizing-window #app {
+  border-radius: 0;
+}
+body.resizing-window .titlebar,
+body.resizing-window .window-controls,
+body.resizing-window .window-btn.close,
+body.resizing-window .statusbar {
   border-radius: 0;
 }
 
@@ -678,6 +690,8 @@ body.resizing-row * {
   background: var(--panel);
   color: var(--text);
   font-size: 12px;
+  border-bottom-left-radius: var(--window-radius);
+  border-bottom-right-radius: var(--window-radius);
 }
 
 .status-text {
@@ -2206,6 +2220,11 @@ body.resizing-row * {
   flex: 0 0 34px;
   background: var(--panel);
   border-bottom: 1px solid var(--border);
+  /* WebKitGTK does not reliably clip a promoted child layer (the close
+     button's hover background) to #app's rounded corner, so the top strip
+     paints its own corner — and the close button paints its own. */
+  border-top-left-radius: var(--window-radius);
+  border-top-right-radius: var(--window-radius);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -2220,6 +2239,8 @@ body.resizing-row * {
   right: 0;
   display: flex;
   height: 100%;
+  border-top-right-radius: var(--window-radius);
+  overflow: hidden;
 }
 .window-btn {
   width: 38px;
@@ -2250,6 +2271,11 @@ body.resizing-row * {
   /* The window colour, not a fixed white: themes whose error tint is pale
      (Dracula's #ff5555, the dark default's #ff8a80) need dark text on it. */
   color: var(--bg);
+}
+/* The hover fill is a promoted layer in this webview and escapes the parent
+   clip, so it carries the window corner itself. */
+.window-btn.close {
+  border-top-right-radius: var(--window-radius);
 }
 
 /* The window has no native frame (decorations: false), so these invisible
