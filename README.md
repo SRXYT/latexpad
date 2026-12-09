@@ -86,8 +86,9 @@ latexpad is pre-1.0. The core is tested; the interface may still change.
 ## Support
 
 If latexpad saves you an afternoon, you can
-[buy me a Ko-fi](https://ko-fi.com/srxyt). One-off, no account, no
-subscription — and nothing in the app is gated behind it.
+[buy me a Ko-fi](https://ko-fi.com/srxyt) or
+[sponsor me on GitHub](https://github.com/sponsors/SRXYT). Nothing in the app is
+gated behind either.
 
 ## License
 
