@@ -83,6 +83,12 @@ latexpad is pre-1.0. The core is tested; the interface may still change.
 - One main document per project; chapters compile through their parent.
 - Grammar checking debounces 700 ms.
 
+## Support
+
+If latexpad saves you an afternoon, you can
+[buy me a coffee on Ko-fi](https://ko-fi.com/srxyt). One-off, no account, no
+subscription — and nothing in the app is gated behind it.
+
 ## License
 
 MIT.
