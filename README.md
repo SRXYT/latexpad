@@ -98,4 +98,4 @@ gated behind either.
 
 ## License
 
-MIT.
+[MIT](LICENSE).
