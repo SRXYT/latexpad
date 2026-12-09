@@ -405,6 +405,13 @@ let lintSeq = 0;
  *  does not look like the user typing (which would mark it dirty). */
 let applyingText = false;
 
+/** True once boot() has finished. The global error hooks exist to surface
+ *  *startup* failures; after boot they must not repaint the status bar. */
+let booted = false;
+/** Set while the window is closing, so IPC rejected by the dying webview is
+ *  not reported as a startup error on the last frame. */
+let appClosing = false;
+
 // ---------------------------------------------------------------- helpers
 
 const activeDoc = (): Doc | undefined => state.docs.find((d) => d.path === state.activePath);
@@ -465,6 +472,9 @@ async function restoreWindowState(): Promise<void> {
   await appWindow.onMoved(persist);
   let allowClose = false;
   await appWindow.onCloseRequested(async (event) => {
+    // From here on the webview may be destroyed mid-await; late rejections
+    // must not be mistaken for a boot failure.
+    appClosing = true;
     // Closing the window is the same data-loss risk as closing a tab, and the
     // one place the user is most likely to hit it. Ask once, then close.
     if (!allowClose) {
@@ -477,7 +487,10 @@ async function restoreWindowState(): Promise<void> {
           `Discard unsaved changes in ${names} and quit?`,
           "Discard and quit",
         );
-        if (!discard) return;
+        if (!discard) {
+          appClosing = false;
+          return;
+        }
         allowClose = true;
         await invoke("window_state_persist").catch(() => {});
         await appWindow.close();
@@ -3727,6 +3740,13 @@ window.addEventListener("blur", () => {
   if (secondPath && docFor(secondPath)?.dirty) void savePath(secondPath, { autoCompile: false });
 });
 
+// The webview can also be torn down without the close-request path (window
+// manager, OS shutdown). Anything rejected after this point is teardown, not a
+// startup failure.
+window.addEventListener("pagehide", () => {
+  appClosing = true;
+});
+
 
 async function boot(): Promise<void> {
   // A boot failure used to be invisible in release builds (no inspector, and the
@@ -3734,6 +3754,10 @@ async function boot(): Promise<void> {
   // also as a box, since that is where the detail is wanted.
   const reportBootError = (message: string): void => {
     console.error("latexpad boot error:", message);
+    // A rejected invoke after boot, or while the webview is being torn down
+    // on close, is not a startup failure — and painting "Startup error" on
+    // the closing frame was exactly what users saw.
+    if (booted || appClosing) return;
     const status = document.getElementById("status");
     if (status) status.textContent = "Startup error — see console";
     if (import.meta.env.DEV) {
@@ -4075,6 +4099,9 @@ async function boot(): Promise<void> {
   );
   await restoreWindowState();
 
+  // Boot is done: from here on, unhandled rejections are runtime noise (the
+  // console still records them), not startup failures.
+  booted = true;
   await runDebugHarness();
 }
 
