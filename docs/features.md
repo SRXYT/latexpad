@@ -128,7 +128,7 @@ clicking one applies it immediately and remembers it.
 | Light · Dark | The two originals, still borrowing the desktop accent |
 | One Dark · Dracula · Nord · Gruvbox Dark · Tokyo Night · Catppuccin Mocha | The dark palettes people ask for by name |
 | Monokai · Rosé Pine · Synthwave '84 · Cyberpunk | The vibrant set: hot pink, rose, neon and vermilion accents |
-| Solarized Light · Solarized Dark | Schoonover's pair |
+| Solarized Light · Solarized Dark | Ethan Schoonover's light/dark pair |
 | GitHub Light · Gruvbox Light | Two light palettes, the second with the classic red accent |
 
 There is no "follow the desktop" entry: a theme is a choice the user made, and
@@ -138,8 +138,8 @@ falls back to the first theme rather than leaving the window unpainted.
 
 Contrast is measured, not assumed: `uiprobe` computes WCAG ratios from the
 tokens for every theme and the five added above all clear AA for body text and
-for text on the accent (Solarized's pair sit at 3.7:1 on the accent by design,
-which is why they are reported rather than "fixed").
+for text on the accent (Solarized's light and dark palettes sit at 3.7:1 on the
+accent by design, which is why they are reported rather than "fixed").
 
 A theme is 13 chrome colours **plus** 7 syntax colours, and the same palette paints the editor:
 choosing Dracula no longer leaves the light theme's magenta keywords behind (the old build did
