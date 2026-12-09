@@ -80,10 +80,15 @@ case "${1:-}" in
         fetch "$BASE/$intel" "$TMP/$intel" "$SHA_MAC_INTEL"
         tar xzf "$TMP/$arm" -C "$TMP/arm"
         tar xzf "$TMP/$intel" -C "$TMP/intel"
+        # A universal build compiles both architectures separately, and each
+        # cargo build script asks for the sidecar named after its own triple.
+        # The lipo'd file is what the bundler then puts in the .app.
+        install -m 755 "$TMP/arm/tectonic" "$DEST/latexpad-tectonic-aarch64-apple-darwin"
+        install -m 755 "$TMP/intel/tectonic" "$DEST/latexpad-tectonic-x86_64-apple-darwin"
         lipo -create -output "$DEST/latexpad-tectonic-universal-apple-darwin" \
             "$TMP/arm/tectonic" "$TMP/intel/tectonic"
         chmod 755 "$DEST/latexpad-tectonic-universal-apple-darwin"
-        echo "installed $DEST/latexpad-tectonic-universal-apple-darwin"
+        echo "installed $DEST/latexpad-tectonic-{aarch64,x86_64,universal}-apple-darwin"
         ;;
     *)
         echo "usage: $0 {linux|windows|macos-universal}" >&2
