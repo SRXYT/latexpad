@@ -3801,11 +3801,9 @@ async function boot(): Promise<void> {
 
   sidebar = mountSidebar(ui.tree, {
     onOpen: (path) => {
-      // Only types the editor and linter understand can be opened as documents.
-      if (!/\.(tex|bib|sty|cls)$/i.test(path)) {
-        setStatus("Only .tex, .bib, .sty and .cls files open in the editor");
-        return;
-      }
+      // Every row goes through openDocument: it picks the text loader or the
+      // read-only preview from the extension. An extension filter here made
+      // images and PDFs unreachable from the tree.
       void openDocument(path);
     },
     onToggle: (path) => {
@@ -6241,22 +6239,38 @@ async function runDebugHarness(): Promise<void> {
       if (row) void openDocument(row.path);
     }, 1500);
   }
-  // `previewprobe:<file>`: open the project's first image, PDF and unknown file
-  // through the real tree path and report what the read-only pane rendered.
+  // `previewprobe:<file>`: click the project's first image, PDF and unknown
+  // file in the tree and report what the read-only pane rendered. Clicking the
+  // row (not calling openDocument directly) is the point: the tree handler is
+  // what decides whether a non-text file can be opened at all.
   const previewProbe = flagValue("previewprobe");
   if (previewProbe !== null) {
     void (async () => {
       const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
       const report: Record<string, unknown> = { error: null };
+      // Returns true when a real tree row was clicked, false when the row was
+      // hidden (collapsed folder) and the file had to be opened directly.
+      const openViaTree = async (path: string): Promise<boolean> => {
+        const row = [...ui.tree.querySelectorAll<HTMLElement>(".tree-row.file")].find(
+          (el) => el.title === path,
+        );
+        if (row) {
+          row.click();
+          return true;
+        }
+        await openDocument(path);
+        return false;
+      };
       try {
         await pause(1800);
         const image = state.tree.find((row) => !row.is_dir && /\.(png|jpe?g|gif|webp|svg)$/i.test(row.name));
         if (image) {
-          await openDocument(image.path);
+          const clicked = await openViaTree(image.path);
           await pause(1200);
           const element = ui.filePreview.querySelector<HTMLImageElement>("img");
           report.image = {
             name: image.name,
+            clicked,
             shown: Boolean(element),
             natural: element ? [element.naturalWidth, element.naturalHeight] : null,
             editorHidden: ui.editorHost.hidden,
@@ -6264,29 +6278,32 @@ async function runDebugHarness(): Promise<void> {
         }
         const pdf = state.tree.find((row) => !row.is_dir && /\.pdf$/i.test(row.name));
         if (pdf) {
-          await openDocument(pdf.path);
+          const clicked = await openViaTree(pdf.path);
           await pause(2500);
           report.pdf = {
             name: pdf.name,
+            clicked,
             canvases: ui.filePreview.querySelectorAll("canvas").length,
             editorHidden: ui.editorHost.hidden,
           };
         }
         const other = state.tree.find((row) => !row.is_dir && /\.(blg|bcf)$/i.test(row.name));
         if (other) {
-          await openDocument(other.path);
+          const clicked = await openViaTree(other.path);
           await pause(700);
           report.other = {
             name: other.name,
+            clicked,
             card: Boolean(ui.filePreview.querySelector(".preview-card")),
           };
         }
         // Back to text: the editor must reappear and the pane must go away.
         const text = state.tree.find((row) => !row.is_dir && /\.tex$/i.test(row.name));
         if (text) {
-          await openDocument(text.path);
+          const clicked = await openViaTree(text.path);
           await pause(600);
           report.backToText = {
+            clicked,
             previewHidden: ui.filePreview.hidden,
             editorVisible: !ui.editorHost.hidden,
           };

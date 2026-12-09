@@ -263,7 +263,7 @@ bar, because a click overwrites the status bar.
 | --- | --- |
 | `compile` | Compile and render on startup |
 | `enterkey:<file>` | Press Ctrl+Enter in the editor and report whether it compiled (and did not insert a newline) |
-| `previewprobe:<file>` | Open the first image, PDF and unknown file; report what the read-only pane rendered and that a `.tex` brings the editor back |
+| `previewprobe:<file>` | Click the first image, PDF and unknown file in the tree; report that the row was clicked, what the read-only pane rendered, and that a `.tex` brings the editor back |
 | `open:<name>` | Open a project file by name on startup (for screenshots of the image/PDF preview) |
 | `dark` / `light` | Force a theme |
 | `theme:<id>` | Apply a palette by id (`theme:dracula`), for screenshots |
