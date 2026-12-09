@@ -40,3 +40,6 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Bundled Tectonic sidecar (fetched by scripts/fetch-tectonic.sh)
+tauri/src-tauri/binaries/

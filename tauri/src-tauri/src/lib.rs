@@ -862,6 +862,13 @@ pub fn run() {
                 init_dictionary(&app.state::<AppState>(), dir.join("dictionary.txt"));
             }
 
+            // The installer carries Tectonic as a sidecar. Register it before
+            // the first compile: the resolver returns the path whether or not
+            // the file exists, and the core ignores a missing one (dev builds).
+            if let Ok(path) = app.path().resolve_external_bin("latexpad-tectonic") {
+                latexpad_core::compiler::set_bundled_tectonic(path);
+            }
+
             std::thread::spawn(|| {
                 let _ = latexpad_core::latex_lint::lint_latex("Warm the dictionary up.");
             });

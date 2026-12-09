@@ -20,8 +20,9 @@ account, no queue, no upload.
 
 ## What it does
 
-- **The page beside the text.** Compiles with Tectonic or latexmk; the PDF sits
-  in the right-hand pane and rebuilds shortly after you stop typing.
+- **The page beside the text.** Compiles with the Tectonic engine the installer
+  ships with — or your own Tectonic / latexmk — and the PDF sits in the
+  right-hand pane, rebuilding shortly after you stop typing.
 - **Both directions.** `Ctrl+L` scrolls the PDF to the cursor line; double-click
   a word in the PDF and the editor selects that exact word.
 - **Spelling and grammar that skip LaTeX.** Checked on the machine; commands,
@@ -38,10 +39,12 @@ account, no queue, no upload.
 | --- | --- |
 | Build | Rust 1.88+, Node 20+ and `pnpm` |
 | Runtime (Linux) | `webkit2gtk-4.1`, `librsvg2`, `libayatana-appindicator3` |
-| LaTeX | **Tectonic** (recommended) or `latexmk` from TeX Live / MiKTeX |
+| LaTeX, installers | Nothing: Tectonic is bundled |
+| LaTeX, development | **Tectonic** (recommended) or `latexmk` on `PATH`, or run `scripts/fetch-tectonic.sh` |
 
-Engine lookup order: `LATEXPAD_TECTONIC` / `LATEXPAD_LATEXMK` env var → `PATH` →
-common install locations. The status bar shows what was found.
+Engine lookup order: `LATEXPAD_TECTONIC` / `LATEXPAD_LATEXMK` env var → bundled
+Tectonic → `PATH` → common install locations. The status bar shows what was
+found.
 
 ## Run
 
@@ -54,8 +57,11 @@ pnpm tauri build --debug --no-bundle # debug binary, no installer
 ```
 
 `pnpm tauri build` produces release bundles in `target/release/bundle/` (deb,
-rpm, AppImage, pacman); see [Shipping](docs/development.md#shipping) for what
-those builds disable.
+rpm, AppImage, pacman). Those bundles carry a Tectonic sidecar, so fetch it
+first: `scripts/fetch-tectonic.sh linux` (or `windows` / `macos-universal`).
+Without it the bundler reports the missing file; `tauri dev` and debug builds
+fall back to the engine on `PATH`. See
+[Shipping](docs/development.md#shipping) for what those builds disable.
 
 The app takes an optional folder argument; without one it opens an empty
 workspace with **Open folder** in the File menu.

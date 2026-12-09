@@ -6054,6 +6054,10 @@ async function runCompileProbe(outputPath: string): Promise<void> {
       chipTag: ui.compileStatus.tagName,
     };
 
+    // Which binary the footer would name — proves the bundled sidecar wins
+    // over anything on PATH, or records the fallback when it is absent.
+    report.engineStatus = await invoke<string>("engine_status").catch(() => null);
+
     // The panel must list what Tectonic said, one row per problem.
     const rows = () =>
       [...ui.problemsList.querySelectorAll<HTMLElement>(".problem-item")].map((row) => ({

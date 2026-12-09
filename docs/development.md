@@ -320,7 +320,14 @@ bar, because a click overwrites the status bar.
 
 ## Shipping
 
-`pnpm tauri build` produces release bundles. Inspection is disabled in three
+`pnpm tauri build` produces release bundles. The installer carries Tectonic as
+a Tauri sidecar: `scripts/fetch-tectonic.sh linux` (or `windows`,
+`macos-universal`) downloads the pinned build into
+`tauri/src-tauri/binaries/`, which is git-ignored. The script verifies the
+upstream SHA-256; the release workflow runs the same steps per runner. Debug
+builds work without it and fall back to `PATH`.
+
+Inspection is disabled in three
 layers, because this is a webview app:
 
 1. `"devtools": false` on the window, and no `devtools` cargo feature.

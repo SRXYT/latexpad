@@ -9,13 +9,39 @@
 //! Engine lookup order:
 //!   1. `LATEXPAD_TECTONIC` / `LATEXPAD_LATEXMK` environment variables
 //!      (absolute path to the binary),
-//!   2. the binary on `PATH` (with `.exe` tried on Windows),
-//!   3. well-known install locations (a small cross-platform nicety).
+//!   2. the Tectonic binary shipped inside the installer, if the desktop shell
+//!      registered one with [`set_bundled_tectonic`],
+//!   3. the binary on `PATH` (with `.exe` tried on Windows),
+//!   4. well-known install locations (a small cross-platform nicety).
+//!
+//! The bundled engine sits before `PATH` on purpose: the app then behaves the
+//! same on every machine that installed it, instead of compiling with whatever
+//! Tectonic happened to be installed later. The environment variable still wins
+//! so a user can point at a different build.
 
 use crate::synctex::SyncTeX;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Instant;
+
+/// Path to the Tectonic binary bundled in the installer, registered once at
+/// startup by the desktop shell.
+///
+/// It lives here, not in the Tauri crate, because engine discovery is core
+/// logic and the tests run without a window. `OnceLock` because the process
+/// has exactly one application bundle; the first registration wins.
+static BUNDLED_TECTONIC: OnceLock<PathBuf> = OnceLock::new();
+
+/// Register the Tectonic binary that shipped with the app.
+///
+/// Ignored when the file is missing (a `tauri dev` build without a fetched
+/// sidecar) so development still falls back to `PATH`.
+pub fn set_bundled_tectonic(path: PathBuf) {
+    if is_executable(&path) {
+        let _ = BUNDLED_TECTONIC.set(path);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineKind {
@@ -163,6 +189,19 @@ fn find_named(name: &str, kind: EngineKind) -> Result<Engine, String> {
         let path = PathBuf::from(p);
         if path.is_file() {
             return Ok(Engine { kind, path });
+        }
+    }
+
+    // The installer's own Tectonic, for the automatic and explicit Tectonic
+    // choices alike. Not consulted for latexmk: there is no bundled latexmk.
+    if kind == EngineKind::Tectonic {
+        if let Some(path) = BUNDLED_TECTONIC.get() {
+            if is_executable(path) {
+                return Ok(Engine {
+                    kind,
+                    path: path.clone(),
+                });
+            }
         }
     }
 
@@ -336,6 +375,23 @@ fn absolute_document(root: &Path) -> Result<PathBuf, String> {
     std::path::absolute(root).map_err(|e| format!("resolve document path: {e}"))
 }
 
+/// Build the engine invocation.
+///
+/// On Windows the app is a GUI binary (`windows_subsystem = "windows"`), and a
+/// GUI process that starts a console program gets a console window unless it
+/// asks for `CREATE_NO_WINDOW` — a black window flashing on every compile.
+fn engine_command(path: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Compile `root` into `<project>/.latexpad/`, returning the PDF bytes and the
 /// parsed SyncTeX index.
 ///
@@ -369,7 +425,7 @@ pub fn compile_with(root: &Path, options: &CompileOptions) -> Result<CompileOutp
     // travels with an imported folder. Everything else is passed through.
     let (extra_args, rejected) = sanitize_extra_args(&options.extra_args);
     let args = engine_args(engine.kind, options.engine, file_name, &outdir, &extra_args);
-    let output = Command::new(&engine.path)
+    let output = engine_command(&engine.path)
         .current_dir(project_dir)
         .args(&args)
         .output()

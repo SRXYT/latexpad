@@ -72,6 +72,34 @@ jobs:
         working-directory: tauri
         run: pnpm install --frozen-lockfile
 
+      # Tectonic ships inside the installer as a Tauri sidecar. Each runner
+      # fetches the pinned build and renames it to the target triple the
+      # bundler expects; both scripts verify the SHA-256 from the release API.
+      - name: Bundle Tectonic (Linux)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: ./scripts/fetch-tectonic.sh linux
+
+      - name: Bundle Tectonic (macOS)
+        if: matrix.platform == 'macos-latest'
+        run: ./scripts/fetch-tectonic.sh macos-universal
+
+      - name: Bundle Tectonic (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "0.17.0"
+          $sha = "F61CE51F0B0ADE1015B7DE7EF368541C5424E9756ECBD0D7AF97D6D48030845F"
+          $url = "https://github.com/tectonic-typesetting/tectonic/releases/download/tectonic%40$version/tectonic-$version-x86_64-pc-windows-msvc.zip"
+          Invoke-WebRequest -Uri $url -OutFile tectonic.zip
+          if ((Get-FileHash tectonic.zip -Algorithm SHA256).Hash -ne $sha) {
+            throw "tectonic checksum mismatch"
+          }
+          Expand-Archive tectonic.zip -DestinationPath tectonic-tmp -Force
+          New-Item -ItemType Directory -Force -Path tauri/src-tauri/binaries | Out-Null
+          $exe = Get-ChildItem tectonic-tmp -Recurse -Filter tectonic.exe | Select-Object -First 1
+          Copy-Item $exe.FullName tauri/src-tauri/binaries/latexpad-tectonic-x86_64-pc-windows-msvc.exe
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
