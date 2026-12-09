@@ -44,6 +44,7 @@ import {
   projectOutline,
   projectTree,
   readDocument,
+  readBinary,
   replaceInProject,
   searchProject,
   removePersonalWord,
@@ -56,6 +57,13 @@ import {
   type SearchHit,
 } from "./api";
 import { createEditor, type Editor, type EditorTheme } from "./editor";
+import {
+  previewKind,
+  renderImage,
+  renderOther,
+  renderPdf,
+  type PreviewKind,
+} from "./filepreview";
 import {
   MATH_SYMBOLS,
   bibEntriesSnapshot,
@@ -84,7 +92,7 @@ import { mountPalette, type PaletteItem } from "./ui/palette";
 import { markActiveResult, renderSearchResults } from "./ui/search";
 import { mountSidebar } from "./ui/sidebar";
 import { renderTabs } from "./ui/tabs";
-import { loadSettings, saveSettings } from "./settings";
+import { loadSettings, saveSettings, SETTINGS_KEY } from "./settings";
 import { describeCompile, parseCompileLog, type CompileIssue, type CompileSummary } from "./compilelog";
 
 const el = <T extends HTMLElement>(id: string): T => {
@@ -125,6 +133,7 @@ const ui = {
   tabs: el<HTMLDivElement>("tabs"),
   emptyState: el<HTMLDivElement>("empty-state"),
   editorHost: el<HTMLDivElement>("editor"),
+  filePreview: el<HTMLDivElement>("file-preview"),
   pdfContainer: el<HTMLDivElement>("pdf-container"),
   grammarPanel: el<HTMLElement>("grammar-panel"),
   grammarResize: el<HTMLElement>("grammar-resize"),
@@ -198,6 +207,8 @@ interface Doc {
   dirty: boolean;
   /** Whether the preview has been built once for this document. */
   previewBuilt: boolean;
+  /** Text is editable; images and PDFs are shown read-only in the same pane. */
+  kind: PreviewKind;
 }
 
 const state = {
@@ -247,6 +258,7 @@ function ensureSecond(): Editor {
         }
       }
       second!.clearHighlight();
+      scheduleAutoCompile();
       scheduleSecondAutosave();
     },
     onCursor: (line) => {
@@ -265,11 +277,20 @@ function ensureSecond(): Editor {
   return second;
 }
 
+/** The view currently holding `path`; the second pane wins when both do. */
+function viewForPath(path: string): Editor | null {
+  if (path === secondPath && second) return second;
+  if (path === state.activePath && path !== secondPath) return editor;
+  return null;
+}
+
 /** Save one document, whichever pane holds it. */
 async function savePath(path: string, options: { autoCompile?: boolean } = {}): Promise<boolean> {
   const doc = docFor(path);
-  if (!doc) return false;
-  const view = path === state.activePath ? editor : path === secondPath ? second : null;
+  // A preview has no buffer to write; Ctrl+S on an image must not create an
+  // empty text file under the image's name.
+  if (!doc || doc.kind !== "text") return false;
+  const view = viewForPath(path);
   const text = view ? view.getText() : doc.text;
   try {
     // Snapshot first so "Version history" has the previous state on disk.
@@ -297,9 +318,13 @@ async function savePath(path: string, options: { autoCompile?: boolean } = {}): 
 /** Files the second pane can hold: every text file in the project. */
 function populateSecondSelect(): void {
   ui.editor2Select.replaceChildren();
-  const candidates = state.tree.filter(
-    (row) => !row.is_dir && /\.(tex|bib|sty|cls|txt)$/i.test(row.name),
-  );
+  const candidates = state.tree.filter((row) => {
+    if (row.is_dir || !/\.(tex|bib|sty|cls|txt)$/i.test(row.name)) return false;
+    // The split exists to show a *different* document. Offering the active one
+    // let both panes hold the same path, and a save then wrote the first pane's
+    // text over whatever had been typed in the second.
+    return row.path !== state.activePath;
+  });
   for (const row of candidates) {
     const option = document.createElement("option");
     option.value = row.path;
@@ -311,13 +336,18 @@ function populateSecondSelect(): void {
 }
 
 async function openInSecond(path: string): Promise<void> {
+  if (path === state.activePath) {
+    setStatus("That document is already in the main pane");
+    return;
+  }
   const view = ensureSecond();
   let doc = docFor(path);
   if (!doc) {
     try {
       const text = await readDocument(path);
-      doc = { path, name: baseName(path), text, dirty: false, previewBuilt: false };
-      state.docs.push(doc);
+      // A second open may have added it while this read was in flight.
+      doc = docFor(path) ?? { path, name: baseName(path), text, dirty: false, previewBuilt: false, kind: "text" };
+      if (!docFor(path)) state.docs.push(doc);
       renderTabsUI();
     } catch (error) {
       setStatus(String(error));
@@ -433,7 +463,27 @@ async function restoreWindowState(): Promise<void> {
   };
   await appWindow.onResized(persist);
   await appWindow.onMoved(persist);
-  await appWindow.onCloseRequested(async () => {
+  let allowClose = false;
+  await appWindow.onCloseRequested(async (event) => {
+    // Closing the window is the same data-loss risk as closing a tab, and the
+    // one place the user is most likely to hit it. Ask once, then close.
+    if (!allowClose) {
+      const dirty = state.docs.filter((doc) => doc.dirty);
+      if (dirty.length) {
+        event.preventDefault();
+        const names = dirty.map((doc) => doc.name).join(", ");
+        const discard = await confirmAction(
+          "Unsaved changes",
+          `Discard unsaved changes in ${names} and quit?`,
+          "Discard and quit",
+        );
+        if (!discard) return;
+        allowClose = true;
+        await invoke("window_state_persist").catch(() => {});
+        await appWindow.close();
+        return;
+      }
+    }
     window.clearTimeout(timer);
     await invoke("window_state_persist").catch(() => {});
   });
@@ -663,8 +713,13 @@ function scheduleAutoCompile(): void {
   if (!state.settings.autoCompileOnSave) return;
   window.clearTimeout(autoCompileTimer);
   autoCompileTimer = window.setTimeout(() => {
-    const doc = activeDoc();
-    if (!doc || !isRootDocument(doc.text)) return;
+    // Any dirty root document counts, not just the one on screen: typing in
+    // main.tex and switching to a chapter inside the 900 ms window used to make
+    // the callback look at the fragment and skip the rebuild entirely.
+    const rooted =
+      state.docs.find((doc) => doc.dirty && isRootDocument(doc.text)) ??
+      state.docs.find((doc) => doc.path === state.activePath && isRootDocument(doc.text));
+    if (!rooted) return;
     void compile();
   }, 900);
 }
@@ -708,6 +763,9 @@ function moveTab(path: string, targetPath: string, before: boolean): void {
   }
   state.docs.splice(before ? at : at + 1, 0, doc);
   renderTabsUI();
+  // The tab order is part of the session; without this a reorder was forgotten
+  // on quit and the old order came back on launch.
+  scheduleSessionSave();
 }
 
 function renderTabsUI(): void {
@@ -753,11 +811,19 @@ function applySettings(): void {
   ui.body.dataset.sidebarSide = state.settings.sidebarSide;
   ui.sidebar.classList.toggle("collapsed", !state.settings.sidebarOpen);
   ui.editorHost.style.setProperty("--editor-font-size", `${state.settings.fontSize}px`);
+  ui.editor2Host.style.setProperty("--editor-font-size", `${state.settings.fontSize}px`);
   renderTabsUI();
   // Equation preview is no longer a strip at the bottom of the window: it is a
   // KaTeX tooltip shown while hovering math in the editor.
   editor.setMathHover(state.settings.equationPreview);
   editor.setAutocomplete(state.settings.autoComplete);
+  // The split pane is a second view with its own theme/hover/completion state;
+  // without this a settings change left it on the old palette and font size.
+  if (second) {
+    second.setTheme(editorTheme());
+    second.setMathHover(state.settings.equationPreview);
+    second.setAutocomplete(state.settings.autoComplete);
+  }
   saveSettings(state.settings);
 }
 
@@ -982,7 +1048,38 @@ async function openFolderFlow(): Promise<void> {
 
 /** Open a folder: load its tree, pick a root document and show it. */
 async function loadProject(root: string): Promise<void> {
+  if (root === state.root) return;
+  // Read the new folder before discarding the old one: a path that has since
+  // been deleted must not cost the user the buffers they had open.
+  let tree: TreeEntry[];
   try {
+    tree = await projectTree(root);
+  } catch (error) {
+    setStatus(String(error));
+    return;
+  }
+  const dirty = state.docs.filter((doc) => doc.dirty);
+  if (dirty.length) {
+    const names = dirty.map((doc) => doc.name).join(", ");
+    const discard = await confirmAction(
+      "Switch project",
+      `Discard unsaved changes in ${names}?`,
+      "Discard and switch",
+    );
+    if (!discard) return;
+  }
+  try {
+    // Invalidate an engine run that belongs to the folder being closed: without
+    // this its PDF and error list land in the project that replaces it, and the
+    // new project's first compile is dropped because the slot is still taken.
+    compileToken += 1;
+    compiling = false;
+    compileQueued = false;
+    ui.compileBtn.disabled = false;
+    window.clearTimeout(autoCompileTimer);
+    window.clearTimeout(autosaveTimer);
+    window.clearTimeout(secondAutosaveTimer);
+
     state.root = root;
     state.docs = [];
     state.activePath = null;
@@ -992,12 +1089,29 @@ async function loadProject(root: string): Promise<void> {
     // open — clicking its words would also jump into the new project.
     lastCompile = null;
     lastCompileLog = "";
+    lastPdfPath = null;
+    lastCompilePath = null;
+    compileOverride = null;
+    state.diagnostics = [];
+    // The split belongs to the old folder: its path is no longer in state.docs,
+    // so its editor would keep accepting keystrokes that update nothing.
+    secondPath = null;
+    lastPane = "first";
+    if (second) {
+      applyingText = true;
+      second.setText("");
+      applyingText = false;
+    }
+    ui.editor2Pane.hidden = true;
+    previewSeq += 1;
+    ui.filePreview.hidden = true;
+    ui.filePreview.replaceChildren();
     pdf.clear();
     renderProblems();
     ui.problemsPanel.hidden = true;
     setCompileIndicator("idle");
 
-    state.tree = await projectTree(root);
+    state.tree = tree;
     // Before picking a document: the project decides which one is the root.
     await loadProjectConfig(root);
     // Remembered only once the folder really opened: the picker must not offer
@@ -1052,6 +1166,9 @@ async function firstRootDocument(files: TreeEntry[]): Promise<TreeEntry | null> 
   return null;
 }
 
+/** Loads in flight, keyed by path: two clicks must not create two tabs. */
+const pendingOpens = new Map<string, Promise<void>>();
+
 /** Load a file into a new or existing tab and focus it. */
 async function openDocument(path: string): Promise<void> {
   const existing = state.docs.find((d) => d.path === path);
@@ -1059,13 +1176,83 @@ async function openDocument(path: string): Promise<void> {
     activate(path);
     return;
   }
-
+  // Images and PDFs are opened read-only in the same pane. They never go
+  // through the text loader, which would either fail or produce mojibake.
+  const kind = previewKind(path);
+  if (kind !== "text") {
+    if (!state.root || !path.startsWith(`${state.root}/`)) return;
+    state.docs.push({
+      path,
+      name: baseName(path),
+      text: "",
+      dirty: false,
+      previewBuilt: true,
+      kind,
+    });
+    activate(path);
+    return;
+  }
+  // The existence check and the push sit on either side of an await, so a
+  // double-click on a tree row used to push two Docs for one file and leave a
+  // stale tab behind. Share the first load instead.
+  let load = pendingOpens.get(path);
+  if (!load) {
+    load = (async () => {
+      const text = await readDocument(path);
+      // The folder may have changed while the file was being read.
+      if (!state.root || !path.startsWith(`${state.root}/`)) return;
+      if (state.docs.some((doc) => doc.path === path)) return;
+      state.docs.push({
+        path,
+        name: baseName(path),
+        text,
+        dirty: false,
+        previewBuilt: false,
+        kind: "text",
+      });
+    })();
+    pendingOpens.set(path, load);
+    void load.finally(() => pendingOpens.delete(path));
+  }
   try {
-    const text = await readDocument(path);
-    state.docs.push({ path, name: baseName(path), text, dirty: false, previewBuilt: false });
+    await load;
     activate(path);
   } catch (error) {
     setStatus(String(error));
+  }
+}
+
+/** Latest preview request: a slower image/PDF render must not overwrite it. */
+let previewSeq = 0;
+
+/** Fill the read-only pane for an image, a PDF, or a file with no preview. */
+async function showFilePreview(doc: Doc): Promise<void> {
+  const seq = ++previewSeq;
+  const current = (): boolean => seq === previewSeq && state.activePath === doc.path;
+  const note = (text: string): HTMLElement => {
+    const element = document.createElement("p");
+    element.className = "preview-note";
+    element.textContent = text;
+    return element;
+  };
+
+  ui.filePreview.replaceChildren(note(doc.kind === "pdf" ? "Rendering…" : "Loading…"));
+  try {
+    if (doc.kind === "other") {
+      const size = await pathSize(doc.path).catch(() => null);
+      if (!current()) return;
+      const open = renderOther(ui.filePreview, doc.name, size);
+      open.addEventListener("click", () => {
+        void openPath(doc.path).catch((error) => setStatus(String(error)));
+      });
+      return;
+    }
+    const base64 = await readBinary(doc.path);
+    if (!current()) return;
+    if (doc.kind === "image") renderImage(ui.filePreview, doc.path, base64);
+    else await renderPdf(ui.filePreview, base64, current);
+  } catch (error) {
+    if (current()) ui.filePreview.replaceChildren(note(String(error)));
   }
 }
 
@@ -1085,6 +1272,27 @@ function activate(path: string): void {
 
   state.activePath = path;
   ui.emptyState.hidden = true;
+
+  // A file with no text to edit gets a read-only surface in the same pane; the
+  // editor is hidden rather than given content it cannot save.
+  if (doc.kind !== "text") {
+    ui.editorHost.hidden = true;
+    ui.filePreview.hidden = false;
+    editor.showDiagnostics([]);
+    state.diagnostics = [];
+    renderGrammarPanel();
+    setGrammarIndicator("off");
+    ui.cursorStatus.textContent = "—";
+    renderTabsUI();
+    renderTree();
+    setStatus(`Opened ${doc.name}`);
+    void showFilePreview(doc);
+    return;
+  }
+
+  previewSeq += 1; // an in-flight image/PDF render must not repaint over this
+  ui.filePreview.hidden = true;
+  ui.filePreview.replaceChildren();
   ui.editorHost.hidden = false;
 
   applyingText = true;
@@ -1118,12 +1326,29 @@ async function closeDocument(path: string): Promise<void> {
     (await confirmAction("Close document", `Discard unsaved changes in ${doc.name}?`, "Discard"));
   if (!discard) return;
 
+  // A closed document cannot stay in the second pane: docFor() would return
+  // undefined there and every keystroke would be dropped on the floor.
+  if (path === secondPath) {
+    secondPath = null;
+    lastPane = "first";
+    if (second) {
+      applyingText = true;
+      second.setText("");
+      applyingText = false;
+    }
+    ui.editor2Pane.hidden = true;
+  }
+
   state.docs.splice(index, 1);
+  scheduleSessionSave();
   if (state.activePath === path) {
     const next = state.docs[Math.max(0, index - 1)];
     if (next) activate(next.path);
     else {
       state.activePath = null;
+      previewSeq += 1;
+      ui.filePreview.hidden = true;
+      ui.filePreview.replaceChildren();
       editor.setText("");
       ui.emptyState.hidden = false;
       ui.editorHost.hidden = true;
@@ -1272,7 +1497,11 @@ function renderCompileLog(log: string): void {
 async function openLogLine(file: string, line: number, column?: number): Promise<void> {
   const root = state.root;
   if (!root) return;
-  const path = file.startsWith("/") ? file : `${root}/${file}`;
+  // Engine paths may use backslashes (Windows) and may be absolute or
+  // project-relative; the document layer always wants forward slashes.
+  const normalised = file.replace(/\\/g, "/");
+  const absolute = normalised.startsWith("/") || /^[A-Za-z]:\//.test(normalised);
+  const path = absolute ? normalised : `${root}/${normalised}`;
   await openDocument(path);
   if (state.activePath !== path) return;
   if (column) editor.jumpToLineColumn(line, column);
@@ -1327,8 +1556,16 @@ function renderProblems(): void {
       kind.textContent = severity;
 
       item.append(line, message, kind);
-      const target = issue.line;
-      if (target) item.addEventListener("click", () => editor.jumpToLine(target));
+      // The engine names the file each problem belongs to. Jumping to the line
+      // in whatever tab happens to be active put the caret in the wrong chapter
+      // whenever the main document was compiled from a fragment — the exact
+      // case Ctrl+Enter is for.
+      if (issue.line) {
+        item.addEventListener("click", () => {
+          if (issue.file) void openLogLine(issue.file, issue.line!);
+          else editor.jumpToLine(issue.line!);
+        });
+      }
       return item;
     }),
   );
@@ -1369,30 +1606,41 @@ function showCompileResult(result: CompileResponse): void {
 
 /** One engine run at a time: the button is only one of five ways in. */
 let compiling = false;
+/**
+ * A request that arrived while the engine was busy. Dropping it used to leave
+ * the preview showing the previous text — Ctrl+Enter during an auto-compile did
+ * nothing at all — so one run is remembered and started when the slot frees.
+ */
+let compileQueued = false;
 
 async function compile(): Promise<void> {
-  if (compiling) return;
+  if (compiling) {
+    compileQueued = true;
+    return;
+  }
   const target = compileTarget();
   if (!target) {
     setStatus("Open a document first");
     return;
   }
-  // Save every buffer the engine will read, not just the one on screen: the
-  // main document is often a file the user is not looking at, and compiling a
-  // stale one silently ships yesterday's text.
-  for (const doc of [...state.docs]) {
-    if (!doc.dirty) continue;
-    const saved = await savePath(doc.path, { autoCompile: false });
-    if (!saved) return;
-  }
+  // Claim the slot before the first await: two calls in the same task (a save
+  // and a shortcut) both passed the check when it sat after the save loop.
   compiling = true;
   const token = ++compileToken;
-  lastCompilePath = target;
-
-  setStatus(`Compiling ${baseName(target)}…`);
-  setCompileIndicator("compiling");
   ui.compileBtn.disabled = true;
   try {
+    // Save every buffer the engine will read, not just the one on screen: the
+    // main document is often a file the user is not looking at, and compiling a
+    // stale one silently ships yesterday's text.
+    for (const doc of [...state.docs]) {
+      if (!doc.dirty) continue;
+      const saved = await savePath(doc.path, { autoCompile: false });
+      if (!saved) return;
+    }
+    lastCompilePath = target;
+
+    setStatus(`Compiling ${baseName(target)}…`);
+    setCompileIndicator("compiling");
     const result: CompileResponse = await compileDocument(target, {
       engine: projectConfig.engine,
       extraArgs: projectConfig.extraArgs.split(/\s+/).filter(Boolean),
@@ -1416,16 +1664,25 @@ async function compile(): Promise<void> {
       setCompileIndicator("error", "Compile failed");
     }
   } finally {
-    compiling = false;
-    ui.compileBtn.disabled = false;
+    // A run whose project was closed must not clear the next project's slot.
+    if (token === compileToken) {
+      compiling = false;
+      ui.compileBtn.disabled = false;
+    }
+    if (compileQueued) {
+      compileQueued = false;
+      void compile();
+    }
   }
 }
 
 /** Forward SyncTeX: scroll the PDF to the line the caret is on. */
 async function locate(): Promise<void> {
-  const doc = activeDoc();
+  const view = activeEditor();
+  const path = view === second ? secondPath : state.activePath;
+  const doc = docFor(path);
   if (!doc) return;
-  const line = editor.view.state.doc.lineAt(editor.view.state.selection.main.head).number;
+  const line = view.view.state.doc.lineAt(view.view.state.selection.main.head).number;
   const hit = await syncForward(doc.path, line);
   if (!hit) {
     setStatus("No PDF position for this line — compile first");
@@ -1450,6 +1707,12 @@ function setGrammarIndicator(kind: "checking" | "clean" | "count" | "off", count
 /** Debounce the grammar check so typing does not queue a run per keystroke. */
 function scheduleLint(): void {
   if (!state.activePath) return;
+  // Images and PDFs have no prose to check; leave the indicator off instead of
+  // spinning forever.
+  if (activeDoc()?.kind !== "text") {
+    setGrammarIndicator("off");
+    return;
+  }
   clearTimeout(lintTimer);
   setGrammarIndicator("checking");
   lintTimer = window.setTimeout(() => void runLint(), 700);
@@ -1460,7 +1723,7 @@ function scheduleLint(): void {
  * indicator, panel and squiggles.
  */
 async function runLint(): Promise<void> {
-  if (!state.activePath) return;
+  if (!state.activePath || activeDoc()?.kind !== "text") return;
   const seq = ++lintSeq;
   const path = state.activePath;
   const text = editor.getText();
@@ -1893,7 +2156,7 @@ function showSettings(): void {
 
 function insertMath(): void {
   // Always wrap: with no selection this inserts `$x$` and selects the `x`.
-  editor.wrap("$", "$", "x");
+  activeEditor().wrap("$", "$", "x");
 }
 
 /** Insert text at the caret and (optionally) select a placeholder inside it. */
@@ -1937,17 +2200,18 @@ async function insertFigureFrom(source: string): Promise<void> {
 }
 
 function insertSnippet(text: string, select?: string): void {
-  editor.insert(text, select);
+  activeEditor().insert(text, select);
 }
 
 /** Wrap the selected lines in a list environment. */
 function makeList(environment: "itemize" | "enumerate"): void {
-  const selected = editor.selectionText() || "item";
+  const view = activeEditor();
+  const selected = view.selectionText() || "item";
   const body = selected
     .split("\n")
     .map((line) => `  \\item ${line.trim()}`)
     .join("\n");
-  editor.insert(`\\begin{${environment}}\n${body}\n\\end{${environment}}`);
+  view.insert(`\\begin{${environment}}\n${body}\n\\end{${environment}}`);
 }
 
 /**
@@ -1955,13 +2219,14 @@ function makeList(environment: "itemize" | "enumerate"): void {
  * any existing sectioning command when `command` is null ("Normal").
  */
 function applyParagraphStyle(command: string | null): void {
+  const view = activeEditor();
   if (!command) {
     // "Normal": keep the prose, drop a section wrapper around the selection.
-    const text = editor.selectionText();
-    if (text) editor.insert(text.replace(/^\\(sub)*section\{|\}$/g, ""));
+    const text = view.selectionText();
+    if (text) view.insert(text.replace(/^\\(sub)*section\{|\}$/g, ""));
     return;
   }
-  editor.wrap(`\\${command}{`, "}", "Title");
+  view.wrap(`\\${command}{`, "}", "Title");
 }
 
 const SYMBOLS = MATH_SYMBOLS;
@@ -1978,7 +2243,7 @@ function showSymbols(): void {
       button.title = symbol.latex;
       button.textContent = symbol.glyph;
       button.addEventListener("click", () => {
-        editor.insert(`$${symbol.latex}$`);
+        activeEditor().insert(`$${symbol.latex}$`);
         close();
       });
       grid.append(button);
@@ -2262,14 +2527,19 @@ function chooseTheme(id: string): void {
   state.settings.theme = id;
   applyTheme(id);
   editor?.setTheme(editorTheme());
+  second?.setTheme(editorTheme());
   saveSettings(state.settings);
 }
 
 /** Paint the saved theme before the editor exists. */
 function restoreTheme(): void {
   // Migrate the old standalone key, which only ever held "light" or "dark".
+  // `themeById` falls back to the first palette, so it can never be used to
+  // test whether an id exists — that test was always false and the migration
+  // never ran.
   const legacy = localStorage.getItem("latexpad.theme");
-  if ((legacy === "light" || legacy === "dark") && !themeById(state.settings.theme)) {
+  const known = THEMES.some((theme) => theme.id === state.settings.theme);
+  if ((legacy === "light" || legacy === "dark") && !known) {
     state.settings.theme = `default-${legacy}`;
     localStorage.setItem("latexpad.theme", state.settings.theme);
   }
@@ -2452,7 +2722,8 @@ async function refreshOutline(): Promise<void> {
 /** Send the editor to a heading. */
 async function openOutlineEntry(entry: OutlineEntry): Promise<void> {
   await openDocument(entry.path);
-  editor.jumpToLine(entry.line);
+  const view = viewForPath(entry.path) ?? editor;
+  view.jumpToLine(entry.line);
   markActiveOutline(ui.outlineList, entry.path, entry.line);
   setStatus(`${baseName(entry.path)} · line ${entry.line}`);
 }
@@ -2665,7 +2936,7 @@ async function runSearch(): Promise<void> {
 async function flushDirtyDocuments(): Promise<boolean> {
   for (const doc of state.docs) {
     if (!doc.dirty) continue;
-    const view = doc.path === state.activePath ? editor : doc.path === secondPath ? second : null;
+    const view = viewForPath(doc.path);
     const text = view ? view.getText() : doc.text;
     try {
       await saveDocument(doc.path, text);
@@ -2682,6 +2953,10 @@ async function flushDirtyDocuments(): Promise<boolean> {
 /** Re-read the open documents after something else changed them on disk. */
 async function reloadOpenDocuments(): Promise<void> {
   for (const doc of state.docs) {
+    // A buffer that is dirty now was edited while the rewrite ran; the file on
+    // disk is not the user's text any more, and replacing it would throw those
+    // keystrokes away. Leave it, mark it, and let the user save.
+    if (doc.dirty) continue;
     const fresh = await readDocument(doc.path).catch(() => null);
     if (fresh === null || fresh === doc.text) continue;
     doc.text = fresh;
@@ -2750,9 +3025,12 @@ async function replaceAllMatches(): Promise<void> {
 /** Open the file a result came from and put the caret on the match. */
 async function openSearchHit(hit: SearchHit): Promise<void> {
   await openDocument(hit.path);
-  editor.selectInLine(hit.line, hit.column, hit.length);
+  // The hit may live in the split pane; `activate` focuses that pane without
+  // touching the first editor, so the jump has to go to the same view.
+  const view = viewForPath(hit.path) ?? editor;
+  view.selectInLine(hit.line, hit.column, hit.length);
   markActiveResult(ui.searchResults, hit.path, hit.line);
-  setStatus(`${baseName(hit.path)} \u00b7 line ${hit.line}`);
+  setStatus(`${baseName(hit.path)} · line ${hit.line}`);
 }
 
 /** Re-read the project tree from disk. */
@@ -3398,17 +3676,18 @@ async function printPdf(): Promise<void> {
 // ------------------------------------------------------------ go to line
 
 async function goToLineDialog(): Promise<void> {
-  const lines = editor.view.state.doc.lines;
-  const current = editor.view.state.doc.lineAt(editor.view.state.selection.main.head).number;
-  const value = await promptText("Go to line", `Line (1–${lines})`, String(current), "42");
+  const view = activeEditor();
+  const lines = view.view.state.doc.lines;
+  const current = view.view.state.doc.lineAt(view.view.state.selection.main.head).number;
+  const value = await promptText("Go to line", `Line (1–${lines})`, String(current), "42", "Go");
   if (!value) return;
   const target = Number.parseInt(value, 10);
   if (!Number.isFinite(target) || target < 1) {
     setStatus("Not a line number");
     return;
   }
-  editor.jumpToLine(Math.min(target, lines));
-  editor.focus();
+  view.jumpToLine(Math.min(target, lines));
+  view.focus();
 }
 
 // ------------------------------------------------------- second pane wiring
@@ -3678,6 +3957,12 @@ async function boot(): Promise<void> {
   });
 
   document.addEventListener("keydown", (event) => {
+    // A surface that handled the key already (the editor's keymap, the PDF find
+    // bar, a modal field) consumed it: without this Ctrl+S saved twice and Esc
+    // closed the find bar and then also the panels behind it.
+    if (event.defaultPrevented) return;
+    // An IME is composing: Escape belongs to the candidate window, not to us.
+    if (event.isComposing) return;
     const mod = event.ctrlKey || event.metaKey;
 
     if (event.key === "Escape") {
@@ -3700,6 +3985,11 @@ async function boot(): Promise<void> {
     if (mod && event.key.toLowerCase() === "s") {
       event.preventDefault();
       void saveActive();
+    }
+    // The tab menu has advertised Ctrl+W since it was written; nothing bound it.
+    if (mod && !event.shiftKey && event.key.toLowerCase() === "w") {
+      event.preventDefault();
+      if (state.activePath) void closeDocument(state.activePath);
     }
     if (mod && event.key.toLowerCase() === "o") {
       event.preventDefault();
@@ -4167,7 +4457,7 @@ async function runThemeProbe(outputPath: string): Promise<void> {
       (report.themes as Record<string, unknown>)[id] = {
         ...readBack(),
         settingsId: state.settings.theme,
-        persisted: (localStorage.getItem("latexpad.settings.v3") ?? "").includes(`"theme":"${id}"`),
+        persisted: (localStorage.getItem(SETTINGS_KEY) ?? "").includes(`"theme":"${id}"`),
       };
     }
   } catch (error) {
@@ -4397,6 +4687,7 @@ async function runUiProbe(outputPath: string): Promise<void> {
       const doc = editor.view.state.doc;
       const from = doc.line(1).from;
       const to = doc.line(3).to;
+      const original = [1, 2, 3].map((n) => doc.line(n).text);
       editor.view.dispatch({ selection: { anchor: from, head: to } });
       editor.view.focus();
       editor.view.contentDOM.dispatchEvent(
@@ -4414,7 +4705,9 @@ async function runUiProbe(outputPath: string): Promise<void> {
       const restored = [1, 2, 3].map((n) => editor.view.state.doc.line(n).text);
       report.comment = {
         commented: commented.map((line) => line.trimStart().startsWith("%")),
-        restored: restored.map((line) => line.trimStart().startsWith("%")),
+        // Off must give the original text back byte for byte. Testing for a `%`
+        // prefix here reported the *uncommented* (correct) state as a failure.
+        restored: restored.map((line, i) => line === original[i]),
       };
     });
 
@@ -5906,6 +6199,100 @@ async function runDebugHarness(): Promise<void> {
     }, 1600);
   }
   if (has("compile")) void compile();
+  // `enterkey:<file>`: Ctrl+Enter through the real key path. The stock
+  // CodeMirror keymap binds Mod-Enter to insertBlankLine, so a regression here
+  // shows up as a new line and no compile rather than a silently dead shortcut.
+  const enterValue = flagValue("enterkey");
+  if (enterValue !== null) {
+    void (async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2200));
+      const before = editor.view.state.doc.lines;
+      editor.view.focus();
+      editor.view.contentDOM.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const after = editor.view.state.doc.lines;
+      const report = {
+        linesBefore: before,
+        linesAfter: after,
+        insertedNewline: after > before,
+        label: ui.compileLabel.textContent,
+        status: ui.status.textContent,
+      };
+      await saveDocument(enterValue, JSON.stringify(report, null, 2)).catch(() => {});
+    })();
+  }
+  // `open:<name>`: open a project file by name and leave it on screen, for
+  // screenshots of the preview surfaces (and handy for manual checks).
+  const openValue = flagValue("open");
+  if (openValue !== null) {
+    window.setTimeout(() => {
+      const row = state.tree.find((entry) => !entry.is_dir && entry.name === openValue);
+      if (row) void openDocument(row.path);
+    }, 1500);
+  }
+  // `previewprobe:<file>`: open the project's first image, PDF and unknown file
+  // through the real tree path and report what the read-only pane rendered.
+  const previewProbe = flagValue("previewprobe");
+  if (previewProbe !== null) {
+    void (async () => {
+      const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+      const report: Record<string, unknown> = { error: null };
+      try {
+        await pause(1800);
+        const image = state.tree.find((row) => !row.is_dir && /\.(png|jpe?g|gif|webp|svg)$/i.test(row.name));
+        if (image) {
+          await openDocument(image.path);
+          await pause(1200);
+          const element = ui.filePreview.querySelector<HTMLImageElement>("img");
+          report.image = {
+            name: image.name,
+            shown: Boolean(element),
+            natural: element ? [element.naturalWidth, element.naturalHeight] : null,
+            editorHidden: ui.editorHost.hidden,
+          };
+        }
+        const pdf = state.tree.find((row) => !row.is_dir && /\.pdf$/i.test(row.name));
+        if (pdf) {
+          await openDocument(pdf.path);
+          await pause(2500);
+          report.pdf = {
+            name: pdf.name,
+            canvases: ui.filePreview.querySelectorAll("canvas").length,
+            editorHidden: ui.editorHost.hidden,
+          };
+        }
+        const other = state.tree.find((row) => !row.is_dir && /\.(blg|bcf)$/i.test(row.name));
+        if (other) {
+          await openDocument(other.path);
+          await pause(700);
+          report.other = {
+            name: other.name,
+            card: Boolean(ui.filePreview.querySelector(".preview-card")),
+          };
+        }
+        // Back to text: the editor must reappear and the pane must go away.
+        const text = state.tree.find((row) => !row.is_dir && /\.tex$/i.test(row.name));
+        if (text) {
+          await openDocument(text.path);
+          await pause(600);
+          report.backToText = {
+            previewHidden: ui.filePreview.hidden,
+            editorVisible: !ui.editorHost.hidden,
+          };
+        }
+      } catch (error) {
+        report.error = String(error);
+      }
+      await saveDocument(previewProbe, JSON.stringify(report, null, 2)).catch(() => {});
+    })();
+  }
   if (has("grammar")) setGrammarPanelVisible(true);
   // Theme checks: `light` / `dark` pick the default pair, `theme:<id>` any one.
   if (has("light")) chooseTheme("default-light");

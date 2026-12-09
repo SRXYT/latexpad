@@ -77,11 +77,48 @@ pub fn import_bytes(root: &Path, name: &str, bytes: &[u8]) -> Result<ImportedAss
 }
 
 /// Validate the name, then place the bytes in the first free slot.
+///
+/// Bytes are written to a temporary file in the same directory and renamed into
+/// place, so a disk-full or quota failure cannot leave a truncated figure under
+/// a name the document already points at. The size cap lives here, not only in
+/// `import_file`: the clipboard path reaches this function directly.
 fn store(root: &Path, name: &str, bytes: &[u8]) -> Result<ImportedAsset, String> {
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("Image is too large: {name}"));
+    }
     let (stem, ext) = split_name(name)?;
     let dir = root.join(FIGURES_DIR);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
 
+    // Stage the bytes first.
+    let mut temp = None;
+    for attempt in 0..8u32 {
+        let candidate = dir.join(format!(
+            ".{stem}.{ext}.{}.{attempt}.tmp",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut handle) => {
+                use std::io::Write as _;
+                if let Err(error) = handle.write_all(bytes).and_then(|()| handle.sync_all()) {
+                    drop(handle);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(format!("write {}: {error}", candidate.display()));
+                }
+                temp = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("create {}: {error}", candidate.display())),
+        }
+    }
+    let temp = temp.ok_or_else(|| format!("Could not stage {stem}.{ext}"))?;
+
+    let mut result = Err(format!("Too many figures named {stem}.{ext}"));
     for copy in 1..=MAX_COPIES {
         let file = if copy == 1 {
             format!("{stem}.{ext}")
@@ -97,22 +134,33 @@ fn store(root: &Path, name: &str, bytes: &[u8]) -> Result<ImportedAsset, String>
             .create_new(true)
             .open(&target)
         {
-            Ok(mut handle) => {
-                use std::io::Write as _;
-                handle
-                    .write_all(bytes)
-                    .map_err(|e| format!("write {}: {e}", target.display()))?;
+            Ok(handle) => {
                 drop(handle);
-                return Ok(ImportedAsset {
-                    relative: format!("{FIGURES_DIR}/{file}"),
-                    absolute: target.to_string_lossy().into_owned(),
-                });
+                match std::fs::rename(&temp, &target) {
+                    Ok(()) => {
+                        result = Ok(ImportedAsset {
+                            relative: format!("{FIGURES_DIR}/{file}"),
+                            absolute: target.to_string_lossy().into_owned(),
+                        });
+                    }
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&target);
+                        result = Err(format!("rename {}: {error}", target.display()));
+                    }
+                }
+                break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("create {}: {error}", target.display())),
+            Err(error) => {
+                result = Err(format!("create {}: {error}", target.display()));
+                break;
+            }
         }
     }
-    Err(format!("Too many figures named {stem}.{ext}"))
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Split `name` into a sanitised stem and a lower-cased, allowed extension.

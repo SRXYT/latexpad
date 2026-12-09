@@ -164,16 +164,17 @@ impl SyncTeX {
     /// Source line -> PDF location. Picks the smallest non-degenerate box on
     /// that line (the innermost hbox), which is what a highlight wants.
     pub fn forward(&self, file: &Path, line: u32) -> Option<ForwardHit> {
-        let tag = self.tag_for(file);
+        // No identifiable tag means no honest answer. Falling back to tag 1 used
+        // to jump to the main document's line of the same number, which is a
+        // wrong page, not a missing one.
+        let tag = self.tag_for(file)?;
         let mut best: Option<&BoxRecord> = None;
         for b in &self.boxes {
             if b.line != line {
                 continue;
             }
-            if let Some(t) = tag {
-                if b.tag != t {
-                    continue;
-                }
+            if b.tag != tag {
+                continue;
             }
             let better = match best {
                 None => true,
@@ -266,22 +267,62 @@ impl SyncTeX {
         }
     }
 
-    /// Find the tag whose recorded path equals `file` (canonicalised compare),
-    /// falling back to tag 1 (the main document).
+    /// Find the tag whose recorded path is `file`.
+    ///
+    /// Engines record input paths as TeX opened them — often relative to the
+    /// build directory (`chapters/intro.tex`), sometimes with empty names for
+    /// package files. Canonicalising a relative path against the *app's* working
+    /// directory fails, and a strict equality test then failed too, so a
+    /// chapter's forward search used to fall back to the main file and jump to
+    /// an unrelated page with the same line number.
     fn tag_for(&self, file: &Path) -> Option<usize> {
-        let target = file.canonicalize().ok();
-        for (i, p) in self.inputs.iter().enumerate() {
-            let candidate = Path::new(p);
-            let matches = match (&target, candidate.canonicalize().ok()) {
-                (Some(a), Some(b)) => *a == b,
-                _ => candidate == file,
-            };
-            if matches {
-                return Some(i + 1);
+        let target = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        let mut by_name = Vec::new();
+        for (index, recorded) in self.inputs.iter().enumerate() {
+            if recorded.trim().is_empty() {
+                continue;
+            }
+            let candidate = Path::new(recorded);
+            let resolved = candidate
+                .canonicalize()
+                .unwrap_or_else(|_| candidate.to_path_buf());
+            if resolved == target || shares_trailing_path(&resolved, &target) {
+                return Some(index + 1);
+            }
+            if candidate.file_name() == target.file_name() {
+                by_name.push(index + 1);
             }
         }
-        Some(1)
+        // One recorded input with that file name is unambiguous enough; several
+        // mean the name alone cannot decide, and guessing is what caused the bug.
+        if by_name.len() == 1 {
+            Some(by_name[0])
+        } else {
+            None
+        }
     }
+}
+
+/// Whether two paths end with the same components, compared from the file
+/// upwards. `chapters/intro.tex` matches `/home/me/paper/chapters/intro.tex`.
+///
+/// A single trailing component is not enough: `intro.tex` in two folders is a
+/// different file, and a false match is worse than no match.
+fn shares_trailing_path(candidate: &Path, target: &Path) -> bool {
+    fn parts(path: &Path) -> Vec<String> {
+        path.components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                std::path::Component::ParentDir => Some("..".to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+    let candidate = parts(candidate);
+    let target = parts(target);
+    candidate.len() >= 2
+        && target.len() >= candidate.len()
+        && target[target.len() - candidate.len()..] == candidate[..]
 }
 
 /// Box area, used to prefer the innermost (smallest) match.
@@ -469,6 +510,26 @@ mod tests {
     }
 
     /// A page marker switches pages for subsequent boxes.
+    #[test]
+    fn forward_matches_a_relative_chapter_path() {
+        let text = String::from(
+            "SyncTeX Version:1\nInput:1:/tmp/book/main.tex\nInput:2:chapters/intro.tex\nContent:\n{1\n",
+        ) + &box_record(1, 9, 10.0, 300.0, 50.0, 10.0, 0.0)
+            + &box_record(2, 9, 10.0, 100.0, 50.0, 10.0, 0.0)
+            + ") \n}1\n";
+        let s = SyncTeX::parse(&text);
+        // The engine recorded `chapters/intro.tex`; the app asks with an
+        // absolute path. The chapter's own box must win, not the main file's.
+        let hit = s
+            .forward(Path::new("/tmp/book/chapters/intro.tex"), 9)
+            .expect("chapter hit");
+        // 100 bp, not the main file's 300 bp (the stored sp round-trips with a
+        // last-bit float difference).
+        assert!((hit.y - 100.0).abs() < 0.01, "y = {}", hit.y);
+        // A file the index has never heard of gets no answer at all.
+        assert!(s.forward(Path::new("/tmp/book/other.tex"), 9).is_none());
+    }
+
     #[test]
     fn tracks_page_numbers() {
         let text = "{1\n[1,2:0,0:10,10,0\n{2\n[1,7:0,0:10,10,0\n";

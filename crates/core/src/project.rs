@@ -41,12 +41,15 @@ pub fn list_documents(root: &Path) -> Result<Vec<DocEntry>, String> {
     Ok(out)
 }
 
-/// Depth-first scan for `.tex` files, skipping hidden folders and build output.
+/// Depth-first scan for `.tex` files, skipping hidden folders, build output and
+/// symlinks, and skipping directories it cannot read.
 fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<DocEntry>) -> Result<(), String> {
     if depth > 4 {
         return Ok(());
     }
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -54,12 +57,23 @@ fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<DocEntry>) -> Resul
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
             walk(root, &path, depth + 1, out)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some("tex") {
-            let is_root = std::fs::read_to_string(&path)
-                .map(|s| s.contains("\\documentclass"))
-                .unwrap_or(false);
+            // Generated dumps can be enormous; reading one whole file just to
+            // look for `\documentclass` is not worth it. Same cap the main
+            // document detection uses.
+            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            let is_root = size <= 2 * 1024 * 1024
+                && std::fs::read_to_string(&path)
+                    .map(|s| s.contains("\\documentclass"))
+                    .unwrap_or(false);
             let dir_rel = path
                 .parent()
                 .and_then(|p| p.strip_prefix(root).ok())
@@ -97,11 +111,10 @@ pub fn save_document(path: &Path, contents: &str) -> Result<(), String> {
 
     std::fs::write(&tmp, contents).map_err(|e| format!("write {}: {e}", tmp.display()))?;
 
-    // On Windows `rename` fails when the destination exists, so remove first.
-    #[cfg(windows)]
-    {
-        let _ = std::fs::remove_file(path);
-    }
+    // `std::fs::rename` replaces an existing file on Windows (MoveFileExW with
+    // MOVEFILE_REPLACE_EXISTING) as well as on Unix. The old remove-then-rename
+    // left a window in which the document did not exist at all, so a crash or a
+    // file lock there lost it.
     std::fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))
 }
 

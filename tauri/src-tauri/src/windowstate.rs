@@ -142,7 +142,7 @@ pub fn window_state_restore(app: tauri::AppHandle) -> Result<Option<WindowState>
     let window = app
         .get_webview_window(WINDOW_LABEL)
         .ok_or_else(|| format!("no window labelled {WINDOW_LABEL}"))?;
-    let state = window_state_load(app.clone());
+    let state = window_state_load(app.clone()).map(|state| clamp_to_monitors(&window, state));
 
     if let Some(state) = state.as_ref() {
         window
@@ -166,6 +166,57 @@ pub fn window_state_restore(app: tauri::AppHandle) -> Result<Option<WindowState>
         .show()
         .map_err(|error| format!("show window: {error}"))?;
     Ok(state)
+}
+
+/// Keep a restored window on a monitor that exists now.
+///
+/// `is_plausible` only bounds the numbers; geometry saved on a second monitor
+/// that has since been unplugged passes that check. With no decorations and a
+/// hidden-until-painted window, restoring it there means an app that is running
+/// with no visible window. Any part of the title strip landing on a monitor is
+/// enough; otherwise the saved size is centred on the primary one.
+fn clamp_to_monitors(window: &tauri::WebviewWindow, state: WindowState) -> WindowState {
+    let Ok(monitors) = window.available_monitors() else {
+        return state;
+    };
+    let Some(first) = monitors.first() else {
+        return state;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.1);
+    let rect = |monitor: &tauri::Monitor| {
+        let position = monitor.position().to_logical::<f64>(scale);
+        let size = monitor.size().to_logical::<f64>(scale);
+        (position.x, position.y, size.width, size.height)
+    };
+
+    const VISIBLE: f64 = 64.0;
+    let on_screen = monitors.iter().any(|monitor| {
+        let (mx, my, mw, mh) = rect(monitor);
+        let left = state.x as f64;
+        let top = state.y as f64;
+        let right = left + state.width as f64;
+        let bottom = top + state.height as f64;
+        right > mx + VISIBLE
+            && left < mx + mw - VISIBLE
+            && bottom > my + VISIBLE
+            && top < my + mh - VISIBLE
+    });
+    if on_screen {
+        return state;
+    }
+
+    let primary = window.primary_monitor().ok().flatten();
+    let target = primary.as_ref().unwrap_or(first);
+    let (mx, my, mw, mh) = rect(target);
+    let width = state.width.min((mw as u32).max(MIN_WIDTH));
+    let height = state.height.min((mh as u32).max(MIN_HEIGHT));
+    WindowState {
+        x: (mx + (mw - width as f64) / 2.0).round() as i32,
+        y: (my + (mh - height as f64) / 2.0).round() as i32,
+        width,
+        height,
+        maximized: state.maximized,
+    }
 }
 
 /// Persist the geometry the webview reports when the window settles.
@@ -198,6 +249,10 @@ pub fn window_state_persist(app: tauri::AppHandle) -> Result<(), String> {
             state.maximized = true;
             return save(&path, &state);
         }
+        // No previous geometry: the size a maximised window reports is the
+        // screen, not a size the user chose. Saving it would make the next
+        // un-maximise open a screen-sized window, so save nothing this time.
+        return Ok(());
     }
 
     let scale = window.scale_factor().unwrap_or(1.0).max(0.1);

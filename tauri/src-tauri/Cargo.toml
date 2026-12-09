@@ -1,6 +1,6 @@
 [package]
 name = "latexpad"
-version = "0.1.0"
+version = "0.1.1"
 description = "A local LaTeX editor with instant compiles, offline grammar checks and a PDF preview"
 authors = ["SRXYT"]
 edition = "2021"

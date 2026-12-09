@@ -35,6 +35,9 @@ export interface Settings {
 // v2 had a bad `pdfZoom: 129` written by a blur handler.
 const KEY = "latexpad.settings.v7";
 
+/** The storage key, exported so dev probes assert against the current one. */
+export const SETTINGS_KEY = KEY;
+
 /** Keys read from earlier versions so an older record is not thrown away. */
 const LEGACY_KEYS = [
   "latexpad.settings.v6",
@@ -89,5 +92,11 @@ function legacySettings(): string | null {
  * keeps working with in-memory settings for the session.
  */
 export function saveSettings(settings: Settings): void {
-  localStorage.setItem(KEY, JSON.stringify(settings));
+  // Private mode and a full quota both throw from `setItem`; a checkbox must
+  // not produce an uncaught exception, so the app keeps the in-memory settings.
+  try {
+    localStorage.setItem(KEY, JSON.stringify(settings));
+  } catch {
+    // Nothing to do: the session still has the values.
+  }
 }

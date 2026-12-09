@@ -311,6 +311,80 @@ body.resizing-row * {
   overflow: hidden;
 }
 
+/* ---------- read-only file preview (images, PDFs, unknown types) ---------- */
+.file-preview {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 20px 24px 32px;
+  background: var(--bg);
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+.file-preview[hidden] {
+  display: none;
+}
+.preview-image {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: auto;
+  border-radius: 2px;
+  background: #fff;
+  box-shadow: 0 8px 28px -14px rgb(0 0 0 / 45%);
+}
+.preview-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+  width: 100%;
+}
+.preview-page {
+  max-width: 100%;
+  background: #fff;
+  border-radius: 2px;
+  box-shadow: 0 8px 28px -14px rgb(0 0 0 / 45%);
+}
+.preview-note {
+  margin: auto;
+  color: var(--muted);
+  font-size: 13px;
+}
+.preview-card {
+  margin: auto;
+  max-width: 42ch;
+  padding: 2rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.55rem;
+  text-align: center;
+}
+.preview-badge {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 0.15rem 0.45rem;
+}
+.preview-name {
+  margin: 0.2rem 0 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.preview-meta {
+  margin: 0 0 0.5rem;
+  color: var(--muted);
+  font-size: 13px;
+}
+
 /* CodeMirror fills the pane and scrolls internally. */
 .cm-editor {
   height: 100%;

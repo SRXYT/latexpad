@@ -27,6 +27,11 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use tauri::Manager;
 
+/// An archive larger than this is refused before it is read into memory. The
+/// extractor's own cap is on expanded bytes, which is checked only after the
+/// whole compressed file already sits in RAM.
+const MAX_ARCHIVE_BYTES: u64 = 200 * 1024 * 1024;
+
 /// Result of a compile, serialised to the webview.
 #[derive(Serialize)]
 pub struct CompileResponse {
@@ -110,8 +115,36 @@ fn init_dictionary(state: &AppState, path: PathBuf) {
 
 /// The documents the project knows about (`.tex` files, in load order).
 #[tauri::command]
-fn list_documents(dir: String) -> Result<Vec<DocEntry>, String> {
-    project::list_documents(&PathBuf::from(dir))
+async fn list_documents(dir: String) -> Result<Vec<DocEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || project::list_documents(&PathBuf::from(dir)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Largest file the preview pane will accept. Base64 travels over IPC, so this
+/// is a memory bound, not a statement about what TeX can include.
+const MAX_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read any file as base64 for the editor's image/PDF preview.
+///
+/// `read_document` is UTF-8 text and refuses binary input; this is the other
+/// half of "open the file you clicked", with a size cap so a stray disk image
+/// cannot be marshalled through the webview.
+#[tauri::command(async)]
+fn read_binary(path: String) -> Result<String, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("Not a file: {path}"));
+    }
+    if meta.len() > MAX_PREVIEW_BYTES {
+        return Err(format!(
+            "File is too large to preview ({} MiB, limit {} MiB)",
+            meta.len() / (1024 * 1024),
+            MAX_PREVIEW_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(B64.encode(bytes))
 }
 
 /// Read one document as UTF-8 text.
@@ -248,7 +281,7 @@ fn project_main(root: String) -> Option<String> {
 }
 
 /// Export the project as a zip Overleaf or arXiv will accept.
-#[tauri::command]
+#[tauri::command(async)]
 fn project_export_zip(
     root: String,
     dest: String,
@@ -288,14 +321,24 @@ fn engine_availability() -> std::collections::HashMap<String, bool> {
 /// The archive is read here rather than in the webview: a 20 MB `.zip` does not
 /// belong in a JSON bridge, and the extractor rejects paths that escape the
 /// project (see `archive::extract_zip`).
-#[tauri::command]
+#[tauri::command(async)]
 fn import_zip(root: String, archive: String) -> Result<latexpad_core::archive::ZipReport, String> {
-    let bytes = std::fs::read(&archive).map_err(|e| format!("read {archive}: {e}"))?;
+    // Read the size before the bytes: a multi-gigabyte file was previously
+    // slurped into memory before any cap applied.
+    let meta = std::fs::metadata(&archive).map_err(|e| format!("{archive}: {e}"))?;
+    if meta.len() > MAX_ARCHIVE_BYTES {
+        return Err(format!(
+            "archive is {} MiB, limit is {} MiB",
+            meta.len() / (1024 * 1024),
+            MAX_ARCHIVE_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = std::fs::read(&archive).map_err(|e| format!("{archive}: {e}"))?;
     latexpad_core::archive::extract_zip(&bytes, Path::new(&root))
 }
 
 /// Size of a file on disk, for the headless checks ("did the copy land?").
-#[tauri::command]
+#[tauri::command(async)]
 fn path_size(path: String) -> Result<u64, String> {
     std::fs::metadata(&path)
         .map(|meta| meta.len())
@@ -307,16 +350,20 @@ fn path_size(path: String) -> Result<u64, String> {
 /// The webview never needs the bytes: the engine already wrote them next to the
 /// project, so this is one copy instead of base64 in and base64 out.
 #[tauri::command]
-fn save_pdf_copy(source: String, dest: String) -> Result<u64, String> {
-    let from = Path::new(&source);
-    if !from.is_file() {
-        return Err(format!("No compiled PDF at {source}"));
-    }
-    let to = Path::new(&dest);
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    std::fs::copy(from, to).map_err(|e| format!("copy to {dest}: {e}"))
+async fn save_pdf_copy(source: String, dest: String) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let from = Path::new(&source);
+        if !from.is_file() {
+            return Err(format!("No compiled PDF at {source}"));
+        }
+        let to = Path::new(&dest);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+        std::fs::copy(from, to).map_err(|e| format!("copy to {dest}: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Source line -> page and rectangle (PDF points, origin top-left).
@@ -353,7 +400,11 @@ fn engine_status() -> String {
 #[tauri::command]
 fn initial_folder() -> Option<String> {
     let arg = std::env::args().skip(1).find(|a| Path::new(a).is_dir())?;
-    Some(arg)
+    // `latexpad papers` must behave exactly like `latexpad ~/papers`: the rest
+    // of the app stores and compares absolute paths, and the compiler runs with
+    // the project directory as its working directory.
+    let absolute = std::path::absolute(&arg).unwrap_or_else(|_| PathBuf::from(&arg));
+    Some(absolute.to_string_lossy().into_owned())
 }
 
 /// Dev aid: `LATEXPAD_DEBUG=compile,jump:28` lets a headless check exercise
@@ -385,30 +436,40 @@ pub struct TreeEntry {
 /// `limit` caps the rows so a broad query cannot flood the panel while the user
 /// is still typing.
 #[tauri::command]
-fn search_project(dir: String, query: String, limit: Option<usize>) -> Result<Vec<SearchHit>, String> {
-    search::search_project(Path::new(&dir), &query, limit.unwrap_or(200))
+async fn search_project(dir: String, query: String, limit: Option<usize>) -> Result<Vec<SearchHit>, String> {
+    // Not on the main thread: a broad query on a book took 700 ms, and the IPC
+    // handler is where that time used to be spent.
+    tauri::async_runtime::spawn_blocking(move || {
+        search::search_project(Path::new(&dir), &query, limit.unwrap_or(200))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Citation keys defined by the project's `.bib` files.
 #[tauri::command]
-fn project_bib_entries(dir: String) -> Result<Vec<BibEntry>, String> {
-    bib::project_bib_entries(Path::new(&dir))
+async fn project_bib_entries(dir: String) -> Result<Vec<BibEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || bib::project_bib_entries(Path::new(&dir)))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Sectioning headings of every document in the folder, for the outline panel.
 #[tauri::command]
-fn project_outline(dir: String) -> Result<Vec<OutlineEntry>, String> {
-    outline::outline_of_project(Path::new(&dir))
+async fn project_outline(dir: String) -> Result<Vec<OutlineEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || outline::outline_of_project(Path::new(&dir)))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Copy an image into `<root>/figures` and return the path TeX should use.
-#[tauri::command]
+#[tauri::command(async)]
 fn import_figure(root: String, source: String) -> Result<ImportedAsset, String> {
     assets::import_file(Path::new(&root), Path::new(&source))
 }
 
 /// Write clipboard image bytes into `<root>/figures` (base64 from the webview).
-#[tauri::command]
+#[tauri::command(async)]
 fn import_image_bytes(root: String, name: String, base64: String) -> Result<ImportedAsset, String> {
     let bytes = B64
         .decode(base64.as_bytes())
@@ -418,25 +479,33 @@ fn import_image_bytes(root: String, name: String, base64: String) -> Result<Impo
 
 /// Replace every match across the project's documents, literally.
 #[tauri::command]
-fn replace_all(
+async fn replace_all(
     dir: String,
     query: String,
     replacement: String,
     match_case: bool,
 ) -> Result<ReplaceOutcome, String> {
-    replace::replace_in_project(Path::new(&dir), &query, &replacement, match_case)
+    tauri::async_runtime::spawn_blocking(move || {
+        replace::replace_in_project(Path::new(&dir), &query, &replacement, match_case)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Flattened sidebar tree for a folder (folders first, hidden entries skipped).
 #[tauri::command]
-fn project_tree(dir: String) -> Result<Vec<TreeEntry>, String> {
-    let root = PathBuf::from(&dir);
-    if !root.is_dir() {
-        return Err(format!("Not a folder: {dir}"));
-    }
-    let mut out = Vec::new();
-    walk_tree(&root, 0, &mut out)?;
-    Ok(out)
+async fn project_tree(dir: String) -> Result<Vec<TreeEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = PathBuf::from(&dir);
+        if !root.is_dir() {
+            return Err(format!("Not a folder: {dir}"));
+        }
+        let mut out = Vec::new();
+        walk_tree(&root, 0, &mut out)?;
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Depth-first walk behind `project_tree`; depth is capped so a deep tree cannot
@@ -445,10 +514,12 @@ fn walk_tree(dir: &Path, depth: usize, out: &mut Vec<TreeEntry>) -> Result<(), S
     if depth > 6 {
         return Ok(());
     }
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| format!("read {}: {e}", dir.display()))?
-        .flatten()
-        .collect();
+    // A stale mount or a folder this user cannot read must not blank the whole
+    // tree; the readable part is still worth showing.
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
     // Folders first, then files, each alphabetical — like a file manager.
     entries.sort_by_key(|e| {
         let p = e.path();
@@ -462,7 +533,15 @@ fn walk_tree(dir: &Path, depth: usize, out: &mut Vec<TreeEntry>) -> Result<(), S
         if name.starts_with('.') || name == "node_modules" || name == "target" {
             continue;
         }
-        let is_dir = path.is_dir();
+        // A symlink can point anywhere; listing it would put paths outside the
+        // project in the sidebar, and creating a file through it writes there.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let is_dir = file_type.is_dir();
         out.push(TreeEntry {
             path: path.to_string_lossy().into_owned(),
             name,
@@ -522,7 +601,7 @@ fn create_folder(path: String) -> Result<(), String> {
 }
 
 /// Copy a document next to itself as `name-copy.tex` (never clobbering).
-#[tauri::command]
+#[tauri::command(async)]
 fn duplicate_document(path: String) -> Result<String, String> {
     let source = PathBuf::from(&path);
     let text = std::fs::read_to_string(&source).map_err(|e| format!("read {path}: {e}"))?;
@@ -545,7 +624,7 @@ fn duplicate_document(path: String) -> Result<String, String> {
 }
 
 /// Copy an external file into the project, keeping its name (or adding a suffix).
-#[tauri::command]
+#[tauri::command(async)]
 fn import_file(target_dir: String, source: String) -> Result<String, String> {
     let dir = PathBuf::from(&target_dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
@@ -598,7 +677,7 @@ fn history_dir(path: &Path) -> Option<PathBuf> {
 }
 
 /// Save and keep a timestamped snapshot (bounded to `keep` newest).
-#[tauri::command]
+#[tauri::command(async)]
 fn save_document_versioned(path: String, contents: String, keep: usize) -> Result<(), String> {
     let target = PathBuf::from(&path);
     let history = history_dir(&target).ok_or("invalid path")?;
@@ -707,7 +786,7 @@ fn gsettings(schema: &str, key: &str) -> Option<String> {
 
 /// Desktop fonts, accent colour and light/dark preference, with sensible
 /// cross-platform defaults when the session cannot be queried (macOS, Windows).
-#[tauri::command]
+#[tauri::command(async)]
 fn desktop_theme() -> DesktopTheme {
     #[cfg(target_os = "linux")]
     {
@@ -792,6 +871,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_documents,
             read_document,
+            read_binary,
             save_document,
             lint_document,
             compile_document,

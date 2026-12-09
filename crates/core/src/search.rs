@@ -50,7 +50,7 @@ pub fn search_project(root: &Path, query: &str, limit: usize) -> Result<Vec<Sear
     if !root.is_dir() {
         return Err(format!("Not a folder: {}", root.display()));
     }
-    let needle = query.trim().to_lowercase();
+    let needle = crate::fold::fold_for_match(query.trim());
     if needle.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
@@ -89,20 +89,32 @@ pub fn search_project(root: &Path, query: &str, limit: usize) -> Result<Vec<Sear
     Ok(hits)
 }
 
-/// Collect searchable files depth-first, skipping hidden entries and build
-/// output — the same rule the sidebar uses.
+/// Collect searchable files depth-first, skipping hidden entries, build output
+/// and symlinks — the same rule the sidebar uses.
+///
+/// `path.is_dir()` follows symlinks, which let a project containing
+/// `refs -> ~/shared` search (and replace-all rewrite) files outside the folder.
 fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+    // One unreadable folder must not fail the whole search.
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
             collect(&path, depth + 1, out)?;
             continue;
         }

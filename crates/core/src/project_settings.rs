@@ -166,11 +166,8 @@ pub fn save(root: &Path, settings: &ProjectSettings) -> Result<(), String> {
     let tmp = dir.join(format!("{SETTINGS_FILE}.tmp"));
     std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
 
-    // On Windows `rename` fails when the destination exists, so remove first.
-    #[cfg(windows)]
-    {
-        let _ = std::fs::remove_file(&path);
-    }
+    // `fs::rename` replaces the destination on Windows too; deleting it first
+    // only opened a window where the saved settings did not exist.
     std::fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))
 }
 
@@ -376,6 +373,10 @@ fn field<'a>(fields: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
         .map(|(_, value)| value)
 }
 
+/// Nesting limit for the settings reader. Real files are three levels deep; the
+/// cap exists so a hostile file cannot recurse the stack to death.
+const MAX_JSON_DEPTH: usize = 64;
+
 /// A recursive-descent JSON reader, small on purpose: it accepts the whole
 /// grammar (so an unknown key holding any value cannot make the file
 /// unreadable) but only extracts strings, arrays and objects.
@@ -421,10 +422,20 @@ impl<'a> Json<'a> {
     }
 
     fn value(&mut self) -> Option<Value> {
+        self.value_at(0)
+    }
+
+    /// Recursion is bounded: `project.json` can arrive inside an imported
+    /// archive, and 50 KB of `[` used to overflow the stack and abort the whole
+    /// process (a stack overflow is not a catchable panic).
+    fn value_at(&mut self, depth: usize) -> Option<Value> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
         self.skip_ws();
         match self.peek()? {
-            b'{' => self.object(),
-            b'[' => self.array(),
+            b'{' => self.object(depth + 1),
+            b'[' => self.array(depth + 1),
             b'"' => self.string().map(Value::String),
             b'-' | b'0'..=b'9' => self.number(),
             _ => self.keyword(),
@@ -455,7 +466,7 @@ impl<'a> Json<'a> {
         }
     }
 
-    fn object(&mut self) -> Option<Value> {
+    fn object(&mut self, depth: usize) -> Option<Value> {
         if !self.eat(b'{') {
             return None;
         }
@@ -468,7 +479,7 @@ impl<'a> Json<'a> {
             if !self.eat(b':') {
                 return None;
             }
-            let value = self.value()?;
+            let value = self.value_at(depth)?;
             fields.push((key, value));
             if self.eat(b'}') {
                 return Some(Value::Object(fields));
@@ -479,7 +490,7 @@ impl<'a> Json<'a> {
         }
     }
 
-    fn array(&mut self) -> Option<Value> {
+    fn array(&mut self, depth: usize) -> Option<Value> {
         if !self.eat(b'[') {
             return None;
         }
@@ -488,7 +499,7 @@ impl<'a> Json<'a> {
             return Some(Value::Array(items));
         }
         loop {
-            items.push(self.value()?);
+            items.push(self.value_at(depth)?);
             if self.eat(b']') {
                 return Some(Value::Array(items));
             }
@@ -557,14 +568,32 @@ impl<'a> Json<'a> {
         }
     }
 
-    /// Four hex digits after `\u`, decoded to one `char`. A surrogate half
-    /// cannot stand alone as a `char`; this file is never written with them, so
-    /// one is treated as corruption.
+    /// Four hex digits after `\u`, decoded to one `char`. A high surrogate must
+    /// be followed by its low half: JSON writers emit astral characters as a
+    /// pair (`\ud83d\ude00`), and refusing the pair made the whole settings file
+    /// unreadable, silently dropping the saved main document and engine.
     fn unicode_escape(&mut self) -> Option<char> {
+        let code = self.hex4()?;
+        if (0xd800..=0xdbff).contains(&code) {
+            if !self.take(b"\\u") {
+                return None;
+            }
+            let low = self.hex4()?;
+            if !(0xdc00..=0xdfff).contains(&low) {
+                return None;
+            }
+            let combined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+            return char::from_u32(combined);
+        }
+        char::from_u32(code)
+    }
+
+    /// Exactly four hexadecimal digits.
+    fn hex4(&mut self) -> Option<u32> {
         let digits = self.bytes.get(self.pos..self.pos + 4)?;
         let code = u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
         self.pos += 4;
-        char::from_u32(code)
+        Some(code)
     }
 }
 
@@ -858,5 +887,27 @@ mod tests {
         assert_eq!(detect_main(&dir), Some("small.tex".to_string()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deeply_nested_json_is_refused_instead_of_aborting() {
+        // A stack overflow is not a catchable panic: before the depth cap this
+        // input aborted the whole editor.
+        let hostile = "[".repeat(50_000);
+        assert!(Json::new(&hostile).parse().is_none());
+
+        let closed = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert!(Json::new(&closed).parse().is_none());
+    }
+
+    #[test]
+    fn a_surrogate_pair_decodes_to_one_character() {
+        let parsed =
+            parse_object(r#"{"main":"\ud83d\ude00.tex","engine":"tectonic"}"#).expect("valid JSON");
+        let main = field(&parsed, "main").expect("main");
+        match main {
+            Value::String(text) => assert_eq!(text, "😀.tex"),
+            other => panic!("unexpected value: {other:?}"),
+        }
     }
 }

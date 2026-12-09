@@ -103,6 +103,11 @@ pub fn extract_zip(bytes: &[u8], dest: &Path) -> Result<ZipReport, String> {
         .ok_or("truncated archive: central directory runs past end of file")?;
 
     fs::create_dir_all(dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+    // Every write must stay under the real destination. Checking the archive's
+    // own names is not enough: a project that already contains `figures ->
+    // /elsewhere` would route `figures/x.png` outside the folder.
+    let canonical_dest =
+        fs::canonicalize(dest).map_err(|e| format!("resolve {}: {e}", dest.display()))?;
 
     let mut report = ZipReport {
         files: 0,
@@ -188,6 +193,24 @@ pub fn extract_zip(bytes: &[u8], dest: &Path) -> Result<ZipReport, String> {
         let target = dest.join(&relative);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+            let canonical_parent = fs::canonicalize(parent)
+                .map_err(|e| format!("resolve {}: {e}", parent.display()))?;
+            if !canonical_parent.starts_with(&canonical_dest) {
+                return Err(format!(
+                    "archive entry {} would be written outside the project",
+                    entry.name
+                ));
+            }
+        }
+        // A file that is already a symlink would make `fs::write` follow it.
+        if fs::symlink_metadata(&target)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "archive entry {} would overwrite a symlink",
+                entry.name
+            ));
         }
         fs::write(&target, &contents).map_err(|e| format!("write {}: {e}", target.display()))?;
 

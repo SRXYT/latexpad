@@ -57,6 +57,9 @@ export interface ReverseHit {
 export const readDocument = (path: string) =>
   invoke<string>("read_document", { path });
 
+/** Any file as base64, for the image/PDF preview in the editor pane. */
+export const readBinary = (path: string) => invoke<string>("read_binary", { path });
+
 export const saveDocument = (path: string, contents: string) =>
   invoke<void>("save_document", { path, contents });
 

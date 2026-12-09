@@ -12,6 +12,27 @@
 //! expansion (the `i` of `İ`, say) are skipped rather than guessed at: the
 //! expanded form is not a character the user can point at.
 
+/// One character, folded exactly the way `Folded` folds the haystack.
+///
+/// `str::to_lowercase` applies the Final_Sigma rule (a word-final `Σ` becomes
+/// `ς`), while the index folds character by character. A query is folded with
+/// the index's rule so that `ΟΔΟΣ` finds `οδοσ`, and both sigmas map to `σ`
+/// because the index has no word context.
+fn push_folded(ch: char, out: &mut String) {
+    for lower in ch.to_lowercase() {
+        out.push(if lower == 'ς' { 'σ' } else { lower });
+    }
+}
+
+/// Fold a search query with the same rule `Folded` uses for the text.
+pub fn fold_for_match(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        push_folded(ch, &mut out);
+    }
+    out
+}
+
 /// A string plus its lowercase expansion and the map between them.
 pub struct Folded<'a> {
     original: &'a str,
@@ -27,9 +48,7 @@ impl<'a> Folded<'a> {
         let mut bounds = Vec::with_capacity(original.len() + 1);
         for (original_at, ch) in original.char_indices() {
             bounds.push((lowered.len(), original_at));
-            for lower in ch.to_lowercase() {
-                lowered.push(lower);
-            }
+            push_folded(ch, &mut lowered);
         }
         bounds.push((lowered.len(), original.len()));
         Self {
@@ -121,5 +140,15 @@ mod tests {
         // Uppercase ẞ folds to ß as well.
         let (start, end) = folded.find("ß", end).expect("sharp s");
         assert_eq!(&folded.original()[start..end], "ẞ");
+    }
+
+    #[test]
+    fn a_query_folds_like_the_haystack() {
+        // `str::to_lowercase` gives `οδος` (final sigma); the index gives
+        // `οδοσ`. A query that uses the former never matched.
+        let folded = Folded::new("ΟΔΟΣ");
+        let needle = fold_for_match("οδος");
+        let (start, end) = folded.find(&needle, 0).expect("sigma folds together");
+        assert_eq!(&folded.original()[start..end], "ΟΔΟΣ");
     }
 }

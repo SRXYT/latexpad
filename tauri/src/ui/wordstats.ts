@@ -21,6 +21,7 @@ const HEADING_LEVELS: Record<string, number> = {
   subsection: 4,
   subsubsection: 5,
   paragraph: 6,
+  subparagraph: 7,
 };
 
 /**

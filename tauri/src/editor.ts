@@ -549,8 +549,12 @@ export function createEditor(parent: HTMLElement, hooks: EditorHooks): Editor {
       // Before the keymap holding `indentWithTab`: keymaps are tried in
       // precedence order, so Tab must reach `acceptCompletion` first.
       completion.keymap,
-      keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
+      // The app's own bindings come first: `defaultKeymap` binds Mod-Enter to
+      // insertBlankLine, and a later binding never gets a turn. Put `appKeymap`
+      // after the stock map and Ctrl+Enter inserts a newline instead of
+      // compiling, which is exactly what it did.
       appKeymap,
+      keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
       completionCompartment.of(completion.list),
       themeCompartment.of(lightTheme),
       // Disabled until main.ts applies the user's "Equation preview" setting.

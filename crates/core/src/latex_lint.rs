@@ -48,6 +48,21 @@ pub struct Diagnostic {
     pub suggestions: Vec<QuickFix>,
 }
 
+/// Table environments whose first arguments are column specifications, not
+/// prose. `{l r r}` used to reach the checker as three one-letter words, each
+/// flagged as "canonical spelling is all-caps".
+const TABLE_ENVIRONMENTS: &[&str] = &[
+    "tabular",
+    "tabular*",
+    "tabularx",
+    "tabulary",
+    "array",
+    "longtable",
+    "supertabular",
+    "xtabular",
+    "NiceTabular",
+];
+
 /// Commands whose `{...}` / `[...]` argument is a key, path or option rather
 /// than prose, and therefore must never reach the grammar checker.
 const MASKED_ARG_COMMANDS: &[&str] = &[
@@ -268,6 +283,41 @@ pub fn mask_latex(src: &str) -> (String, Vec<bool>) {
                                 blank(&mut out, &mut masked, i, n);
                                 i = n;
                             }
+                        }
+                        // A table's position and column spec are code, not prose:
+                        // `\begin{tabular}{l r r}` was read as three words and every
+                        // letter flagged as capitals. Blank the groups that follow the
+                        // environment name (up to three: `[t]`, width, spec).
+                        if name == "begin" && TABLE_ENVIRONMENTS.contains(&env.trim()) {
+                            let mut k = i;
+                            let mut groups = 0;
+                            while groups < 3 {
+                                while k < n && chars[k].is_whitespace() {
+                                    k += 1;
+                                }
+                                if k >= n || (chars[k] != '{' && chars[k] != '[') {
+                                    break;
+                                }
+                                let opener = chars[k];
+                                let close = if opener == '{' { '}' } else { ']' };
+                                let start = k;
+                                let mut depth = 0i32;
+                                while k < n {
+                                    if chars[k] == opener {
+                                        depth += 1;
+                                    } else if chars[k] == close {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            k += 1;
+                                            break;
+                                        }
+                                    }
+                                    k += 1;
+                                }
+                                blank(&mut out, &mut masked, start, k);
+                                groups += 1;
+                            }
+                            i = k.max(i);
                         }
                     }
                     continue;
@@ -538,6 +588,15 @@ mod table_tests {
     #[test]
     fn table_markup_is_not_linted() {
         let src = "\\begin{table}[h]\n  \\centering\n  \\begin{tabular}{ll}\n    A & B \\\\\n    \\hline\n    1 & 2 \\\\\n  \\end{tabular}\n  \\caption{Caption}\n\\end{table}\n";
+        let diags = lint_latex(src);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    }
+
+    /// The column specification is code: with spaces (`{l r r}`) each letter
+    /// used to be read as a one-letter word and flagged as capitals.
+    #[test]
+    fn tabular_column_spec_is_not_prose() {
+        let src = "\\begin{tabular}{l r r}\n  A & B \\\\\n  1 & 2 \\\\\n\\end{tabular}\n";
         let diags = lint_latex(src);
         assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
     }

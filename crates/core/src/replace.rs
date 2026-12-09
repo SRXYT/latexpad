@@ -102,7 +102,7 @@ pub fn replace_in_text(
         }
     } else {
         let folded = Folded::new(text);
-        let needle = query.to_lowercase();
+        let needle = crate::fold::fold_for_match(query);
         while let Some((start, end)) = folded.find(&needle, cursor) {
             out.push_str(&text[cursor..start]);
             out.push_str(replacement);
@@ -115,19 +115,30 @@ pub fn replace_in_text(
     (out, count)
 }
 
-/// Collect searchable files depth-first, skipping hidden entries.
+/// Collect searchable files depth-first, skipping hidden entries and symlinks.
+///
+/// Replace-all writes to everything this returns, so following a symlinked
+/// directory here means rewriting files outside the project.
 fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    let entries = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
             collect(&path, depth + 1, out)?;
             continue;
         }
@@ -154,10 +165,8 @@ fn write_atomically(path: &Path, contents: &str) -> Result<(), String> {
         .unwrap_or_else(|| "document.tex".to_string());
     let tmp = dir.join(format!(".{name}.replace.tmp"));
     std::fs::write(&tmp, contents).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    #[cfg(windows)]
-    {
-        let _ = std::fs::remove_file(path);
-    }
+    // Atomic on Windows as well: `fs::rename` replaces the destination, so the
+    // old remove first was unnecessary and lost the file if the rename failed.
     std::fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))
 }
 

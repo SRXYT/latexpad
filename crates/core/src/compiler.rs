@@ -252,6 +252,55 @@ fn engine_args(
     args
 }
 
+/// Engine arguments that would move the build out of `.latexpad`, or pick a
+/// different engine than the project chose.
+///
+/// `.latexpad/project.json` travels with the folder and can arrive inside an
+/// imported archive, so these are refused rather than trusted: a later
+/// `--outdir` wins over the app's own flag and the preview then reads a PDF that
+/// was never written. Both `-outdir=/tmp` and `-outdir /tmp` forms are dropped,
+/// the second together with its value.
+fn sanitize_extra_args(args: &[String]) -> (Vec<String>, Vec<String>) {
+    const VALUE_FLAGS: &[&str] = &[
+        "-outdir",
+        "--outdir",
+        "-output-directory",
+        "--output-directory",
+        "-aux-directory",
+        "--aux-directory",
+        "-jobname",
+        "--jobname",
+        // latexmk: run a Perl expression / a rules file.
+        "-e",
+        "-r",
+    ];
+    const DROP: &[&str] = &["--", "-pdf", "-xelatex", "-lualatex"];
+    let mut kept = Vec::new();
+    let mut rejected = Vec::new();
+    let mut skip_value = false;
+    for arg in args {
+        if skip_value {
+            rejected.push(arg.clone());
+            skip_value = false;
+            continue;
+        }
+        let name = arg.split('=').next().unwrap_or(arg);
+        if DROP.contains(&name) {
+            rejected.push(arg.clone());
+            continue;
+        }
+        if VALUE_FLAGS.contains(&name) {
+            rejected.push(arg.clone());
+            if !arg.contains('=') {
+                skip_value = true;
+            }
+            continue;
+        }
+        kept.push(arg.clone());
+    }
+    (kept, rejected)
+}
+
 /// A file counts as executable if it exists; on Unix we also check the mode bit.
 fn is_executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
@@ -276,6 +325,17 @@ pub fn compile(root: &Path) -> Result<CompileOutput, String> {
     compile_with(root, &CompileOptions::default())
 }
 
+/// Absolute form of a document path, without resolving symlinks.
+///
+/// `is_absolute` alone is not enough: the compiler joins `.latexpad` onto the
+/// document's parent, and that join is only correct when the parent is absolute.
+fn absolute_document(root: &Path) -> Result<PathBuf, String> {
+    if root.is_absolute() {
+        return Ok(root.to_path_buf());
+    }
+    std::path::absolute(root).map_err(|e| format!("resolve document path: {e}"))
+}
+
 /// Compile `root` into `<project>/.latexpad/`, returning the PDF bytes and the
 /// parsed SyncTeX index.
 ///
@@ -286,6 +346,11 @@ pub fn compile(root: &Path) -> Result<CompileOutput, String> {
 /// `\input{chapters/x}` and `\includegraphics{figures/y}` resolve the same way
 /// the author wrote them.
 pub fn compile_with(root: &Path, options: &CompileOptions) -> Result<CompileOutput, String> {
+    // The engine runs with the document's directory as its working directory,
+    // so a relative path would make `<dir>/.latexpad` point inside itself:
+    // `latexpad papers` would ask TeX for `papers/papers/.latexpad`. Resolve
+    // once, here, before the command line is built.
+    let root = absolute_document(root)?;
     let engine = find_engine_for(options.engine)?;
     let project_dir = root
         .parent()
@@ -298,13 +363,12 @@ pub fn compile_with(root: &Path, options: &CompileOptions) -> Result<CompileOutp
         .ok_or_else(|| "Document has no file name".to_string())?;
 
     let started = Instant::now();
-    let args = engine_args(
-        engine.kind,
-        options.engine,
-        file_name,
-        &outdir,
-        &options.extra_args,
-    );
+    // The build directory and the engine are the app's business: an argument
+    // that redirects output (or asks latexmk to run Perl) would make the PDF
+    // land somewhere the preview never looks, and `.latexpad/project.json`
+    // travels with an imported folder. Everything else is passed through.
+    let (extra_args, rejected) = sanitize_extra_args(&options.extra_args);
+    let args = engine_args(engine.kind, options.engine, file_name, &outdir, &extra_args);
     let output = Command::new(&engine.path)
         .current_dir(project_dir)
         .args(&args)
@@ -317,6 +381,15 @@ pub fn compile_with(root: &Path, options: &CompileOptions) -> Result<CompileOutp
     // some TeX builds split them, so concatenate in a stable order.
     let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
     log.push_str(&String::from_utf8_lossy(&output.stderr));
+    if !rejected.is_empty() {
+        log.insert_str(
+            0,
+            &format!(
+                "latexpad: ignored engine arguments that would redirect the build: {}\n",
+                rejected.join(" ")
+            ),
+        );
+    }
 
     let stem = root
         .file_stem()
@@ -327,15 +400,31 @@ pub fn compile_with(root: &Path, options: &CompileOptions) -> Result<CompileOutp
     // actually lives — is written to `<outdir>/<stem>.log`, never to stdout.
     // Append it (tail only: a runaway document can produce megabytes) so the
     // log pane shows what TeX really said and warnings can be counted.
-    const MAX_TRANSCRIPT: usize = 200_000;
-    if let Ok(transcript) = std::fs::read_to_string(outdir.join(format!("{stem}.log"))) {
-        if !transcript.trim().is_empty() {
-            let mut start = transcript.len().saturating_sub(MAX_TRANSCRIPT);
-            while start < transcript.len() && !transcript.is_char_boundary(start) {
-                start += 1;
+    //
+    // Read from the end instead of reading the whole file: the old code
+    // allocated the full log before trimming it. Decode lossily: a single byte
+    // in an 8-bit source encoding used to make `read_to_string` fail, which
+    // silently dropped every warning and error banner from a "successful" run.
+    const MAX_TRANSCRIPT: u64 = 200_000;
+    let transcript_path = outdir.join(format!("{stem}.log"));
+    if let Ok(mut file) = std::fs::File::open(&transcript_path) {
+        use std::io::{Read, Seek, SeekFrom};
+        let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        let start = len.saturating_sub(MAX_TRANSCRIPT);
+        let seek_ok = start == 0 || file.seek(SeekFrom::Start(start)).is_ok();
+        let mut tail = Vec::new();
+        if seek_ok && file.read_to_end(&mut tail).is_ok() {
+            let mut transcript = String::from_utf8_lossy(&tail).into_owned();
+            // The cut may land mid-line; the first fragment is not a message.
+            if start > 0 {
+                if let Some(newline) = transcript.find('\n') {
+                    transcript.drain(..=newline);
+                }
             }
-            log.push_str("\n--- TeX transcript ---\n");
-            log.push_str(&transcript[start..]);
+            if !transcript.trim().is_empty() {
+                log.push_str("\n--- TeX transcript ---\n");
+                log.push_str(&transcript);
+            }
         }
     }
 
@@ -417,6 +506,43 @@ mod tests {
                 "the document must be the last argument: {rendered:?}"
             );
         }
+    }
+
+    #[test]
+    fn extra_args_cannot_redirect_the_build() {
+        let args: Vec<String> = [
+            "-shell-escape",
+            "-outdir",
+            "/tmp/elsewhere",
+            "--outdir=/tmp/x",
+            "-e",
+            "print 1",
+            "-interaction=nonstopmode",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+        let (kept, rejected) = sanitize_extra_args(&args);
+        // shell-escape is a documented feature and survives; the value of an
+        // output flag must not be left behind as a stray positional argument.
+        assert_eq!(
+            kept,
+            vec![
+                "-shell-escape".to_string(),
+                "-interaction=nonstopmode".to_string()
+            ]
+        );
+        assert_eq!(rejected.len(), 5);
+    }
+
+    #[test]
+    fn a_relative_document_path_is_made_absolute() {
+        let abs = absolute_document(Path::new("papers/thesis/main.tex")).unwrap();
+        assert!(abs.is_absolute());
+        assert!(abs.ends_with("papers/thesis/main.tex"));
+        // An absolute path is returned untouched, so callers that already hold
+        // one do not pay for a second resolution.
+        assert_eq!(absolute_document(&abs).unwrap(), abs);
     }
 
     #[test]

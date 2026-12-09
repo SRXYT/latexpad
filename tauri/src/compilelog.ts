@@ -34,8 +34,16 @@ export interface CompileSummary {
   warnings: CompileIssue[];
 }
 
-/** `error: main.tex:12: Undefined control sequence` (Tectonic's summary). */
-const SUMMARY = /^(?:error:\s*)?([^\s:]+\.tex):(\d+):\s*(.+)$/;
+/**
+ * `error: main.tex:12: Undefined control sequence` (Tectonic's summary).
+ *
+ * The path is matched lazily up to the extension rather than as `[^\s:]+`:
+ * projects live in folders with spaces (`my paper/main.tex`) and on Windows the
+ * drive letter itself is a colon, and both used to make the whole diagnostic
+ * disappear — the panel stayed empty while the log tab still linked the line.
+ * An optional `:column` is consumed when the engine prints one.
+ */
+const SUMMARY = /^(?:error:\s*)?(.+?\.(?:tex|bib|sty|cls)):(\d+)(?::\d+)?:\s*(.+)$/;
 /** `! Undefined control sequence.` (classic TeX banner, both engines). */
 const BANNER = /^!\s+(.+)$/;
 /** `l.3 Hello \undefinedmacro` — the source line for the banner above it. */
@@ -114,6 +122,10 @@ export function parseCompileLog(log: string): CompileSummary {
 export function describeCompile(summary: CompileSummary, ok: boolean): string {
   if (!ok) {
     const count = summary.errors.length;
+    // An engine that never produced a log (a missing build directory, a binary
+    // that would not start) parses as "no errors"; "0 errors" then reads as if
+    // the compile succeeded. The log pane has the real reason.
+    if (count === 0) return "see log";
     return count === 1 ? "1 error" : `${count} errors`;
   }
   // Warnings are not errors, so the wording keeps both facts visible.

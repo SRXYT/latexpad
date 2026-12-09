@@ -26,6 +26,11 @@ export function openModal(
 ): void {
   closeModal();
 
+  // Closing a dialog removes the focused input, which drops focus to <body>
+  // and leaves the next keystroke with nowhere to go. Remember where it was.
+  const previousFocus =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
   // A hide scheduled by the dialog being replaced must not blank this one:
   // `close()` waits 90 ms for the fade, and dialogs are often opened back to
   // back (`closeModal(); showSettings();`).
@@ -63,11 +68,15 @@ export function openModal(
    * backdrop would leave the caller awaiting forever.
    */
   const close = (dismissed = true): void => {
+    // A late close from a dialog that has already been replaced must not touch
+    // the host: it would blank the new card and cancel its promise.
+    if (mine !== generation) return;
     host.classList.remove("open");
     if (dismissed) dismissCurrent?.();
     dismissCurrent = null;
     cancelCurrent = null;
     window.clearTimeout(hideTimer);
+    if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
     hideTimer = window.setTimeout(() => {
       if (mine !== generation) return; // a newer dialog owns the card now
       host.hidden = true;
@@ -90,6 +99,7 @@ export function promptText(
   label: string,
   initial = "",
   placeholder = "",
+  okLabel = "Create",
 ): Promise<string | null> {
   return new Promise((resolve) => {
     openModal(title, (body, close) => {
@@ -113,7 +123,7 @@ export function promptText(
       const ok = document.createElement("button");
       ok.type = "button";
       ok.className = "btn primary";
-      ok.textContent = "Create";
+      ok.textContent = okLabel;
 
       const submit = () => {
         const value = input.value.trim();
