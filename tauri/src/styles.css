@@ -91,7 +91,10 @@ body {
 #app {
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  /* `100%` of html/body, not `100vh`: on WebKitGTK the viewport unit updates a
+     frame after the surface does, so the content was laid out against the old
+     height for one frame on every resize — the vertical bounce. */
+  height: 100%;
   /* The window is undecorated and transparent, so the app paints its own
      surface — and rounds it, like a GTK window with client-side decoration. */
   background: var(--bg);
