@@ -1,8 +1,9 @@
 [package]
 name = "latexpad"
-version = "0.1.3"
+version = "0.1.4"
 description = "A local LaTeX editor with instant compiles, offline grammar checks and a PDF preview"
 authors = ["SRXYT"]
+license = "GPL-3.0-only"
 edition = "2021"
 
 # Standalone workspace: this crate sits inside the repo's Cargo workspace but is
