@@ -75,10 +75,6 @@ workspace with **Open folder** in the File menu.
 | [Shortcuts](docs/shortcuts.md) | Keyboard reference |
 | [Development](docs/development.md) | Layout, architecture, tests, probes, release builds |
 
-A native GPUI shell lives in its own repository,
-[**latexpad-gpui**](https://github.com/SRXYT/latexpad-gpui): same core, no
-webview. The two are developed separately so neither can break the other.
-
 ## Status
 
 latexpad is pre-1.0. The core is tested; the interface may still change.
