@@ -3092,7 +3092,11 @@ function wireTitlebar(): void {
 
   ui.winMin.addEventListener("click", () => void appWindow.minimize());
   ui.winMax.addEventListener("click", () => void appWindow.toggleMaximize());
-  ui.winClose.addEventListener("click", () => void appWindow.close());
+  ui.winClose.addEventListener("click", () => {
+    // A rejected close used to be silent (and looked like a dead button); say
+    // what happened instead of leaving the window up with no explanation.
+    void appWindow.close().catch((error) => setStatus(`Close failed: ${error}`));
+  });
   /**
    * Title bar: drag to move, double-click to maximise.
    *
@@ -3138,17 +3142,11 @@ function wireTitlebar(): void {
   // One IPC round-trip per resize event would queue a promise for every frame
   // of a window drag; the maximised state only matters once the drag settles.
   let maximiseTimer = 0;
-  let resizeSettle = 0;
   void appWindow.onResized(() => {
-    // Square the surface for the duration of the drag (see styles.css): the
-    // rounded, transparent corner costs a mask on every frame, and during a
-    // fast drag the chrome ends up painted at the previous window size.
-    document.body.classList.add("resizing-window");
-    clearTimeout(resizeSettle);
-    resizeSettle = window.setTimeout(
-      () => document.body.classList.remove("resizing-window"),
-      200,
-    );
+    // Corners stay rounded while the window is resized. Squaring them during
+    // the drag was a paint-cost workaround, but it made every resize flash a
+    // square window; the cost is not worth a shape that changes under the
+    // pointer.
     clearTimeout(maximiseTimer);
     maximiseTimer = window.setTimeout(() => void appWindow.isMaximized().then(syncMaximised), 150);
   });

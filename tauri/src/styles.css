@@ -109,25 +109,6 @@ body.maximized .statusbar {
 }
 
 /*
- * While the window itself is being resized, the surface is square.
- *
- * The rounded corner is a clip mask over a transparent surface one compositor
- * away from the window's own edge; every frame of a drag pays for it, and the
- * chrome ends up painted at the previous size while the pointer is already
- * past it. Mid-drag nobody can see the corner — it is restored 200 ms after the
- * last resize event — and the repaint gets to be a plain rectangle.
- */
-body.resizing-window #app {
-  border-radius: 0;
-}
-body.resizing-window .titlebar,
-body.resizing-window .window-controls,
-body.resizing-window .window-btn.close,
-body.resizing-window .statusbar {
-  border-radius: 0;
-}
-
-/*
  * Full-window overlays repaint the same corner.
  *
  * `.palette-backdrop` and `.modal` are `position: fixed`, which escapes the
