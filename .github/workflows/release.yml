@@ -21,8 +21,32 @@ permissions:
   contents: write
 
 jobs:
+  # Create the release once, before the platform builds. Without this, three
+  # matrix jobs raced to create the same tag and the losers failed with
+  # `already_exists` (macOS in 0.1.3) even though their bundles were fine.
+  create-release:
+    name: create release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure the release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(python3 -c "import json; print(json.load(open('tauri/src-tauri/tauri.conf.json'))['version'])")
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists"
+          else
+            gh release create "$tag" --title "latexpad $tag" \
+              --notes "Installer builds are attached by the platform jobs."
+          fi
+
   build:
     name: ${{ matrix.platform }}
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
